@@ -8,6 +8,8 @@
 //! warnings) plus a total size report — the editor's asset
 //! browser and the bundle build both consume it.
 
+use std::path::{Path, PathBuf};
+
 use crate::gltf::load_model;
 use crate::json::{stringify_sorted, Json};
 use crate::sha256::sha256_hex;
@@ -276,4 +278,115 @@ mod tests {
         )
         .is_err());
     }
+}
+
+/// Asset-cook CLI entry, shared by the sevyn-cook binary and
+/// `sevyn-gamed cook` (the image stages only sevyn-gamed —
+/// ESP budget; a second copy of the glTF/texture code in
+/// sevyn-cook cost ~0.45 MiB compressed initramfs).
+/// Returns the process exit code.
+pub fn run_cli(args: &[String]) -> i32 {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out_dir = args.get(i).map(PathBuf::from);
+                if out_dir.is_none() {
+                    eprintln!("sevyn-cook: --out needs a directory");
+                    return 2;
+                }
+            }
+            "--help" | "-h" => {
+                println!("usage: sevyn-cook <asset...> [--out <dir>]");
+                return 0;
+            }
+            other => inputs.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        eprintln!("usage: sevyn-cook <asset...> [--out <dir>]");
+        return 2;
+    }
+
+    // Bundle path: keep the file name under assets/<kind-dir>/.
+    let bundle_path = |p: &Path| -> String {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let kind = asset_kind(&name);
+        let dir = match kind {
+            "model" => "models",
+            "texture" => "textures",
+            "sound" => "sounds",
+            "scene" => "scenes",
+            _ => "data",
+        };
+        format!("assets/{dir}/{name}")
+    };
+
+    let mut files: Vec<(String, Vec<u8>, PathBuf)> = Vec::new();
+    for input in &inputs {
+        match std::fs::read(input) {
+            Ok(bytes) => files.push((bundle_path(input), bytes, input.clone())),
+            Err(e) => {
+                eprintln!("sevyn-cook: cannot read {}: {e}", input.display());
+                return 1;
+            }
+        }
+    }
+    // External glTF resources resolve beside each asset file.
+    let bases: Vec<PathBuf> = inputs
+        .iter()
+        .map(|p| p.parent().map(|d| d.to_path_buf()).unwrap_or_default())
+        .collect();
+    let resolve = |uri: &str| -> Result<Vec<u8>, String> {
+        if uri.contains("..") || uri.starts_with('/') {
+            return Err(format!("refusing external path {uri:?}"));
+        }
+        for base in &bases {
+            let candidate = base.join(uri);
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                return Ok(bytes);
+            }
+        }
+        Err(format!("external resource {uri:?} not found beside assets"))
+    };
+    let pairs: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|(path, bytes, _)| (path.clone(), bytes.clone()))
+        .collect();
+    let report = match cook_assets(&pairs, &resolve) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("sevyn-cook: {e}");
+            return 1;
+        }
+    };
+    print!("{}", size_report(&report));
+
+    if let Some(out) = out_dir {
+        for (path, bytes, _) in &files {
+            let dest = out.join(path);
+            if let Some(parent) = dest.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("sevyn-cook: mkdir {}: {e}", parent.display());
+                    return 1;
+                }
+            }
+            if let Err(e) = std::fs::write(&dest, bytes) {
+                eprintln!("sevyn-cook: write {}: {e}", dest.display());
+                return 1;
+            }
+        }
+        let manifest_path = out.join("assets/asset-manifest.json");
+        if let Err(e) = std::fs::write(&manifest_path, manifest_json(&report)) {
+            eprintln!("sevyn-cook: write {}: {e}", manifest_path.display());
+            return 1;
+        }
+        println!("packed -> {}", out.display());
+        println!("manifest -> {}", manifest_path.display());
+    }
+    0
 }

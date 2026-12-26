@@ -39,8 +39,9 @@ strip = true
 # 1.2 MiB over). Size-optimise the staged binaries:
 # sevyn-gamed 5.76->3.53 MB, sevyn-cook 1.41->0.95 MB.
 opt-level = "z"
-lto = true
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 
 [[example]]
 name = "render_frame"
