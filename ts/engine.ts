@@ -2593,7 +2593,7 @@ export function generateCity(seed: number = CITY_SEED): City {
           const d = 19 + rng() * 7;
           const base = 46 - centreDist * 7;
           const height = clampN(base * (0.55 + rng() * 0.9), 11, 68);
-          const variant = Math.floor(rng() * 4) % 4;
+          const variant = Math.floor(rng() * 6) % 6;
           const signRoll = rng();
           const sign = signRoll < 0.34 ? Math.floor(rng() * 4) % 4 : -1;
           let signWall: number;
@@ -2774,10 +2774,30 @@ export const UNDERGROUND_MODELS = [
   "wheel-2.glb",
   "spoiler-0.glb",
   "spoiler-1.glb",
-  "building-0.glb",
-  "building-1.glb",
-  "building-2.glb",
-  "building-3.glb",
+  "building-0-0.glb",
+  "building-0-1.glb",
+  "building-0-2.glb",
+  "building-0-3.glb",
+  "building-1-0.glb",
+  "building-1-1.glb",
+  "building-1-2.glb",
+  "building-1-3.glb",
+  "building-2-0.glb",
+  "building-2-1.glb",
+  "building-2-2.glb",
+  "building-2-3.glb",
+  "building-3-0.glb",
+  "building-3-1.glb",
+  "building-3-2.glb",
+  "building-3-3.glb",
+  "building-4-0.glb",
+  "building-4-1.glb",
+  "building-4-2.glb",
+  "building-4-3.glb",
+  "building-5-0.glb",
+  "building-5-1.glb",
+  "building-5-2.glb",
+  "building-5-3.glb",
   "road.glb",
   "intersection.glb",
   "block-base.glb",
@@ -2795,4 +2815,37 @@ export const UNDERGROUND_MODELS = [
   "ramp.glb",
   "shard.glb",
   "wall.glb",
+  "traffic-light.glb",
+  "storefront.glb",
+  "bench.glb",
+  "planter.glb",
+  "hydrant.glb",
+  "dumpster.glb",
+  "bus-stop.glb",
+  "glow-cone.glb",
+  "skyline.glb",
 ] as const;
+
+/** Building facade styles (mirror of underground_models.rs
+ * BUILDING_STYLES / BUILDING_TIERS): 6 styles x 4 height
+ * tiers authored at real floor heights so instance Y-scale
+ * stays near 1 and windows keep their shape. */
+export const BUILDING_STYLES = 6;
+export const BUILDING_TIERS: [number, number][] = [
+  [3, 14.8],
+  [6, 24.4],
+  [10, 37.2],
+  [15, 53.2],
+];
+export function buildingTierForHeight(height: number): number {
+  if (height < 19) return 0;
+  if (height < 30) return 1;
+  if (height < 44.5) return 2;
+  return 3;
+}
+export function buildingAuthoredHeight(tier: number): number {
+  return BUILDING_TIERS[Math.min(3, Math.max(0, tier))][1];
+}
+export function buildingModelName(style: number, tier: number): string {
+  return `building-${style % BUILDING_STYLES}-${Math.min(3, tier)}.glb`;
+}

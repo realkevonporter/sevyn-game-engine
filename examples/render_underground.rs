@@ -12,7 +12,9 @@ use sevyn_game_engine::gltf::load_model_embedded;
 use sevyn_game_engine::light::{DirectionalLight, PointLight, SceneLights, SpotLight};
 use sevyn_game_engine::mesh::{mat_instance_scale3, Camera3d, Model};
 use sevyn_game_engine::render::Quad;
-use sevyn_game_engine::underground_models::underground_models;
+use sevyn_game_engine::underground_models::{
+    building_authored_height, building_model_name, building_tier_for_height, underground_models,
+};
 use sevyn_game_engine::wgpu_backend::{MeshDraw, WgpuRenderer};
 
 fn main() {
@@ -122,11 +124,22 @@ fn main() {
         if dx * dx + dz * dz > 240.0 * 240.0 {
             continue;
         }
+        let tier = building_tier_for_height(b.height);
         push!(
-            get(&format!("building-{}.glb", b.variant)),
+            get(&building_model_name(b.variant, tier)),
             [b.x, 0.0, b.z],
-            0.0,
-            [b.w / 24.0, b.height / 36.0, b.d / 24.0],
+            // Alternate 180-degree facing so fire escapes /
+            // balconies / sign boxes vary along the street.
+            if (b.x + b.z) as i32 % 2 == 0 {
+                0.0
+            } else {
+                std::f32::consts::PI
+            },
+            [
+                b.w / 24.0,
+                b.height / building_authored_height(tier),
+                b.d / 24.0,
+            ],
             [1.0; 3],
             [0.0; 3],
             false,

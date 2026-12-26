@@ -232,3 +232,44 @@ EA IP. What changed:
 - Honest limits: reflections are streak/env approximations, not
   planar/SSR; bloom is LDR post-tonemap; rain/spray are
   app-side particles. GF65 fps/proof still owed.
+
+## Sevyn Underground building realism pass (2026-12-26, v0.8.0)
+
+Kevon on the realism screenshot: "Looks better, but the
+buildings still look fake" — original assets only, no EA IP.
+Diagnosis: one 24x36 m facade texture was instance-stretched
+to 11..68 m heights, lit windows shared one colour per
+building, walls were near-black slabs, ground floors were
+blocky emissive camo. What changed:
+
+- Buildings are now 6 facade styles (brick, concrete panel,
+  glass curtain wall, stone ashlar, metal panel, painted
+  brick) x 4 height tiers authored at real floor heights
+  (58 GLBs total); instance Y-scale stays ~0.74..1.28, so
+  windows keep their proportions at every height.
+- Procedural PBR facade maps per style/tier: material pattern
+  (brick courses, panel seams, ashlar blocks, curtain-wall
+  spandrels, metal seams), grime streaks, floor banding,
+  baked AO (cornice/reveals/base) and baked light spill.
+  Per-window seeded states: dark reflective glass with sky
+  streak, warm/cool lit at varied intensity, blinds,
+  curtains, dim, TV-blue, boarded, louver vents.
+- Storefronts in texture and geometry: display windows with
+  soft interior glow (shelves/lamps/counter), recessed entry
+  with glass doors, shuttered bay, columns, striped awnings,
+  protruding sign boxes with original neon text, sidewalk
+  light-spill pools. The standalone storefront module got the
+  same treatment.
+- Depth geometry: cornices/parapets/dentils, floor-band
+  ledges, pilasters/curtain fins, balconies, fire escapes,
+  AC units aligned to the window grid, corner downpipes,
+  setback upper floors with terrace, rooftop water towers /
+  HVAC / vents / antennas / beacons. Skyline backdrop:
+  setback towers, mixed warm/cool windows, beacons, haze.
+- City facade style is now 0..6 (Rust + TS mirror); the TS
+  API exports buildingTierForHeight / buildingAuthoredHeight
+  / buildingModelName and the full 58-model list.
+- Honest limits: window recess is painted + normal-mapped
+  (geometry carries the silhouette: bands, pilasters,
+  balconies, fire escapes); spill is baked, not dynamic
+  lights. GF65 fps/proof still owed.
