@@ -243,7 +243,14 @@ pub struct MeshInstanceReq {
     pub pos: [f32; 3],
     pub rot_y: f32,
     pub rot_x: f32,
+    /// Local roll (suspension attitude); 0 for legacy payloads.
+    pub rot_z: f32,
+    /// Instance paint/neon colours for material slots.
+    pub paint: Option<[f32; 3]>,
+    pub neon: Option<[f32; 3]>,
     pub scale: f32,
+    /// Non-uniform scale override ([sx, sy, sz]); None = uniform.
+    pub scale3: Option<[f32; 3]>,
     pub wireframe: bool,
     pub tint: [f32; 4],
     pub anim: Option<AnimReq>,
@@ -259,7 +266,16 @@ pub struct Frame {
     pub meshes: Vec<MeshInstanceReq>,
     pub camera: Option<Camera3d>,
     pub lights: Option<crate::light::SceneLights>,
+    /// Static-scene upload: (id, instances) the daemon caches;
+    /// later frames reference it with `use_static` instead of
+    /// resending a whole city every frame (streaming updates
+    /// replace the cached set under the same id).
+    pub static_scene: Option<(String, Vec<MeshInstanceReq>)>,
+    pub use_static: Option<String>,
 }
+
+/// Cap on static + dynamic instances merged in one frame.
+pub const MAX_FRAME_INSTANCES: usize = 900;
 
 /// Parse a full RENDER payload (quads + optional meshes/camera).
 pub fn parse_frame(
@@ -274,10 +290,14 @@ pub fn parse_frame(
         meshes: Vec::new(),
         camera: None,
         lights: None,
+        static_scene: None,
+        use_static: None,
     };
     if !json.contains("\"meshes\"")
         && !json.contains("\"camera3d\"")
         && !json.contains("\"lights\"")
+        && !json.contains("\"staticScene\"")
+        && !json.contains("\"useStatic\"")
     {
         return Ok(frame);
     }
@@ -305,68 +325,110 @@ pub fn parse_frame(
         });
     }
     if let Some(meshes) = root.get("meshes") {
-        let arr = meshes.as_arr().ok_or("meshes must be an array")?;
-        if arr.len() > MAX_MESH_INSTANCES {
-            return Err(format!("too many mesh instances ({})", arr.len()));
-        }
-        for (i, m) in arr.iter().enumerate() {
-            let model = m
-                .get("model")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("meshes[{i}] missing model path"))?
-                .to_string();
-            if model.is_empty() || model.len() > 512 {
-                return Err(format!("meshes[{i}] bad model path"));
-            }
-            let pos = m
-                .get("pos")
-                .and_then(|v| v.as_f32s::<3>())
-                .ok_or_else(|| format!("meshes[{i}].pos must be [x,y,z]"))?;
-            let scale = m.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            if !(0.001..=1000.0).contains(&scale) {
-                return Err(format!("meshes[{i}].scale {scale} out of range"));
-            }
-            frame.meshes.push(MeshInstanceReq {
-                model,
-                pos,
-                rot_y: m.get("rotY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                rot_x: m.get("rotX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                scale,
-                wireframe: m
-                    .get("wireframe")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                tint: m
-                    .get("tint")
-                    .and_then(|v| v.as_f32s::<4>())
-                    .unwrap_or([1.0, 1.0, 1.0, 1.0]),
-                anim: m.get("anim").and_then(|a| {
-                    a.get("clip").and_then(|c| c.as_str()).map(|clip| AnimReq {
-                        clip: clip.to_string(),
-                        time: a.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        looping: a.get("loop").and_then(|v| v.as_bool()).unwrap_or(true),
-                    })
-                }),
-                morph: m
-                    .get("morph")
-                    .and_then(|v| v.as_arr())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_f64().map(|f| f as f32))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                cast_shadow: m
-                    .get("castShadow")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            });
-        }
+        frame.meshes = parse_mesh_array(meshes)?;
     }
-    if !frame.meshes.is_empty() && frame.camera.is_none() {
+    if let Some(scene) = root.get("staticScene") {
+        let id = scene
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty() && id.len() <= 64)
+            .ok_or("staticScene.id must be a short string")?
+            .to_string();
+        let meshes = scene.get("meshes").ok_or("staticScene.meshes missing")?;
+        frame.static_scene = Some((id, parse_mesh_array(meshes)?));
+    }
+    if let Some(id) = root.get("useStatic") {
+        frame.use_static = Some(
+            id.as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 64)
+                .ok_or("useStatic must be a short string")?
+                .to_string(),
+        );
+    }
+    let total = frame.meshes.len()
+        + frame
+            .static_scene
+            .as_ref()
+            .map(|(_, m)| m.len())
+            .unwrap_or(0);
+    if total > MAX_FRAME_INSTANCES {
+        return Err(format!("too many instances ({total})"));
+    }
+    if (!frame.meshes.is_empty() || frame.static_scene.is_some() || frame.use_static.is_some())
+        && frame.camera.is_none()
+    {
         return Err("meshes require camera3d".into());
     }
     Ok(frame)
+}
+
+fn parse_mesh_array(meshes: &crate::json::Json) -> Result<Vec<MeshInstanceReq>, String> {
+    let arr = meshes.as_arr().ok_or("meshes must be an array")?;
+    if arr.len() > MAX_MESH_INSTANCES {
+        return Err(format!("too many mesh instances ({})", arr.len()));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, m) in arr.iter().enumerate() {
+        let model = m
+            .get("model")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("meshes[{i}] missing model path"))?
+            .to_string();
+        if model.is_empty() || model.len() > 512 {
+            return Err(format!("meshes[{i}] bad model path"));
+        }
+        let pos = m
+            .get("pos")
+            .and_then(|v| v.as_f32s::<3>())
+            .ok_or_else(|| format!("meshes[{i}].pos must be [x,y,z]"))?;
+        let scale = m.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        if !(0.001..=1000.0).contains(&scale) {
+            return Err(format!("meshes[{i}].scale {scale} out of range"));
+        }
+        out.push(MeshInstanceReq {
+            model,
+            pos,
+            rot_y: m.get("rotY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            rot_x: m.get("rotX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            rot_z: m.get("rotZ").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            paint: m.get("paint").and_then(|v| v.as_f32s::<3>()),
+            neon: m.get("neon").and_then(|v| v.as_f32s::<3>()),
+            scale,
+            scale3: m
+                .get("scale3")
+                .and_then(|v| v.as_f32s::<3>())
+                .filter(|s| s.iter().all(|c| (0.001..=1000.0).contains(c))),
+            wireframe: m
+                .get("wireframe")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            tint: m
+                .get("tint")
+                .and_then(|v| v.as_f32s::<4>())
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]),
+            anim: m.get("anim").and_then(|a| {
+                a.get("clip").and_then(|c| c.as_str()).map(|clip| AnimReq {
+                    clip: clip.to_string(),
+                    time: a.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    looping: a.get("loop").and_then(|v| v.as_bool()).unwrap_or(true),
+                })
+            }),
+            morph: m
+                .get("morph")
+                .and_then(|v| v.as_arr())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_f64().map(|f| f as f32))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            cast_shadow: m
+                .get("castShadow")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -573,5 +635,54 @@ mod lights_tests {
         // Legacy payload: no lights -> None (daemon defaults).
         let legacy = parse_frame(r##"{"w":10,"h":10,"quads":[]}"##, &mut intern).unwrap();
         assert!(legacy.lights.is_none());
+    }
+}
+
+#[cfg(test)]
+mod underground_tests {
+    use super::*;
+
+    #[test]
+    fn parses_paint_neon_rotz_scale3_and_static_scene() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,9],"target":[0,1,0],"fov":62},
+                "staticScene":{"id":"city-3-3","meshes":[
+                  {"model":"/var/lib/sevyn/apps/underground/assets/models/building-0.glb",
+                   "pos":[10,0,-20],"scale3":[1,1.8,1],"castShadow":false}]},
+                "useStatic":"city-3-3",
+                "meshes":[{"model":"/var/lib/sevyn/apps/underground/assets/models/car-coupe.glb",
+                           "pos":[0,0.42,0],"rotY":1.2,"rotX":-0.03,"rotZ":0.05,
+                           "paint":[0.9,0.1,0.2],"neon":[0.1,0.9,1]}]}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let (id, statics) = frame.static_scene.expect("static scene parsed");
+        assert_eq!(id, "city-3-3");
+        assert_eq!(statics[0].scale3, Some([1.0, 1.8, 1.0]));
+        assert!(!statics[0].cast_shadow);
+        assert_eq!(frame.use_static.as_deref(), Some("city-3-3"));
+        let car = &frame.meshes[0];
+        assert!((car.rot_z - 0.05).abs() < 1e-6);
+        assert_eq!(car.paint, Some([0.9, 0.1, 0.2]));
+        assert_eq!(car.neon, Some([0.1, 0.9, 1.0]));
+        // Legacy payload: defaults stay inert.
+        let legacy = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],"camera3d":{"eye":[0,0,5],"target":[0,0,0]},
+                 "meshes":[{"model":"/x.glb","pos":[0,0,0]}]}"##,
+            &mut intern,
+        )
+        .unwrap();
+        assert_eq!(legacy.meshes[0].rot_z, 0.0);
+        assert!(legacy.meshes[0].paint.is_none());
+        assert!(legacy.static_scene.is_none());
+        // Bad static id rejected.
+        assert!(parse_frame(
+            r##"{"w":10,"h":10,"quads":[],"camera3d":{"eye":[0,0,5],"target":[0,0,0]},
+                 "staticScene":{"id":"","meshes":[]}}"##,
+            &mut intern,
+        )
+        .is_err());
     }
 }

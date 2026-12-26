@@ -36,6 +36,8 @@ pub enum Material {
     Player = 11,
     Particle = 12,
     Shadow = 13,
+    /// Night sky gradient + stars + moon (Underground).
+    NightSky = 14,
 }
 
 impl Material {
@@ -58,6 +60,7 @@ impl Material {
             11 => Material::Player,
             12 => Material::Particle,
             13 => Material::Shadow,
+            14 => Material::NightSky,
             _ => Material::Flat,
         }
     }

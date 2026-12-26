@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use sevyn_game_engine::anim::{AnimationMixer, LoopMode};
 use sevyn_game_engine::light::SceneLights;
-use sevyn_game_engine::mesh::{mat_instance, Model};
+use sevyn_game_engine::mesh::{mat_instance, mat_instance_scale3, Model};
 use sevyn_game_engine::net::{NetEntity, NetEvent, NetSession};
 use sevyn_game_engine::present::WaylandPresent;
 use sevyn_game_engine::protocol::parse_frame;
@@ -143,6 +143,9 @@ struct Daemon {
     /// active, RENDER presents to Genesis instead of SHM.
     present: Option<PresentState>,
     present_error: Option<String>,
+    /// Cached static scenes by id (Underground slice): a city
+    /// uploaded once, referenced per frame, replaced on stream.
+    static_scenes: HashMap<String, Vec<sevyn_game_engine::protocol::MeshInstanceReq>>,
 }
 
 /// Live direct-present state: Wayland toplevel + wgpu surface
@@ -655,6 +658,36 @@ impl Daemon {
                 Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
             };
             let (w, h) = (frame.width, frame.height);
+            // Static-scene cache: store an upload, merge a
+            // reference. Unknown id = honest error so the app
+            // re-uploads (daemon restart loses the cache).
+            let mut frame = frame;
+            if let Some((scene_id, instances)) = frame.static_scene.take() {
+                if self.static_scenes.len() >= 8 && !self.static_scenes.contains_key(&scene_id) {
+                    return "{\"ok\":false,\"error\":\"too many static scenes\"}".into();
+                }
+                self.static_scenes.insert(scene_id, instances);
+            }
+            if let Some(scene_id) = frame.use_static.take() {
+                match self.static_scenes.get(&scene_id) {
+                    Some(instances) => {
+                        if frame.meshes.len() + instances.len()
+                            > sevyn_game_engine::protocol::MAX_FRAME_INSTANCES
+                        {
+                            return "{\"ok\":false,\"error\":\"too many instances (static+dynamic)\"}".into();
+                        }
+                        let mut merged = instances.clone();
+                        merged.extend(frame.meshes.iter().cloned());
+                        frame.meshes = merged;
+                    }
+                    None => {
+                        return format!(
+                            "{{\"ok\":false,\"error\":\"unknown static scene {}\"}}",
+                            json_escape(&scene_id)
+                        );
+                    }
+                }
+            }
             // Load/cache glTF models first (mutable cache), then
             // borrow the renderer. Model stats ride the reply so
             // the editor inspector shows real numbers.
@@ -760,11 +793,19 @@ impl Daemon {
                 .map(|((req, (key, model)), posed)| MeshDraw {
                     model: posed.as_ref().unwrap_or(model),
                     cache_key: if posed.is_some() { 0 } else { *key },
-                    transform: mat_instance(req.pos, req.rot_y, req.rot_x, req.scale),
+                    transform: mat_instance_scale3(
+                        req.pos,
+                        req.rot_y,
+                        req.rot_x,
+                        req.rot_z,
+                        req.scale3.unwrap_or([req.scale, req.scale, req.scale]),
+                    ),
                     wireframe: req.wireframe,
                     tint: req.tint,
                     sort_z: req.pos[2],
                     cast_shadow: req.cast_shadow,
+                    paint: req.paint.unwrap_or([1.0, 1.0, 1.0]),
+                    neon: req.neon.unwrap_or([0.0, 0.0, 0.0]),
                 })
                 .collect();
             let lights = frame.lights.clone().unwrap_or_default();
@@ -896,6 +937,8 @@ fn selftest() -> i32 {
                 tint: [1.0, 1.0, 1.0, 1.0],
                 sort_z: -8.0,
                 cast_shadow: true,
+                paint: [1.0, 1.0, 1.0],
+                neon: [0.0, 0.0, 0.0],
             }];
             match renderer.render_frame(
                 &quads,
@@ -988,6 +1031,7 @@ fn main() {
         models: HashMap::new(),
         net: None,
         net_events: Vec::new(),
+        static_scenes: HashMap::new(),
         present: None,
         present_error: None,
     };

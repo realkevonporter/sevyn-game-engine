@@ -1125,6 +1125,11 @@ fn build_model(
                     normal_scale: mat.map(|m| m.normal_scale).unwrap_or(1.0),
                     emissive: mat.map(|m| m.emissive).unwrap_or([0.0; 3]),
                     emissive_texture: image(mat.and_then(|m| m.emissive_texture)),
+                    paint_slot: match mat.map(|m| m.name.as_str()) {
+                        Some("paint") => 1,
+                        Some("neon") => 2,
+                        _ => 0,
+                    },
                     alpha_mode: mat.map(|m| m.alpha_mode).unwrap_or(AlphaMode::Opaque),
                     alpha_cutoff: mat.map(|m| m.alpha_cutoff).unwrap_or(0.5),
                     joints: prim.joints.clone(),
@@ -1618,6 +1623,9 @@ pub struct GlbMaterial {
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub png_texture: Option<(String, Vec<u8>)>,
+    /// Emissive PNG (night windows / neon signs). The loader
+    /// already read emissiveTexture; the writer now emits it.
+    pub emissive_png_texture: Option<(String, Vec<u8>)>,
 }
 
 impl Default for GlbMaterial {
@@ -1631,6 +1639,7 @@ impl Default for GlbMaterial {
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             png_texture: None,
+            emissive_png_texture: None,
         }
     }
 }
@@ -1697,13 +1706,28 @@ pub fn write_glb_scene(scene: &GlbScene) -> Vec<u8> {
             }
             None => String::new(),
         };
+        let emissive_tex = match &mat.emissive_png_texture {
+            Some((tex_name, png)) => {
+                let view = push_view(&mut bin, &mut views, png);
+                images_json.push(format!(
+                    "{{\"name\":\"{}\",\"mimeType\":\"image/png\",\"bufferView\":{view}}}",
+                    crate::json::escape(tex_name)
+                ));
+                textures_json.push(format!("{{\"source\":{}}}", images_json.len() - 1));
+                format!(
+                    ",\"emissiveTexture\":{{\"index\":{}}}",
+                    textures_json.len() - 1
+                )
+            }
+            None => String::new(),
+        };
         let alpha = match mat.alpha_mode {
             AlphaMode::Opaque => String::new(),
             AlphaMode::Mask => ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5".to_string(),
             AlphaMode::Blend => ",\"alphaMode\":\"BLEND\"".to_string(),
         };
         materials_json.push(format!(
-            "{{\"name\":\"{}\",\"doubleSided\":{}{alpha},\"emissiveFactor\":[{},{},{}],\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}]{base_tex},\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
+            "{{\"name\":\"{}\",\"doubleSided\":{}{alpha},\"emissiveFactor\":[{},{},{}]{emissive_tex},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}]{base_tex},\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
             crate::json::escape(&mat.name),
             mat.double_sided,
             mat.emissive[0], mat.emissive[1], mat.emissive[2],

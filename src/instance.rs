@@ -99,7 +99,7 @@ pub fn instances_from_draw_list(quads: &[Quad]) -> Vec<InstanceQuad> {
         // Sky bands are the fog colour's own gradient and blob
         // shadows are alpha, not surface: neither fogs.
         let f = match q.material {
-            Material::Sky | Material::Shadow => 0.0,
+            Material::Sky | Material::NightSky | Material::Shadow => 0.0,
             _ => fog_factor(q.z),
         };
         // Particles fade out over their life (phase = fraction).
