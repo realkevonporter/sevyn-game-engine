@@ -949,6 +949,9 @@ fn selftest() -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a.as_str()) == Some("cook") {
+        std::process::exit(sevyn_game_engine::cook::run_cli(&args[2..]));
+    }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest());
     }
