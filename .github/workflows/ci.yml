@@ -30,6 +30,41 @@ jobs:
           cargo test --features wgpu
           cargo build --release --locked --features wgpu --bin sevyn-gamed
           ls -l target/release/sevyn-gamed
+      - name: Daemon socket STATUS (serve-before-probe regression)
+        run: |
+          # sevyn-gamed must bind its socket and answer PING/STATUS
+          # immediately, before/without a GPU adapter — a probe
+          # crash must never leave a stale socket (GF65 2026-12-26:
+          # "Cannot reach the game service"). STATUS resolves to
+          # ok (adapter) or code=no-adapter (honest reason); the
+          # daemon must still be alive either way.
+          python3 - <<'PYEOF'
+          import json, os, socket, subprocess, time
+          sock = os.path.join(os.environ["RUNNER_TEMP"], "sevyn-game-ci.sock")
+          env = dict(os.environ, SEVYN_GAME_SOCK=sock)
+          proc = subprocess.Popen(["./target/release/sevyn-gamed"], env=env)
+          def ask(line):
+              c = socket.socket(socket.AF_UNIX); c.settimeout(2)
+              c.connect(sock); c.sendall((line + "\n").encode())
+              data = c.recv(8192).decode(); c.close(); return json.loads(data)
+          try:
+              for _ in range(100):
+                  if os.path.exists(sock): break
+                  time.sleep(0.1)
+              assert ask("PING")["ok"], "PING failed"
+              first = ask("STATUS")
+              assert first.get("ok") or first.get("code") in ("probing", "no-adapter"), first
+              deadline = time.time() + 90; last = first
+              while time.time() < deadline:
+                  last = ask("STATUS")
+                  if last.get("ok") or last.get("code") == "no-adapter": break
+                  time.sleep(1)
+              print("STATUS final:", last)
+              assert last.get("ok") or last.get("code") == "no-adapter", last
+              assert proc.poll() is None, "daemon died during probe"
+          finally:
+              proc.terminate()
+          PYEOF
       - name: Cook the coin asset + render the glTF model
         run: |
           cargo run --features textures --bin sevyn-cook -- assets/coin.glb --out "$RUNNER_TEMP/cooked"

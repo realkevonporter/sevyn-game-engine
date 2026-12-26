@@ -29,13 +29,28 @@
 //! textured with depth interleaved by painter z. The reply
 //! carries per-model stats for the editor inspector.
 //! Env: SEVYN_GAME_SOCK overrides the socket path (tests).
+//! The socket is bound and STATUS/PING are served BEFORE any GPU
+//! probe: renderer creation runs on a background thread, and the
+//! adapter probe itself runs in a child process
+//! (`--adapter-probe`) so a panic/abort/segfault inside the
+//! Vulkan/EGL driver stack (release builds are panic=abort, so
+//! catch_unwind alone cannot save the daemon) kills only the
+//! probe child, never the daemon. If the hardware probe fails or
+//! crashes, the daemon retries once with software GL
+//! (LIBGL_ALWAYS_SOFTWARE=1 + GALLIUM_DRIVER=llvmpipe, set before
+//! any EGL init in this process) and labels the adapter software.
+//! While probing, STATUS replies immediately with
+//! {"ok":false,"code":"probing",...} (the host client times out
+//! at 1s); apps re-probe until it resolves to ok or a final
+//! {"ok":false,"code":"no-adapter","error":<both reasons>}.
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::Arc;
 
@@ -128,7 +143,13 @@ impl Segment {
 }
 
 struct Daemon {
-    renderer: Result<WgpuRenderer, String>,
+    /// None = adapter probe still running on the background
+    /// thread (STATUS answers "probing" immediately); Some(Err)
+    /// = final failure with both probe reasons, retried after a
+    /// cooldown so a late-appearing GPU/driver can still heal.
+    renderer: Option<Result<WgpuRenderer, String>>,
+    renderer_rx: Option<Receiver<Result<WgpuRenderer, String>>>,
+    renderer_retry_at: Option<Instant>,
     segments: HashMap<u32, Segment>,
     intern: HashMap<String, &'static str>,
     frames: u64,
@@ -243,8 +264,13 @@ impl Daemon {
 
     fn status_json(&self) -> String {
         match &self.renderer {
-            Ok(r) => format!(
-                "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"pid\":{},{} }}",
+            None => format!(
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"pid\":{},{}}}",
+                std::process::id(),
+                self.present_label()
+            ),
+            Some(Ok(r)) => format!(
+                "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"pid\":{},{}}}",
                 json_escape(&r.info.backend),
                 json_escape(&r.info.name),
                 json_escape(&r.info.device_type),
@@ -252,11 +278,68 @@ impl Daemon {
                 self.frames,
                 std::process::id(),
                 self.present_label()
-            ).replace(", }", "}"),
-            Err(e) => format!(
-                "{{\"ok\":false,\"error\":\"{}\"}}",
-                json_escape(e)
             ),
+            Some(Err(e)) => format!(
+                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"pid\":{},{}}}",
+                json_escape(e),
+                std::process::id(),
+                self.present_label()
+            ),
+        }
+    }
+
+    /// Collect the background renderer when it lands; respawn
+    /// the probe after a failure cooldown. Never blocks: STATUS
+    /// must answer inside the host client's 1s timeout even
+    /// while a driver probe hangs (the child probe is killed at
+    /// its own deadline on the background thread).
+    fn poll_renderer(&mut self) {
+        if let Some(rx) = &self.renderer_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    match &result {
+                        Ok(r) => eprintln!(
+                            "GAMED renderer ready: backend={} device={} type={} software={}",
+                            r.info.backend, r.info.name, r.info.device_type, r.info.software
+                        ),
+                        Err(e) => {
+                            eprintln!("GAMED no adapter: {e}; STATUS reports it, retry in 30s");
+                            self.renderer_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                        }
+                    }
+                    self.renderer = Some(result);
+                    self.renderer_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.renderer =
+                        Some(Err("adapter probe thread died before reporting".to_string()));
+                    self.renderer_rx = None;
+                    self.renderer_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                }
+            }
+        }
+        let due = matches!(self.renderer, Some(Err(_)))
+            && self.renderer_rx.is_none()
+            && self
+                .renderer_retry_at
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(false);
+        if due {
+            eprintln!("GAMED retrying adapter probe");
+            self.renderer = None;
+            self.renderer_retry_at = None;
+            self.renderer_rx = Some(spawn_renderer_probe());
+        }
+    }
+
+    /// The renderer or the honest reason there is none yet:
+    /// "probing" while the background probe runs.
+    fn renderer_or_err(&self) -> Result<&WgpuRenderer, String> {
+        match &self.renderer {
+            Some(Ok(r)) => Ok(r),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("game service probing GPU adapter".to_string()),
         }
     }
 
@@ -508,11 +591,10 @@ impl Daemon {
                 let height = root.get("height").and_then(|v| v.as_usize()).unwrap_or(600) as u32;
                 match self.start_present(width, height) {
                     Ok(()) => format!(
-                        "{{\"ok\":true,\"pid\":{},{} }}",
+                        "{{\"ok\":true,\"pid\":{},{}}}",
                         std::process::id(),
                         self.present_label()
-                    )
-                    .replace(", }", "}"),
+                    ),
                     Err(e) => {
                         self.present_error = Some(e.clone());
                         format!(
@@ -523,18 +605,16 @@ impl Daemon {
                 }
             }
             _ => format!(
-                "{{\"ok\":true,\"pid\":{},{} }}",
+                "{{\"ok\":true,\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
-            )
-            .replace(", }", "}"),
+            ),
         }
     }
 
     fn start_present(&mut self, width: u32, height: u32) -> Result<(), String> {
         let renderer = self
-            .renderer
-            .as_ref()
+            .renderer_or_err()
             .map_err(|e| format!("no wgpu renderer: {e}"))?;
         let wayland = WaylandPresent::connect("sevyn-game", "Sevyn Game", width, height)?;
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -581,7 +661,12 @@ impl Daemon {
         draws: &[MeshDraw],
         lights: &SceneLights,
     ) -> Result<u64, String> {
-        let renderer = self.renderer.as_ref().map_err(|e| e.clone())?;
+        // Direct field borrow (disjoint from self.present).
+        let renderer = match &self.renderer {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => return Err(e.clone()),
+            None => return Err("game service probing GPU adapter".into()),
+        };
         let present = self.present.as_mut().ok_or("present not active")?;
         if present.wayland.closed() {
             return Err("compositor closed the game surface".into());
@@ -627,6 +712,7 @@ impl Daemon {
     }
 
     fn handle(&mut self, line: &str) -> String {
+        self.poll_renderer();
         let line = line.trim();
         if line == "PING" {
             return "{\"ok\":true,\"type\":\"pong\"}".into();
@@ -650,8 +736,16 @@ impl Daemon {
             if !(1..=4).contains(&id) {
                 return "{\"ok\":false,\"error\":\"surface id must be 1..4\"}".into();
             }
-            if let Err(e) = &self.renderer {
-                return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(e));
+            if let Err(e) = self.renderer_or_err() {
+                let code = if self.renderer.is_none() {
+                    "probing"
+                } else {
+                    "no-adapter"
+                };
+                return format!(
+                    "{{\"ok\":false,\"code\":\"{code}\",\"error\":\"{}\"}}",
+                    json_escape(&e)
+                );
             }
             let frame = match parse_frame(json, &mut self.intern) {
                 Ok(v) => v,
@@ -818,7 +912,7 @@ impl Daemon {
                 match self.render_present(&frame, &draws, &lights) {
                     Ok(frame_no) => {
                         self.frames += 1;
-                        let renderer = self.renderer.as_ref().unwrap();
+                        let renderer = self.renderer_or_err().unwrap();
                         return format!(
                             "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]}}",
                             frame_no,
@@ -835,7 +929,7 @@ impl Daemon {
                     }
                 }
             }
-            let renderer = self.renderer.as_ref().unwrap();
+            let renderer = self.renderer_or_err().unwrap();
             let rgba =
                 match renderer.render_frame(&frame.quads, &draws, frame.camera, &lights, w, h) {
                     Ok(r) => r,
@@ -853,7 +947,7 @@ impl Daemon {
             seg.publish(&rgba, w, h);
             self.frames += 1;
             let frame_no = seg.frame_no;
-            let renderer = self.renderer.as_ref().unwrap();
+            let renderer = self.renderer_or_err().unwrap();
             return format!(
                 "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]}}",
                 frame_no,
@@ -883,12 +977,160 @@ fn serve_client(stream: UnixStream, daemon: &mut Daemon) {
                 if line.len() > 1024 * 1024 {
                     return; // broken client; drop it
                 }
-                let reply = daemon.handle(&line);
+                let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    daemon.handle(&line)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        eprintln!("GAMED request panicked; daemon stays up");
+                        "{\"ok\":false,\"code\":\"internal\",\"error\":\"game service request failed (daemon still up)\"}".into()
+                    }
+                };
                 if writeln!(writer, "{reply}").is_err() {
                     return;
                 }
                 let _ = writer.flush();
             }
+        }
+    }
+}
+
+/// Run one adapter probe in a CHILD process (this same binary,
+/// --adapter-probe) so a driver panic/abort/segfault during
+/// Vulkan/EGL enumeration kills only the child. Returns Ok(info
+/// line) when the child created a renderer, Err(reason) on a
+/// clean no-adapter, a crash (signal), or the deadline.
+fn probe_child(software: bool) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--adapter-probe")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if software {
+        cmd.env("LIBGL_ALWAYS_SOFTWARE", "1")
+            .env("GALLIUM_DRIVER", "llvmpipe");
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn probe: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("probe output: {e}"))?;
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if status.success() && stdout.starts_with("PROBE_OK") {
+                    return Ok(stdout);
+                }
+                if stdout.starts_with("PROBE_ERR") {
+                    return Err(stdout.trim_start_matches("PROBE_ERR").trim().to_string());
+                }
+                // Crash path: signal/abort inside the driver stack.
+                let tail: String = stderr
+                    .chars()
+                    .rev()
+                    .take(300)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                return Err(format!(
+                    "adapter probe crashed ({status}){}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("adapter probe timed out after 20s (driver hang)".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("probe wait: {e}")),
+        }
+    }
+}
+
+/// Background renderer creation: hardware probe child first;
+/// on failure/crash, software-GL probe child (llvmpipe, labeled
+/// software); only then create the renderer in THIS process,
+/// with the winning env already set before any EGL init here.
+/// catch_unwind is belt-and-braces for unwind builds — release
+/// is panic=abort, which is exactly why the probe is a child.
+fn create_renderer_safely() -> Result<WgpuRenderer, String> {
+    let force_software = std::env::var("SEVYN_GAMED_FORCE_SOFTWARE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let mut reasons: Vec<String> = Vec::new();
+    let mut software = force_software;
+    if !force_software {
+        match probe_child(false) {
+            Ok(info) => eprintln!("GAMED hardware probe ok: {info}"),
+            Err(e) => {
+                eprintln!("GAMED hardware probe failed: {e}; retrying software GL");
+                reasons.push(format!("hardware: {e}"));
+                software = true;
+            }
+        }
+    }
+    if software {
+        match probe_child(true) {
+            Ok(info) => {
+                eprintln!("GAMED software probe ok: {info}");
+                // Set before any EGL/Vulkan init in this process.
+                std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+                std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+            }
+            Err(e) => {
+                reasons.push(format!("software GL: {e}"));
+                return Err(format!("no wgpu adapter ({})", reasons.join("; ")));
+            }
+        }
+    }
+    match std::panic::catch_unwind(WgpuRenderer::new) {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(format!(
+            "no wgpu adapter (probe passed but renderer creation failed: {e})"
+        )),
+        Err(_) => Err("no wgpu adapter (renderer creation panicked)".into()),
+    }
+}
+
+fn spawn_renderer_probe() -> Receiver<Result<WgpuRenderer, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(create_renderer_safely());
+    });
+    rx
+}
+
+/// `--adapter-probe`: create a renderer and report one line.
+/// Exit 0 = adapter works, 2 = clean no-adapter. A driver
+/// crash takes this process down with a signal, which the
+/// parent daemon reports honestly instead of dying with it.
+fn adapter_probe() -> i32 {
+    match std::panic::catch_unwind(WgpuRenderer::new) {
+        Ok(Ok(r)) => {
+            println!(
+                "PROBE_OK backend={} device={} type={} software={}",
+                r.info.backend, r.info.name, r.info.device_type, r.info.software
+            );
+            0
+        }
+        Ok(Err(e)) => {
+            println!("PROBE_ERR {e}");
+            2
+        }
+        Err(_) => {
+            println!("PROBE_ERR renderer creation panicked");
+            2
         }
     }
 }
@@ -995,6 +1237,9 @@ fn main() {
     if args.get(1).map(|a| a.as_str()) == Some("cook") {
         std::process::exit(sevyn_game_engine::cook::run_cli(&args[2..]));
     }
+    if args.iter().any(|a| a == "--adapter-probe") {
+        std::process::exit(adapter_probe());
+    }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest());
     }
@@ -1015,16 +1260,17 @@ fn main() {
         let c = std::ffi::CString::new(sock.clone()).unwrap();
         libc::chmod(c.as_ptr(), 0o666);
     }
-    let renderer = WgpuRenderer::new();
-    match &renderer {
-        Ok(r) => eprintln!(
-            "GAMED up: backend={} device={} type={} software={} sock={}",
-            r.info.backend, r.info.name, r.info.device_type, r.info.software, sock
-        ),
-        Err(e) => eprintln!("GAMED up without adapter ({e}); STATUS/RENDER report it"),
-    }
+    // Serve first, probe in the background: binding the socket
+    // and answering PING/STATUS must never wait on (or die
+    // with) GPU driver enumeration.
+    eprintln!(
+        "GAMED up: sock={sock} pid={} probing adapter in background",
+        std::process::id()
+    );
     let mut daemon = Daemon {
-        renderer,
+        renderer: None,
+        renderer_rx: Some(spawn_renderer_probe()),
+        renderer_retry_at: None,
         segments: HashMap::new(),
         intern: HashMap::new(),
         frames: 0,
