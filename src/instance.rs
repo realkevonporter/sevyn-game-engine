@@ -11,25 +11,28 @@
 //! adds a top-light vertical gradient (the directional term for
 //! billboard quads) and the rounded-corner SDF.
 
-use crate::render::Quad;
+use crate::render::{Material, Quad};
 
 /// Sky colour the fog blends toward (engine.ts SKY, embed look).
 pub const SKY_HEX: &str = "#87ceeb";
 /// Fog reaches full sky at this world depth (spawn is z=-72).
-pub const FOG_FAR_Z: f32 = -72.0;
+pub const FOG_FAR_Z: f32 = -85.0;
 /// Fog starts at this world depth (player is z=0).
-pub const FOG_NEAR_Z: f32 = -18.0;
+pub const FOG_NEAR_Z: f32 = -26.0;
 
 /// One GPU instance: pixel rect (origin top-left), RGBA colour
-/// after fog, corner radius in pixels. Layout matches the wgpu
-/// vertex buffer in wgpu_backend.rs (4 + 4 + 1 floats, padded to
-/// 10 by `pad`).
+/// after fog, corner radius in pixels, plus the slice-3
+/// procedural material id + phase the shader shades with.
+/// Layout matches the wgpu vertex buffer in wgpu_backend.rs
+/// (rect 4 + colour 4 + radius/shade/material/phase 4 floats).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InstanceQuad {
     pub rect: [f32; 4],  // x, y, w, h (pixels)
     pub color: [f32; 4], // r, g, b, a in 0..1, fog applied
     pub radius: f32,     // pixels
     pub shade: f32,      // directional-light factor 0..1.15
+    pub material: f32,   // Material id as float (shader switch)
+    pub phase: f32,      // scroll / spin / life fraction
 }
 
 /// Parse "#rrggbb" / "#rrggbbaa" into 0..1 RGBA. None on junk —
@@ -92,18 +95,31 @@ pub fn instances_from_draw_list(quads: &[Quad]) -> Vec<InstanceQuad> {
         let Some(c) = parse_hex_color(q.color) else {
             continue;
         };
-        let f = fog_factor(q.z);
+        // Sky bands are the fog colour's own gradient and blob
+        // shadows are alpha, not surface: neither fogs.
+        let f = match q.material {
+            Material::Sky | Material::Shadow => 0.0,
+            _ => fog_factor(q.z),
+        };
+        // Particles fade out over their life (phase = fraction).
+        let alpha = if q.material == Material::Particle {
+            c[3] * q.phase.clamp(0.0, 1.0)
+        } else {
+            c[3]
+        };
         let color = [
             c[0] + (sky[0] - c[0]) * f,
             c[1] + (sky[1] - c[1]) * f,
             c[2] + (sky[2] - c[2]) * f,
-            c[3],
+            alpha,
         ];
         out.push(InstanceQuad {
             rect: [q.x, q.y, q.w, q.h],
             color,
             radius: q.radius.max(0.0),
             shade: shade_factor(q.z),
+            material: q.material.id() as f32,
+            phase: q.phase,
         });
     }
     out
@@ -159,6 +175,20 @@ mod tests {
             })
             .expect("player instance present unfogged");
         assert_eq!(player.shade, 1.0);
+        // Materials + phase pass through 1:1 (slice 3).
+        let drawable_quads: Vec<_> =
+            quads.iter().filter(|q| q.w > 0.0 && q.h > 0.0).collect();
+        for (inst_q, quad) in inst.iter().zip(drawable_quads.iter()) {
+            assert_eq!(inst_q.material, quad.material.id() as f32);
+            assert_eq!(inst_q.phase, quad.phase);
+        }
+        // Sky bands keep their gradient colour (no fog washout).
+        let sky_inst = inst
+            .iter()
+            .find(|i| i.material == Material::Sky.id() as f32)
+            .expect("sky instance");
+        let band = parse_hex_color("#6db9e8").unwrap();
+        assert!((sky_inst.color[0] - band[0]).abs() < 1e-6);
         // Far quads are fogged toward sky, never past it.
         let sky = parse_hex_color(SKY_HEX).unwrap();
         for i in &inst {

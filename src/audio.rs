@@ -1,0 +1,374 @@
+//! Procedural audio (slice 3, 2026-12-25): the engine synth.
+//!
+//! Every sound is synthesized from oscillators + filtered noise
+//! at render time — no audio assets in the engine, no samples
+//! borrowed from anywhere. The same recipes are mirrored in
+//! ts/engine.ts (identical constants), and the SevynOS Runner
+//! bundle carries WAVs generated from this module
+//! (examples/gen_sounds.rs) because audiod — the existing SevynOS
+//! audio path — plays files, and apps have no file-write API to
+//! synthesize into at runtime. Synthesis is deterministic: the
+//! same sound renders byte-identical PCM every time, which the
+//! tests pin down.
+//!
+//! Honest states: `GameAudio` carries volume, mute, and an
+//! availability error. When the platform reports no audio path,
+//! `plan` returns that error instead of pretending to play.
+
+/// Mono sample rate for every synthesized sound. 22.05 kHz is
+/// plenty for chiptune SFX and halves the bundle size vs 44.1.
+pub const SAMPLE_RATE: u32 = 22050;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Coin,
+    Jump,
+    Slide,
+    Land,
+    Crash,
+    Ui,
+    Start,
+    /// 8-second chiptune loop, seamless by construction (every
+    /// note envelope ends inside the loop grid).
+    Loop,
+}
+
+impl Sound {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Sound::Coin => "coin",
+            Sound::Jump => "jump",
+            Sound::Slide => "slide",
+            Sound::Land => "land",
+            Sound::Crash => "crash",
+            Sound::Ui => "ui",
+            Sound::Start => "start",
+            Sound::Loop => "loop",
+        }
+    }
+
+    pub fn file_name(&self) -> &'static str {
+        match self {
+            Sound::Coin => "coin.wav",
+            Sound::Jump => "jump.wav",
+            Sound::Slide => "slide.wav",
+            Sound::Land => "land.wav",
+            Sound::Crash => "crash.wav",
+            Sound::Ui => "ui.wav",
+            Sound::Start => "start.wav",
+            Sound::Loop => "loop.wav",
+        }
+    }
+
+    pub fn duration_seconds(&self) -> f32 {
+        match self {
+            Sound::Coin => 0.28,
+            Sound::Jump => 0.22,
+            Sound::Slide => 0.30,
+            Sound::Land => 0.18,
+            Sound::Crash => 0.55,
+            Sound::Ui => 0.09,
+            Sound::Start => 0.45,
+            Sound::Loop => 8.0,
+        }
+    }
+
+    pub fn all() -> [Sound; 8] {
+        [
+            Sound::Coin,
+            Sound::Jump,
+            Sound::Slide,
+            Sound::Land,
+            Sound::Crash,
+            Sound::Ui,
+            Sound::Start,
+            Sound::Loop,
+        ]
+    }
+}
+
+/// Deterministic noise source (same LCG family as the sim RNG).
+struct Noise(u32);
+
+impl Noise {
+    fn next(&mut self) -> f32 {
+        self.0 = (self.0.wrapping_mul(1103515245).wrapping_add(12345)) & 0x7fff_ffff;
+        self.0 as f32 / 0x3fff_ffff as f32 - 1.0
+    }
+}
+
+fn sine(phase: f32) -> f32 {
+    (phase * std::f32::consts::TAU).sin()
+}
+
+fn square(phase: f32) -> f32 {
+    if phase.fract() < 0.5 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+fn triangle(phase: f32) -> f32 {
+    2.0 * (2.0 * (phase - (phase + 0.5).floor())).abs() - 1.0
+}
+
+/// Exponential decay envelope: 1 at t=0, ~0 at t=duration.
+fn decay(t: f32, duration: f32) -> f32 {
+    (-4.0 * t / duration).exp()
+}
+
+/// Render one sound to mono PCM in [-1, 1] at `volume` (0..1,
+/// clamped). Pure and deterministic.
+pub fn render_pcm(sound: Sound, volume: f32) -> Vec<f32> {
+    let volume = volume.clamp(0.0, 1.0);
+    let duration = sound.duration_seconds();
+    let count = (duration * SAMPLE_RATE as f32).round() as usize;
+    let mut out = vec![0.0f32; count];
+    let mut noise = Noise(0x5eed);
+    // One-pole lowpass state for the noise-based sounds.
+    let mut lp = 0.0f32;
+    for (i, sample) in out.iter_mut().enumerate() {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let v = match sound {
+            Sound::Coin => {
+                // Two-note chime (B5 -> E6), the classic pickup.
+                if t < 0.09 {
+                    sine(987.77 * t) * decay(t, 0.09) * 0.55
+                } else {
+                    let t2 = t - 0.09;
+                    sine(1318.51 * t2) * decay(t2, duration - 0.09) * 0.55
+                }
+            }
+            Sound::Jump => {
+                // Rising sweep 300 -> 720 Hz.
+                let f = 300.0 + 420.0 * (t / duration);
+                sine(f * t) * decay(t, duration) * 0.5
+            }
+            Sound::Slide => {
+                // Filtered noise whoosh, cutoff falls with time.
+                let n = noise.next();
+                let alpha = 0.35 * (1.0 - t / duration) + 0.04;
+                lp += alpha * (n - lp);
+                lp * (t / duration * std::f32::consts::PI).sin() * 0.9
+            }
+            Sound::Land => {
+                // Soft thump: 85 Hz body + a breath of noise.
+                let n = noise.next();
+                lp += 0.18 * (n - lp);
+                (sine(85.0 * t) * 0.8 + lp * 0.35) * decay(t, duration)
+            }
+            Sound::Crash => {
+                // Noise burst over a descending saw growl.
+                let n = noise.next();
+                lp += 0.5 * (n - lp);
+                let f = 220.0 - 160.0 * (t / duration);
+                (lp * 0.85 + square(f * t) * 0.22) * decay(t, duration)
+            }
+            Sound::Ui => sine(659.25 * t) * decay(t, duration) * 0.45,
+            Sound::Start => {
+                // Quick arpeggio up (C5 E5 G5 C6).
+                let notes = [523.25f32, 659.25, 783.99, 1046.5];
+                let step = duration / 4.0;
+                let idx = ((t / step) as usize).min(3);
+                let t2 = t - idx as f32 * step;
+                triangle(notes[idx] * t2) * decay(t2, step * 1.6) * 0.55
+            }
+            Sound::Loop => loop_sample(t, &mut noise, &mut lp),
+        };
+        // The loop fades 5 ms at both ends so the wrap is
+        // click-free even where a note envelope is mid-decay.
+        let v = if sound == Sound::Loop {
+            let fade = (t / 0.005).min((duration - t) / 0.005).clamp(0.0, 1.0);
+            v * fade
+        } else {
+            v
+        };
+        *sample = (v * volume).clamp(-1.0, 1.0);
+    }
+    out
+}
+
+/// The music loop: Am - F - C - G, two seconds per chord.
+/// Triangle bass on eighth notes, square arpeggio on sixteenths,
+/// noise hat ticks. Every envelope decays inside its step, so
+/// the 8 s boundary is seamless.
+fn loop_sample(t: f32, noise: &mut Noise, lp: &mut f32) -> f32 {
+    // (bass root, arp notes) per chord.
+    const CHORDS: [(f32, [f32; 4]); 4] = [
+        (110.0, [440.0, 523.25, 659.25, 880.0]), // Am
+        (87.31, [349.23, 440.0, 523.25, 698.46]), // F
+        (130.81, [523.25, 659.25, 783.99, 1046.5]), // C
+        (98.0, [392.0, 493.88, 587.33, 783.99]), // G
+    ];
+    let chord = ((t / 2.0) as usize).min(3);
+    let (root, arp) = CHORDS[chord];
+    let ct = t - chord as f32 * 2.0;
+    // Bass: eighth notes (0.25 s), root/root/octave pattern.
+    let eighth = (ct / 0.25) as usize;
+    let bt = ct - eighth as f32 * 0.25;
+    let bass_f = if eighth % 4 == 3 { root * 2.0 } else { root };
+    let bass = triangle(bass_f * bt) * decay(bt, 0.24) * 0.42;
+    // Arp: sixteenth notes (0.125 s) cycling the chord tones.
+    let sixteenth = (ct / 0.125) as usize;
+    let at = ct - sixteenth as f32 * 0.125;
+    let arp_v = square(arp[sixteenth % 4] * at) * decay(at, 0.11) * 0.13;
+    // Hat: short noise tick on offbeat eighths.
+    let n = noise.next();
+    *lp += 0.65 * (n - *lp);
+    let hat = if eighth % 2 == 1 && bt < 0.045 {
+        (n - *lp) * decay(bt, 0.045) * 0.16
+    } else {
+        0.0
+    };
+    bass + arp_v + hat
+}
+
+/// Encode PCM as a 16-bit mono WAV (what audiod plays).
+pub fn wav_bytes(sound: Sound, volume: f32) -> Vec<u8> {
+    let pcm = render_pcm(sound, volume);
+    let data_len = (pcm.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in pcm {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Playback state for a game: volume, mute, and honest
+/// availability. The platform layer sets `unavailable` when its
+/// audio path reports an error; `plan` then refuses with that
+/// reason instead of faking playback.
+#[derive(Clone, Debug)]
+pub struct GameAudio {
+    pub volume: f32, // 0..1
+    pub muted: bool,
+    pub unavailable: Option<String>,
+}
+
+impl Default for GameAudio {
+    fn default() -> Self {
+        GameAudio {
+            volume: 0.8,
+            muted: false,
+            unavailable: None,
+        }
+    }
+}
+
+impl GameAudio {
+    /// Decide whether `sound` may play now. Ok carries the gain
+    /// to render/apply; Err carries the honest reason (muted is
+    /// a user choice, reported as such, not an error state the
+    /// UI should alarm about — callers check `muted` first).
+    pub fn plan(&self, sound: Sound) -> Result<(Sound, f32), String> {
+        if let Some(reason) = &self.unavailable {
+            return Err(format!("audio unavailable: {reason}"));
+        }
+        if self.muted {
+            return Err("muted".to_string());
+        }
+        Ok((sound, self.volume.clamp(0.0, 1.0)))
+    }
+
+    pub fn label(&self) -> String {
+        if let Some(reason) = &self.unavailable {
+            format!("Sound unavailable ({reason})")
+        } else if self.muted {
+            "Sound off".to_string()
+        } else {
+            format!("Sound on · vol {}", (self.volume * 100.0).round() as i32)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peak(pcm: &[f32]) -> f32 {
+        pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    }
+
+    fn rms(pcm: &[f32]) -> f32 {
+        (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn every_sound_renders_audible_bounded_pcm() {
+        for sound in Sound::all() {
+            let pcm = render_pcm(sound, 1.0);
+            let expected = (sound.duration_seconds() * SAMPLE_RATE as f32).round() as usize;
+            assert_eq!(pcm.len(), expected, "{} length", sound.name());
+            assert!(peak(&pcm) <= 1.0, "{} clips", sound.name());
+            assert!(peak(&pcm) > 0.25, "{} too quiet: {}", sound.name(), peak(&pcm));
+            assert!(rms(&pcm) > 0.03, "{} near-silent", sound.name());
+            // Volume scales, zero volume is silence.
+            assert!(peak(&render_pcm(sound, 0.5)) <= peak(&pcm) * 0.51 + 1e-6);
+            assert_eq!(peak(&render_pcm(sound, 0.0)), 0.0);
+        }
+    }
+
+    #[test]
+    fn synthesis_is_deterministic() {
+        for sound in Sound::all() {
+            assert_eq!(wav_bytes(sound, 0.8), wav_bytes(sound, 0.8), "{}", sound.name());
+        }
+    }
+
+    #[test]
+    fn wav_header_is_audiod_shaped() {
+        let wav = wav_bytes(Sound::Coin, 1.0);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+        assert_eq!(rate, SAMPLE_RATE);
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(wav.len(), 44 + data_len);
+        assert_eq!(data_len % 2, 0, "16-bit samples");
+    }
+
+    #[test]
+    fn loop_is_seamless_and_musical() {
+        let pcm = render_pcm(Sound::Loop, 1.0);
+        // Boundary: last samples decay toward the first, no click
+        // discontinuity bigger than a normal sample step.
+        let head = pcm[0].abs();
+        let tail = pcm[pcm.len() - 1].abs();
+        assert!(tail < 0.08, "loop tail must decay: {tail}");
+        assert!(head < 0.08, "loop head starts soft: {head}");
+        // Energy in every chord bar (not a one-note drone).
+        let bar = pcm.len() / 4;
+        for i in 0..4 {
+            assert!(rms(&pcm[i * bar..(i + 1) * bar]) > 0.05, "bar {i} silent");
+        }
+    }
+
+    #[test]
+    fn game_audio_states_are_honest() {
+        let mut audio = GameAudio::default();
+        assert_eq!(audio.plan(Sound::Coin), Ok((Sound::Coin, 0.8)));
+        audio.muted = true;
+        assert_eq!(audio.plan(Sound::Coin), Err("muted".to_string()));
+        assert_eq!(audio.label(), "Sound off");
+        audio.muted = false;
+        audio.unavailable = Some("no audiod".to_string());
+        assert!(audio.plan(Sound::Loop).unwrap_err().contains("no audiod"));
+        assert!(audio.label().contains("unavailable"));
+    }
+}
