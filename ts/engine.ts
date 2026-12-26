@@ -1693,6 +1693,14 @@ export interface SceneLights {
   shadowCenter?: [number, number, number];
   shadowRadius?: number;
   exposure?: number;
+  /** Realism pass atmosphere (protocol.rs parse_lights). */
+  fog?: { color?: [number, number, number]; density?: number };
+  /** Wet-surface specular streak strength 0..1. */
+  wetness?: number;
+  /** Bloom strength 0..1. */
+  bloom?: number;
+  /** Scene time seconds (puddle shimmer phase). */
+  time?: number;
 }
 
 /** Runner daytime rig with the shadow cascade fitted around
