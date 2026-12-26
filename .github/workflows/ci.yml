@@ -49,10 +49,10 @@ jobs:
           # compositor it must present frames (exit 0).
           set +e
           cargo run --features wgpu --example present_test | tee "$RUNNER_TEMP/present.log"
-          code=$?
+          code=${PIPESTATUS[0]}
           set -e
           if [ "$code" = "2" ]; then grep -q "honest-unavailable" "$RUNNER_TEMP/present.log";
           elif [ "$code" = "0" ]; then grep -q "presented=" "$RUNNER_TEMP/present.log";
           else exit "$code"; fi
           # Daemon selftest: draw-list + glTF coin through wgpu.
-          ./target/release/sevyn-gamed --selftest || grep -q "no adapter" "$RUNNER_TEMP/present.log"
+          ./target/release/sevyn-gamed --selftest | tee "$RUNNER_TEMP/selftest.log" || grep -q "no adapter" "$RUNNER_TEMP/selftest.log"
