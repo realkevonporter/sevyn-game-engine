@@ -1,4 +1,4 @@
-// Sevyn game engine — RN/TypeScript API (slice 3, 2026-12-25).
+// Sevyn game engine — RN/TypeScript API (slice 4, 2026-12-25).
 //
 // The native core is Rust (src/: hand-rolled ECS, fixed
 // 60 Hz sim, FOV-62 projection draw-list, wgpu backend). This
@@ -15,6 +15,10 @@
 // ECS particles, camera shake/FOV kick, spring lane movement,
 // buffered/coyote input, swept AABB collision, fixed-timestep
 // interpolation, and the procedural audio API.
+// Slice 4: glTF 2.0 models (Model/MeshInstance/Scene3d,
+// frameJson mesh instances, coin model in the Runner), scene
+// JSON + asset-manifest contracts shared with the cook step
+// and the Sevyn Code editor tools.
 
 export interface Vec3 {
   x: number;
@@ -1122,4 +1126,324 @@ export function audioLabel(audio: GameAudioState): string {
   if (audio.unavailable) return "Sound unavailable (" + audio.unavailable + ")";
   if (audio.muted) return "Sound off";
   return "Sound on · vol " + Math.round(audio.volume * 100);
+}
+
+// ------------------------------------------------------------------
+// glTF models + textured meshes (slice 4) — mirror of src/gltf.rs,
+// src/mesh.rs, src/cook.rs and the protocol.rs frame extension.
+// Models are real glTF 2.0 files (.glb/.gltf) the daemon loads
+// from allowlisted paths (installed app assets, editor
+// projects), caches, and draws textured with depth + lighting,
+// interleaved with the painter-ordered quads by z. When the
+// wgpu surface is unavailable the app falls back to quad
+// rendering and labels it — meshes are never faked in RN Views.
+// ------------------------------------------------------------------
+
+/** A glTF model asset reference (path inside the installed
+ * bundle or an editor project). */
+export interface Model {
+  /** Absolute path sevyn-gamed loads (allowlisted roots only). */
+  path: string;
+  name: string;
+}
+
+/** One placed model instance in a frame. */
+export interface MeshInstance {
+  model: string;
+  pos: [number, number, number];
+  rotY?: number;
+  rotX?: number;
+  scale?: number;
+  wireframe?: boolean;
+  tint?: [number, number, number, number];
+}
+
+export interface Camera3d {
+  eye: [number, number, number];
+  target: [number, number, number];
+  fov: number;
+}
+
+/** Declarative 3D scene: camera + placed models (+ optional
+ * background quad colour the app draws first). */
+export interface Scene3d {
+  camera: Camera3d;
+  meshes: MeshInstance[];
+}
+
+/** Per-model stats sevyn-gamed returns in the gameRender reply
+ * (editor inspector / honest labels). */
+export interface ModelStats {
+  path: string;
+  tris: number;
+  verts: number;
+  meshes: number;
+  materials: { mesh: string; material: string; tris: number; texture: boolean }[];
+  textures: number;
+  nodes: number;
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+  warnings: string[];
+}
+
+/** Bundled-asset path inside an installed .sevyn package. */
+export function modelAssetPath(appId: string, file: string): string {
+  return "/var/lib/sevyn/apps/" + appId + "/assets/models/" + file;
+}
+
+/** The Runner coin model shipped in the Runner bundle. */
+export const COIN_MODEL_FILE = "coin.glb";
+export function coinModelPath(appId = "runner"): string {
+  return modelAssetPath(appId, COIN_MODEL_FILE);
+}
+
+/** Runner follow camera for mesh rendering — same eye/target
+ * the draw-list projection uses, so coins sit in the track. */
+export function runnerCamera3d(s: NativeRunner): Camera3d {
+  const alpha = nativeAlpha(s);
+  const playerX = s.prevPlayerX + (s.playerX - s.prevPlayerX) * alpha;
+  return {
+    eye: [
+      playerX * 0.45 + s.shake * 0.32 * Math.sin(s.time * 47),
+      5.4 + s.shake * 0.22 * Math.cos(s.time * 59),
+      8.6,
+    ],
+    target: [playerX * 0.45, 0.9, -12],
+    fov: nativeFov(s),
+  };
+}
+
+/** Coin entities as glTF mesh instances (spin matches the
+ * slice-3 coin quad). Pair with nativeDrawList filtering
+ * Material.Coin quads out so coins are not drawn twice. */
+export function coinMeshInstances(s: NativeRunner, modelPath: string): MeshInstance[] {
+  const alpha = nativeAlpha(s);
+  const zLag = s.lastTravel * (1 - alpha);
+  const out: MeshInstance[] = [];
+  for (const e of s.entities) {
+    if (e.kind !== "coin") continue;
+    const z = e.z - zLag;
+    if (z > 4 || z < -80) continue;
+    out.push({
+      model: modelPath,
+      pos: [e.x, e.y, z],
+      rotY: s.time * 4.2 + e.z * 0.35,
+      scale: 1,
+    });
+  }
+  return out;
+}
+
+/** Drop coin quads (the glTF meshes replace them); shadows and
+ * everything else stay. */
+export function withoutCoinQuads(quads: Quad[]): Quad[] {
+  return quads.filter((q) => q.material !== Material.Coin);
+}
+
+/** Serialize a full frame: quads + optional mesh instances and
+ * camera3d (protocol.rs parse_frame). drawListJson remains the
+ * quads-only form older daemons accept. */
+export function frameJson(
+  quads: Quad[],
+  width: number,
+  height: number,
+  meshes: MeshInstance[] = [],
+  camera?: Camera3d,
+): string {
+  const r1 = (v: number): number => Math.round(v * 10) / 10;
+  const r2 = (v: number): number => Math.round(v * 100) / 100;
+  const r3 = (v: number): number => Math.round(v * 1000) / 1000;
+  const payload: Record<string, unknown> = {
+    w: Math.round(width),
+    h: Math.round(height),
+    quads: quads.map((q) => [
+      r1(q.x),
+      r1(q.y),
+      r1(q.w),
+      r1(q.h),
+      q.color,
+      r1(q.radius),
+      r1(q.z),
+      q.material,
+      r2(q.phase),
+    ]),
+  };
+  if (meshes.length > 0) {
+    if (!camera) throw new Error("frameJson: meshes require a camera3d");
+    payload.camera3d = {
+      eye: camera.eye.map(r3),
+      target: camera.target.map(r3),
+      fov: r1(camera.fov),
+    };
+    payload.meshes = meshes.map((m) => {
+      const entry: Record<string, unknown> = {
+        model: m.model,
+        pos: m.pos.map(r3),
+        rotY: r3(m.rotY ?? 0),
+        rotX: r3(m.rotX ?? 0),
+        scale: r3(m.scale ?? 1),
+      };
+      if (m.wireframe) entry.wireframe = true;
+      if (m.tint) entry.tint = m.tint.map(r3);
+      return entry;
+    });
+  }
+  return JSON.stringify(payload);
+}
+
+/** Orbit camera for model viewers (mirror of mesh.rs orbit_eye). */
+export function orbitCamera(
+  target: [number, number, number],
+  yaw: number,
+  pitch: number,
+  distance: number,
+  fov = 50,
+): Camera3d {
+  const p = Math.max(-1.45, Math.min(1.45, pitch));
+  return {
+    eye: [
+      target[0] + distance * Math.cos(p) * Math.sin(yaw),
+      target[1] + distance * Math.sin(p),
+      target[2] + distance * Math.cos(p) * Math.cos(yaw),
+    ],
+    target,
+    fov,
+  };
+}
+
+// --- Scene JSON (editor inspector + cook validation mirror) ---
+
+export interface SceneEntity {
+  name: string;
+  model?: string;
+  position: [number, number, number];
+  rotationY?: number;
+  scale?: number;
+  color?: string;
+}
+
+export interface SceneFile {
+  name: string;
+  entities: SceneEntity[];
+}
+
+/** Parse + validate scene JSON; error string or the scene.
+ * Same contract as cook.rs validate_scene. */
+export function parseSceneJson(
+  text: string,
+): { scene: SceneFile } | { error: string } {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    return { error: "scene is not valid JSON: " + (e instanceof Error ? e.message : String(e)) };
+  }
+  if (typeof data !== "object" || data === null)
+    return { error: "scene must be a JSON object" };
+  const root = data as Record<string, unknown>;
+  if (!Array.isArray(root.entities)) return { error: "scene missing entities array" };
+  const entities: SceneEntity[] = [];
+  for (let i = 0; i < root.entities.length; i++) {
+    const raw = root.entities[i] as Record<string, unknown>;
+    if (typeof raw !== "object" || raw === null)
+      return { error: "entity " + i + " must be an object" };
+    if (typeof raw.name !== "string" || raw.name === "")
+      return { error: "entity " + i + " missing name" };
+    const pos = raw.position ?? [0, 0, 0];
+    if (
+      !Array.isArray(pos) ||
+      pos.length !== 3 ||
+      pos.some((v) => typeof v !== "number" || !isFinite(v))
+    )
+      return { error: "entity " + i + " position must be [x,y,z] numbers" };
+    if (raw.scale !== undefined && (typeof raw.scale !== "number" || raw.scale <= 0))
+      return { error: "entity " + i + " scale must be a positive number" };
+    entities.push({
+      name: raw.name,
+      model: typeof raw.model === "string" ? raw.model : undefined,
+      position: [pos[0] as number, pos[1] as number, pos[2] as number],
+      rotationY: typeof raw.rotationY === "number" ? raw.rotationY : undefined,
+      scale: typeof raw.scale === "number" ? raw.scale : undefined,
+      color: typeof raw.color === "string" ? raw.color : undefined,
+    });
+  }
+  return {
+    scene: {
+      name: typeof root.name === "string" ? root.name : "scene",
+      entities,
+    },
+  };
+}
+
+/** Scene entities with models -> mesh instances for a frame.
+ * `resolveModel` maps a scene-relative model path to the
+ * absolute path the daemon may load. */
+export function sceneMeshInstances(
+  scene: SceneFile,
+  resolveModel: (model: string) => string,
+): MeshInstance[] {
+  return scene.entities
+    .filter((e) => e.model)
+    .map((e) => ({
+      model: resolveModel(e.model as string),
+      pos: e.position,
+      rotY: e.rotationY ?? 0,
+      scale: e.scale ?? 1,
+    }));
+}
+
+// --- Asset manifest (cook.rs mirror) ---
+
+export interface CookedAsset {
+  path: string;
+  kind: string;
+  bytes: number;
+  sha256: string;
+  triangles?: number;
+  vertices?: number;
+  textures?: number;
+  warnings?: string[];
+}
+
+export interface AssetManifest {
+  version: number;
+  totalBytes: number;
+  assets: CookedAsset[];
+}
+
+export function parseAssetManifest(
+  text: string,
+): { manifest: AssetManifest } | { error: string } {
+  try {
+    const data = JSON.parse(text) as AssetManifest;
+    if (data.version !== 1 || !Array.isArray(data.assets))
+      return { error: "unsupported asset manifest (want version 1)" };
+    return { manifest: data };
+  } catch (e) {
+    return {
+      error: "asset manifest is not valid JSON: " + (e instanceof Error ? e.message : String(e)),
+    };
+  }
+}
+
+/** Honest mesh-surface label: model + tris when the daemon
+ * rendered meshes, the fallback reason when it did not. */
+export function meshLabel(
+  reply: { ok: boolean; models?: ModelStats[]; error?: string },
+  fallbackReason: string | null,
+): string {
+  if (fallbackReason) return "glTF meshes off (" + fallbackReason + ") — coin quads";
+  if (!reply.ok) return "glTF meshes off (" + (reply.error ?? "daemon error") + ") — coin quads";
+  const models = reply.models ?? [];
+  if (models.length === 0) return "glTF meshes: none in frame";
+  const tris = models.reduce((sum, m) => sum + m.tris, 0);
+  const warnings = models.flatMap((m) => m.warnings);
+  return (
+    "glTF " +
+    models.map((m) => m.path.split("/").pop()).join(", ") +
+    " · " +
+    tris +
+    " tris" +
+    (warnings.length > 0 ? " · " + warnings.join("; ") : "")
+  );
 }

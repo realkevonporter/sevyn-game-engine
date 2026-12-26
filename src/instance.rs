@@ -33,6 +33,7 @@ pub struct InstanceQuad {
     pub shade: f32,      // directional-light factor 0..1.15
     pub material: f32,   // Material id as float (shader switch)
     pub phase: f32,      // scroll / spin / life fraction
+    pub z: f32,          // painter depth (slice 4 mesh interleave)
 }
 
 /// Parse "#rrggbb" / "#rrggbbaa" into 0..1 RGBA. None on junk —
@@ -120,6 +121,7 @@ pub fn instances_from_draw_list(quads: &[Quad]) -> Vec<InstanceQuad> {
             shade: shade_factor(q.z),
             material: q.material.id() as f32,
             phase: q.phase,
+            z: q.z,
         });
     }
     out

@@ -1,0 +1,279 @@
+//! Asset cook step (slice 4): validate game assets and produce
+//! the content-hashed manifest a .sevyn bundle carries under
+//! assets/ (asset-manifest.json). Cooking a glTF model loads it
+//! for real (parse + texture decode), so a broken model fails
+//! the cook with the loader's reason instead of failing on a
+//! player's device. The manifest records per-asset sha256,
+//! bytes, kind, and model stats (triangles/vertices/textures/
+//! warnings) plus a total size report — the editor's asset
+//! browser and the bundle build both consume it.
+
+use crate::gltf::load_model;
+use crate::json::{stringify_sorted, Json};
+use crate::sha256::sha256_hex;
+
+pub const MANIFEST_VERSION: u32 = 1;
+
+#[derive(Clone, Debug)]
+pub struct CookedAsset {
+    /// Path inside the bundle, e.g. "assets/models/coin.glb".
+    pub path: String,
+    pub kind: String, // "model" | "texture" | "sound" | "scene" | "data"
+    pub bytes: usize,
+    pub sha256: String,
+    pub triangles: Option<usize>,
+    pub vertices: Option<usize>,
+    pub textures: Option<usize>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CookReport {
+    pub assets: Vec<CookedAsset>,
+    pub total_bytes: usize,
+}
+
+pub fn asset_kind(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        "model"
+    } else if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "texture"
+    } else if lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".mp3") {
+        "sound"
+    } else if lower.ends_with(".scene.json") {
+        "scene"
+    } else {
+        "data"
+    }
+}
+
+/// Validate + hash one asset. `resolve` serves external glTF
+/// resources (buffers/images) relative to the asset.
+pub fn cook_asset(
+    path: &str,
+    bytes: &[u8],
+    resolve: &crate::gltf::Resolver,
+) -> Result<CookedAsset, String> {
+    let kind = asset_kind(path);
+    let mut asset = CookedAsset {
+        path: path.to_string(),
+        kind: kind.to_string(),
+        bytes: bytes.len(),
+        sha256: sha256_hex(bytes),
+        triangles: None,
+        vertices: None,
+        textures: None,
+        warnings: Vec::new(),
+    };
+    match kind {
+        "model" => {
+            let model =
+                load_model(path, bytes, resolve).map_err(|e| format!("cook {path}: {e}"))?;
+            asset.triangles = Some(model.triangle_count());
+            asset.vertices = Some(model.vertex_count());
+            asset.textures = Some(model.texture_count);
+            asset.warnings = model.warnings;
+        }
+        "texture" => {
+            let tex = crate::texture::decode_texture(bytes, path)
+                .map_err(|e| format!("cook {path}: {e}"))?;
+            asset.textures = Some(1);
+            asset
+                .warnings
+                .push(format!("{}x{} RGBA", tex.width, tex.height));
+        }
+        "sound" => {
+            if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+                if path.to_ascii_lowercase().ends_with(".wav") {
+                    return Err(format!("cook {path}: not a WAV file"));
+                }
+            }
+        }
+        "scene" => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| format!("cook {path}: scene is not UTF-8 JSON"))?;
+            let scene = crate::json::parse(text).map_err(|e| format!("cook {path}: {e}"))?;
+            validate_scene(&scene).map_err(|e| format!("cook {path}: {e}"))?;
+        }
+        _ => {}
+    }
+    Ok(asset)
+}
+
+/// Scene JSON contract shared with the editor inspector and the
+/// TS API: {name, entities:[{name, model?, position:[x,y,z],
+/// rotationY?, scale?, color?}]}. Returns entity count.
+pub fn validate_scene(scene: &Json) -> Result<usize, String> {
+    let entities = scene
+        .get("entities")
+        .and_then(|e| e.as_arr())
+        .ok_or("scene missing entities array")?;
+    for (i, entity) in entities.iter().enumerate() {
+        if entity.get("name").and_then(|n| n.as_str()).is_none() {
+            return Err(format!("entity {i} missing name"));
+        }
+        if let Some(pos) = entity.get("position") {
+            if pos.as_f32s::<3>().is_none() {
+                return Err(format!("entity {i} position must be [x,y,z] numbers"));
+            }
+        }
+        if let Some(scale) = entity.get("scale") {
+            match scale.as_f64() {
+                Some(s) if s > 0.0 => {}
+                _ => return Err(format!("entity {i} scale must be a positive number")),
+            }
+        }
+    }
+    Ok(entities.len())
+}
+
+pub fn cook_assets(
+    inputs: &[(String, Vec<u8>)],
+    resolve: &crate::gltf::Resolver,
+) -> Result<CookReport, String> {
+    let mut assets = Vec::new();
+    let mut total = 0usize;
+    for (path, bytes) in inputs {
+        let cooked = cook_asset(path, bytes, resolve)?;
+        total += cooked.bytes;
+        assets.push(cooked);
+    }
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(CookReport {
+        assets,
+        total_bytes: total,
+    })
+}
+
+/// asset-manifest.json content (stable key order).
+pub fn manifest_json(report: &CookReport) -> String {
+    let assets: Vec<Json> = report
+        .assets
+        .iter()
+        .map(|a| {
+            let mut pairs: Vec<(String, Json)> = vec![
+                ("path".into(), Json::Str(a.path.clone())),
+                ("kind".into(), Json::Str(a.kind.clone())),
+                ("bytes".into(), Json::Num(a.bytes as f64)),
+                ("sha256".into(), Json::Str(a.sha256.clone())),
+            ];
+            if let Some(t) = a.triangles {
+                pairs.push(("triangles".into(), Json::Num(t as f64)));
+            }
+            if let Some(v) = a.vertices {
+                pairs.push(("vertices".into(), Json::Num(v as f64)));
+            }
+            if let Some(t) = a.textures {
+                pairs.push(("textures".into(), Json::Num(t as f64)));
+            }
+            if !a.warnings.is_empty() {
+                pairs.push((
+                    "warnings".into(),
+                    Json::Arr(a.warnings.iter().map(|w| Json::Str(w.clone())).collect()),
+                ));
+            }
+            Json::Obj(pairs)
+        })
+        .collect();
+    stringify_sorted(&Json::Obj(vec![
+        ("version".into(), Json::Num(MANIFEST_VERSION as f64)),
+        ("totalBytes".into(), Json::Num(report.total_bytes as f64)),
+        ("assets".into(), Json::Arr(assets)),
+    ])) + "\n"
+}
+
+/// Human size report (cook CLI + editor output panel).
+pub fn size_report(report: &CookReport) -> String {
+    let mut out = String::new();
+    for a in &report.assets {
+        out.push_str(&format!(
+            "{} {} {} bytes sha256:{}",
+            a.kind,
+            a.path,
+            a.bytes,
+            &a.sha256[..12]
+        ));
+        if let Some(t) = a.triangles {
+            out.push_str(&format!(" {t} tris"));
+        }
+        if !a.warnings.is_empty() {
+            out.push_str(&format!(" warnings: {}", a.warnings.join("; ")));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "total {} assets, {} bytes\n",
+        report.assets.len(),
+        report.total_bytes
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gltf::write_glb;
+    use crate::mesh::MeshVertex;
+
+    fn tri_glb() -> Vec<u8> {
+        let verts = vec![
+            MeshVertex {
+                pos: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+            },
+            MeshVertex {
+                pos: [1.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            MeshVertex {
+                pos: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+        ];
+        write_glb("tri", &verts, &[0, 1, 2], [1.0; 4], None)
+    }
+
+    #[test]
+    fn cook_hashes_and_reports_models() {
+        let glb = tri_glb();
+        let report = cook_assets(
+            &[
+                ("assets/models/tri.glb".into(), glb.clone()),
+                (
+                    "assets/scenes/main.scene.json".into(),
+                    br#"{"name":"main","entities":[{"name":"coin","model":"assets/models/tri.glb","position":[0,1,-5]}]}"#
+                        .to_vec(),
+                ),
+            ],
+            &|uri| Err(format!("no external {uri}")),
+        )
+        .unwrap();
+        assert_eq!(report.assets.len(), 2);
+        assert_eq!(report.total_bytes, glb.len() + report.assets[1].bytes);
+        let model = &report.assets[0];
+        assert_eq!(model.kind, "model");
+        assert_eq!(model.triangles, Some(1));
+        assert_eq!(model.sha256, sha256_hex(&glb));
+        let manifest = manifest_json(&report);
+        let parsed = crate::json::parse(&manifest).unwrap();
+        assert_eq!(parsed.get("version").unwrap().as_usize(), Some(1));
+        assert!(size_report(&report).contains("1 tris"));
+    }
+
+    #[test]
+    fn cook_rejects_broken_assets() {
+        let no_ext = &|uri: &str| Err(format!("no external {uri}"));
+        assert!(cook_asset("assets/models/bad.glb", b"glTF junk", no_ext).is_err());
+        assert!(cook_asset("assets/sounds/bad.wav", b"NOPE", no_ext).is_err());
+        assert!(cook_asset(
+            "assets/scenes/bad.scene.json",
+            br#"{"entities":[{"position":[0,0]}]}"#,
+            no_ext
+        )
+        .is_err());
+    }
+}

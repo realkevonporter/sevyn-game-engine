@@ -15,6 +15,14 @@
 //! RN Native screen plays the same game today.
 
 pub mod audio;
+pub mod cook;
+pub mod gltf;
+pub mod json;
+pub mod mesh;
+pub mod png;
+pub mod sha256;
+pub mod showcase;
+pub mod texture;
 pub mod instance;
 pub mod physics;
 pub mod protocol;
