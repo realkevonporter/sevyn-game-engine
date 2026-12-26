@@ -2,7 +2,11 @@
 
 The native game engine for [SevynOS](https://sevynos.org) — a
 hand-rolled Rust ECS core with a fixed-timestep sim, an FOV-62
-projection draw-list, and a wgpu backend behind that draw-list,
+projection draw-list with procedural materials, ECS particles
+and camera juice, formalized physics-lite (spring lanes,
+buffered/coyote input, swept AABB collision, render
+interpolation), a procedural audio synth, and a wgpu backend
+behind that draw-list,
 exposed to developers through a React Native / TypeScript API
 (`ts/engine.ts`, Three.js-familiar Scene/Camera/Mesh shapes).
 Three.js stays the web/embed layer; this is the native path.
@@ -30,15 +34,34 @@ still builds/tests alone.
   as plain deterministic functions).
 - `src/runner.rs` — Sevyn Runner sim at fixed 60 Hz, embed parity
   (3 lanes, low/high/full rows, coin line in the free lane,
-  +25/coin, speed 14 ramping, score = floor(distance)+coins*25).
+  +25/coin, speed 14 ramping, score = floor(distance)+coins*25),
+  plus slice-3 juice: ECS particles (coin/crash/landing/slide
+  dust), camera shake, FOV speed kick, landing squash, crash
+  hit-stop, input buffering + coyote time, slam-to-slide.
+- `src/physics.rs` — physics-lite: AABB + swept (continuous)
+  collision, critically-damped lane spring, gravity jump arc
+  with a heavier fall. Pure, unit-tested, TS-mirrored.
 - `src/render.rs` — FOV-62 camera projection to a painter-ordered
-  draw-list: the render contract every backend consumes.
+  draw-list: the render contract every backend consumes. Every
+  quad carries a procedural `Material` id + phase (asphalt,
+  grass, lane paint, sky, coin, hazard, foliage, trunk, player,
+  particle, shadow); the wgpu shader shades them with
+  world-locked noise — no texture assets. Render state is
+  interpolated between fixed steps.
+- `src/audio.rs` — procedural synth: coin/jump/slide/land/crash/
+  UI/start SFX + an 8 s seamless chiptune loop, deterministic
+  PCM/WAV rendering, volume/mute/honest-unavailable state.
+  `examples/gen_sounds.rs` writes the WAVs the SevynOS Runner
+  bundle carries for audiod (apps cannot synthesize to disk).
+- `src/protocol.rs` — the sevyn-gamed RENDER payload parser
+  (slice-3 material/phase quads; slice-2 quads still accepted).
 - `src/instance.rs` — draw-list -> GPU instances (colour parse,
   distance fog to sky, directional shade), pure + unit-tested
   for 1:1 parity with the draw-list.
 - `src/wgpu_backend.rs` (feature `wgpu`) — instanced-quad wgpu
-  renderer: rounded-corner SDF, top-light gradient, painter
-  order. Adapter selection is Vulkan where an ICD exists, GL
+  renderer: rounded-corner SDF, top-light gradient, procedural
+  material shading, painter order.
+  `examples/render_frame.rs` dumps a frame to PPM for inspection. Adapter selection is Vulkan where an ICD exists, GL
   (Mesa EGL/GLES — what the SevynOS image stages today) otherwise,
   software adapter last and reported as software, never dressed
   as GPU.

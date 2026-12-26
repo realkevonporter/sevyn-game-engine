@@ -14,7 +14,10 @@
 //! ts/engine.ts implements the identical sim so the
 //! RN Native screen plays the same game today.
 
+pub mod audio;
 pub mod instance;
+pub mod physics;
+pub mod protocol;
 pub mod render;
 pub mod runner;
 #[cfg(feature = "wgpu")]
@@ -32,6 +35,26 @@ pub struct World {
     alive: Vec<bool>,
     pub positions: Vec<Option<Position>>,
     pub kinds: Vec<Option<Kind>>,
+    pub particles: Vec<Option<Particle>>,
+}
+
+/// Particle component (slice 3): ECS particles are ordinary
+/// entities with a Kind::Particle and this component — coin
+/// bursts, crash debris, landing/slide dust. Velocity is world
+/// units/sec; the sim integrates, applies gravity * gravity_scale
+/// and drag, and despawns at life <= 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Particle {
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub life: f32,
+    pub max_life: f32,
+    /// World-space quad size at full life.
+    pub size: f32,
+    pub color: &'static str,
+    pub gravity_scale: f32,
+    pub drag: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +75,7 @@ pub enum Kind {
     ObstacleFull,
     Coin,
     Tree,
+    Particle,
 }
 
 impl World {
@@ -61,6 +85,7 @@ impl World {
             alive: Vec::new(),
             positions: Vec::new(),
             kinds: Vec::new(),
+            particles: Vec::new(),
         }
     }
 
@@ -70,6 +95,7 @@ impl World {
             self.alive[i] = true;
             self.positions[i] = Some(pos);
             self.kinds[i] = Some(kind);
+            self.particles[i] = None;
             return i as Entity;
         }
         let id = self.next;
@@ -77,7 +103,14 @@ impl World {
         self.alive.push(true);
         self.positions.push(Some(pos));
         self.kinds.push(Some(kind));
+        self.particles.push(None);
         id
+    }
+
+    pub fn spawn_particle(&mut self, pos: Position, particle: Particle) -> Entity {
+        let e = self.spawn(Kind::Particle, pos);
+        self.particles[e as usize] = Some(particle);
+        e
     }
 
     pub fn despawn(&mut self, e: Entity) {
@@ -86,6 +119,7 @@ impl World {
             self.alive[i] = false;
             self.positions[i] = None;
             self.kinds[i] = None;
+            self.particles[i] = None;
         }
     }
 
@@ -104,6 +138,16 @@ impl World {
                 (Some(k), Some(p)) => Some((i as Entity, k, p)),
                 _ => None,
             }
+        })
+    }
+
+    /// Live particles with their components, id order.
+    pub fn iter_particles(&self) -> impl Iterator<Item = (Entity, Position, Particle)> + '_ {
+        self.iter().filter_map(move |(e, kind, pos)| {
+            if kind != Kind::Particle {
+                return None;
+            }
+            self.particles[e as usize].map(|p| (e, pos, p))
         })
     }
 
@@ -145,6 +189,33 @@ mod tests {
         assert_eq!(c, a, "dead slot reused");
         assert!(w.is_alive(b));
         assert_eq!(w.count_kind(Kind::ObstacleLow), 1);
+    }
+
+    #[test]
+    fn particles_are_ecs_entities() {
+        let mut w = World::new();
+        let e = w.spawn_particle(
+            Position { x: 0.0, y: 1.0, z: 0.0 },
+            Particle {
+                vx: 0.0,
+                vy: 2.0,
+                vz: 0.0,
+                life: 0.5,
+                max_life: 0.5,
+                size: 0.12,
+                color: "#fbbf24",
+                gravity_scale: 1.0,
+                drag: 0.0,
+            },
+        );
+        assert_eq!(w.count_kind(Kind::Particle), 1);
+        assert_eq!(w.iter_particles().count(), 1);
+        w.despawn(e);
+        assert_eq!(w.iter_particles().count(), 0);
+        // Slot reuse clears the particle component.
+        let c = w.spawn(Kind::Coin, Position { x: 0.0, y: 0.9, z: -3.0 });
+        assert_eq!(c, e);
+        assert!(w.particles[c as usize].is_none());
     }
 
     #[test]

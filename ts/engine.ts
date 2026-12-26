@@ -1,14 +1,20 @@
-// Sevyn game engine — RN/TypeScript API (first slice, 2026-12-25).
+// Sevyn game engine — RN/TypeScript API (slice 3, 2026-12-25).
 //
 // The native core is Rust (src/: hand-rolled ECS, fixed
-// 60 Hz sim, FOV-62 projection draw-list). This module is the
-// developer-facing TS surface — Three.js-familiar Scene/Camera/
-// Mesh shapes — plus a sim mirror implementing the identical
-// constants and rules as the Rust crate, so the Runner Native
-// screen plays the same game today while the wgpu surface
-// plumbing lands. Keep constants in lockstep with
-// src/runner.rs. No shims: rendering is the real
-// projection draw-list drawn as native RN Views.
+// 60 Hz sim, FOV-62 projection draw-list, wgpu backend). This
+// module is the developer-facing TS surface — Three.js-familiar
+// Scene/Camera/Mesh shapes — plus a sim mirror implementing the
+// identical constants and rules as the Rust crate, so the
+// Runner Native screen plays the same game today. Keep
+// constants in lockstep with src/runner.rs / src/audio.rs /
+// src/render.rs. No shims: rendering is the real projection
+// draw-list (wgpu via sevyn-gamed, RN Views fallback), audio is
+// the real procedural synth (audiod plays the generated WAVs).
+//
+// Slice 3: procedural materials (material id + phase per quad),
+// ECS particles, camera shake/FOV kick, spring lane movement,
+// buffered/coyote input, swept AABB collision, fixed-timestep
+// interpolation, and the procedural audio API.
 
 export interface Vec3 {
   x: number;
@@ -22,6 +28,7 @@ export interface Mesh {
   position: Vec3;
   size: { w: number; h: number };
   color: string;
+  material?: MaterialId;
 }
 
 export interface Scene {
@@ -34,6 +41,27 @@ export interface Camera {
   fov: number;
 }
 
+/** Procedural material ids — wire-stable, mirror of
+ * src/render.rs Material. The wgpu shader shades these; the RN
+ * Views fallback draws the quad's base colour. */
+export const Material = {
+  Flat: 0,
+  Asphalt: 1,
+  Grass: 2,
+  LanePaint: 3,
+  Sky: 4,
+  Coin: 5,
+  HazardLow: 6,
+  HazardHigh: 7,
+  HazardFull: 8,
+  Foliage: 9,
+  Trunk: 10,
+  Player: 11,
+  Particle: 12,
+  Shadow: 13,
+} as const;
+export type MaterialId = (typeof Material)[keyof typeof Material];
+
 export interface Quad {
   x: number;
   y: number;
@@ -42,6 +70,9 @@ export interface Quad {
   color: string;
   radius: number;
   z: number;
+  material: MaterialId;
+  /** Scroll offset / coin spin / particle life fraction. */
+  phase: number;
 }
 
 export const FOV_DEGREES = 62;
@@ -63,6 +94,91 @@ export function project(
 }
 
 // ------------------------------------------------------------------
+// Physics-lite — mirror of src/physics.rs
+// ------------------------------------------------------------------
+
+export interface Aabb {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export function aabbFromBase(
+  x: number,
+  baseY: number,
+  z: number,
+  w: number,
+  h: number,
+  depth: number,
+): Aabb {
+  return {
+    min: [x - w / 2, baseY, z - depth / 2],
+    max: [x + w / 2, baseY + h, z + depth / 2],
+  };
+}
+
+export function aabbOverlaps(a: Aabb, b: Aabb): boolean {
+  return [0, 1, 2].every((i) => a.min[i] < b.max[i] && b.min[i] < a.max[i]);
+}
+
+/** Swept AABB time of impact in [0, dt], or null. Continuous:
+ * a fast obstacle cannot tunnel through the player. */
+export function sweptToi(
+  a: Aabb,
+  aVel: [number, number, number],
+  b: Aabb,
+  bVel: [number, number, number],
+  dt: number,
+): number | null {
+  if (aabbOverlaps(a, b)) return 0;
+  let tEnter = 0;
+  let tExit = dt;
+  for (let i = 0; i < 3; i++) {
+    const v = aVel[i] - bVel[i];
+    if (Math.abs(v) < 1e-9) {
+      if (a.min[i] >= b.max[i] || b.min[i] >= a.max[i]) return null;
+      continue;
+    }
+    let t1 = v > 0 ? (b.min[i] - a.max[i]) / v : (b.max[i] - a.min[i]) / v;
+    let t2 = v > 0 ? (b.max[i] - a.min[i]) / v : (b.min[i] - a.max[i]) / v;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tEnter = Math.max(tEnter, t1);
+    tExit = Math.min(tExit, t2);
+    if (tEnter > tExit) return null;
+  }
+  return tEnter <= dt ? Math.max(0, tEnter) : null;
+}
+
+/** Critically-damped spring step (lane movement). */
+export function springStep(
+  x: number,
+  v: number,
+  target: number,
+  omega: number,
+  dt: number,
+): [number, number] {
+  const accel = omega * omega * (target - x) - 2 * omega * v;
+  const v2 = v + accel * dt;
+  const x2 = x + v2 * dt;
+  if (Math.abs(target - x2) < 0.015 && Math.abs(v2) < 0.4) return [target, 0];
+  return [x2, v2];
+}
+
+/** Gravity jump step; falling is heavier than rising. */
+export function jumpStep(
+  y: number,
+  vy: number,
+  gravity: number,
+  fallScale: number,
+  dt: number,
+): [number, number, boolean] {
+  const g = vy < 0 ? gravity * fallScale : gravity;
+  const vy2 = vy - g * dt;
+  const y2 = y + vy2 * dt;
+  if (y2 <= 0 && vy2 < 0) return [0, 0, true];
+  return [Math.max(0, y2), vy2, false];
+}
+
+// ------------------------------------------------------------------
 // Runner sim — mirror of src/runner.rs
 // ------------------------------------------------------------------
 
@@ -75,13 +191,30 @@ export const DESPAWN_Z = 9;
 export const CLEAR_HEIGHT = 0.85;
 export const GRAVITY = 22;
 export const JUMP_VELOCITY = 9;
+export const FALL_SCALE = 1.35;
+export const SLAM_VELOCITY = -15;
 export const SLIDE_SECONDS = 0.6;
 export const COIN_SCORE = 25;
 export const FIXED_DT = 1 / 60;
+export const LANE_OMEGA = 18;
+export const INPUT_BUFFER_SECONDS = 0.12;
+export const COYOTE_SECONDS = 0.09;
+export const HITSTOP_SECONDS = 0.09;
+export const MAX_PARTICLES = 260;
+export const PLAYER_W = 0.72;
+export const PLAYER_H = 1.64;
+export const PLAYER_SLIDE_H = 0.65;
+export const PLAYER_DEPTH = 0.7;
 
 export type NativeStatus = "ready" | "running" | "paused" | "over";
 export type EntityKind =
-  "player" | "obstacle-low" | "obstacle-high" | "obstacle-full" | "coin" | "tree";
+  | "player"
+  | "obstacle-low"
+  | "obstacle-high"
+  | "obstacle-full"
+  | "coin"
+  | "tree"
+  | "particle";
 
 export interface Entity {
   id: number;
@@ -89,6 +222,16 @@ export interface Entity {
   x: number;
   y: number;
   z: number;
+  // Particle component (kind === "particle" only).
+  vx?: number;
+  vy?: number;
+  vz?: number;
+  life?: number;
+  maxLife?: number;
+  size?: number;
+  color?: string;
+  gravityScale?: number;
+  drag?: number;
 }
 
 export interface NativeInput {
@@ -112,6 +255,7 @@ export interface NativeRunner {
   lane: number;
   playerX: number;
   playerY: number;
+  playerVx: number;
   vy: number;
   slideLeft: number;
   speed: number;
@@ -121,11 +265,30 @@ export interface NativeRunner {
   entities: Entity[];
   nextId: number;
   rng: number;
+  fxRng: number;
   nextRowIn: number;
   nextTreeIn: number;
   accumulator: number;
+  prevPlayerX: number;
+  prevPlayerY: number;
+  prevDistance: number;
+  lastTravel: number;
+  jumpBuffer: number;
+  slideBuffer: number;
+  coyote: number;
+  grounded: boolean;
+  shake: number;
+  fovKick: number;
+  squashLeft: number;
+  hitstopLeft: number;
+  time: number;
+  dustIn: number;
   coinEvent: boolean;
   crashEvent: boolean;
+  jumpEvent: boolean;
+  landEvent: boolean;
+  slideEvent: boolean;
+  startEvent: boolean;
 }
 
 function nextRandom(s: NativeRunner): number {
@@ -133,12 +296,19 @@ function nextRandom(s: NativeRunner): number {
   return s.rng / 0x7fffffff;
 }
 
+function nextFxRandom(s: NativeRunner): number {
+  s.fxRng = (s.fxRng * 1103515245 + 12345) & 0x7fffffff;
+  return s.fxRng / 0x7fffffff;
+}
+
 export function newNativeRunner(seed = 7, best = 0): NativeRunner {
+  const sd = seed >>> 0 || 7;
   return {
     status: "ready",
     lane: 1,
     playerX: 0,
     playerY: 0,
+    playerVx: 0,
     vy: 0,
     slideLeft: 0,
     speed: START_SPEED,
@@ -147,17 +317,113 @@ export function newNativeRunner(seed = 7, best = 0): NativeRunner {
     best,
     entities: [{ id: 0, kind: "player", x: 0, y: 0, z: 0 }],
     nextId: 1,
-    rng: seed >>> 0 || 7,
+    rng: sd,
+    fxRng: (sd ^ 0x9e3779b9) & 0x7fffffff,
     nextRowIn: 26,
     nextTreeIn: 4,
     accumulator: 0,
+    prevPlayerX: 0,
+    prevPlayerY: 0,
+    prevDistance: 0,
+    lastTravel: 0,
+    jumpBuffer: 0,
+    slideBuffer: 0,
+    coyote: 0,
+    grounded: true,
+    shake: 0,
+    fovKick: 0,
+    squashLeft: 0,
+    hitstopLeft: 0,
+    time: 0,
+    dustIn: 0,
     coinEvent: false,
     crashEvent: false,
+    jumpEvent: false,
+    landEvent: false,
+    slideEvent: false,
+    startEvent: false,
   };
 }
 
 export function nativeScore(s: NativeRunner): number {
   return Math.floor(s.distance) + s.coins * COIN_SCORE;
+}
+
+/** Camera FOV now: 62 + speed kick + juice kick. */
+export function nativeFov(s: NativeRunner): number {
+  const speedKick =
+    Math.max(0, Math.min(1, (s.speed - START_SPEED) / (MAX_SPEED - START_SPEED))) * 6;
+  return FOV_DEGREES + speedKick + s.fovKick;
+}
+
+/** Render interpolation factor between fixed steps. */
+export function nativeAlpha(s: NativeRunner): number {
+  return Math.max(0, Math.min(1, s.accumulator / FIXED_DT));
+}
+
+function burst(
+  s: NativeRunner,
+  x: number,
+  y: number,
+  z: number,
+  count: number,
+  colors: string[],
+  speed: number,
+  up: number,
+  size: number,
+  life: number,
+  gravityScale: number,
+): void {
+  for (let i = 0; i < count; i++) {
+    if (s.entities.filter((e) => e.kind === "particle").length >= MAX_PARTICLES)
+      return;
+    const angle = nextFxRandom(s) * Math.PI * 2;
+    const radial = speed * (0.35 + 0.65 * nextFxRandom(s));
+    const color = colors[Math.floor(nextFxRandom(s) * colors.length) % colors.length];
+    const maxLife = life * (0.6 + 0.7 * nextFxRandom(s));
+    s.entities.push({
+      id: s.nextId++,
+      kind: "particle",
+      x,
+      y,
+      z,
+      vx: Math.cos(angle) * radial,
+      vy: up * (0.4 + nextFxRandom(s)),
+      vz: Math.sin(angle) * radial * 0.6,
+      life: maxLife,
+      maxLife,
+      size: size * (0.7 + 0.6 * nextFxRandom(s)),
+      color,
+      gravityScale,
+      drag: 1.6,
+    });
+  }
+}
+
+function updateParticles(s: NativeRunner, dt: number, travel: number): void {
+  const dead = new Set<number>();
+  for (const e of s.entities) {
+    if (e.kind !== "particle") continue;
+    e.life = (e.life ?? 0) - dt;
+    if (e.life <= 0) {
+      dead.add(e.id);
+      continue;
+    }
+    const drag = Math.max(0, 1 - (e.drag ?? 0) * dt);
+    e.vx = (e.vx ?? 0) * drag;
+    e.vz = (e.vz ?? 0) * drag;
+    e.vy = (e.vy ?? 0) - GRAVITY * (e.gravityScale ?? 1) * dt;
+    e.x += e.vx * dt;
+    e.y = Math.max(0.03, e.y + e.vy * dt);
+    e.z += e.vz * dt + travel;
+  }
+  if (dead.size > 0) s.entities = s.entities.filter((e) => !dead.has(e.id));
+}
+
+function decayJuice(s: NativeRunner, dt: number): void {
+  s.shake = Math.max(0, s.shake - dt * 2.6);
+  s.fovKick = Math.max(0, s.fovKick - dt * 14);
+  s.squashLeft = Math.max(0, s.squashLeft - dt);
 }
 
 function spawnRow(s: NativeRunner): void {
@@ -186,32 +452,82 @@ function spawnRow(s: NativeRunner): void {
   }
 }
 
+function entityAabb(e: Entity): Aabb | null {
+  switch (e.kind) {
+    case "obstacle-low":
+      return aabbFromBase(e.x, 0, e.z, 1.9, CLEAR_HEIGHT, 0.6);
+    case "obstacle-high":
+      return aabbFromBase(e.x, 1.05, e.z, 1.9, 0.55, 0.6);
+    case "obstacle-full":
+      return aabbFromBase(e.x, 0, e.z, 1.9, 2.1, 0.6);
+    case "coin":
+      return {
+        min: [e.x - 0.42, e.y - 0.42, e.z - 0.45],
+        max: [e.x + 0.42, e.y + 0.42, e.z + 0.45],
+      };
+    default:
+      return null;
+  }
+}
+
 function stepNative(s: NativeRunner, dt: number, input: NativeInput): void {
   s.coinEvent = false;
   s.crashEvent = false;
+  s.jumpEvent = false;
+  s.landEvent = false;
+  s.slideEvent = false;
+  s.prevPlayerX = s.playerX;
+  s.prevPlayerY = s.playerY;
+  s.prevDistance = s.distance;
+  s.time += dt;
+
   if (input.steer < 0) s.lane = Math.max(0, s.lane - 1);
   if (input.steer > 0) s.lane = Math.min(2, s.lane + 1);
-  const dx = LANE_X[s.lane] - s.playerX;
-  const moveMax = 14 * dt;
-  s.playerX += Math.max(-moveMax, Math.min(moveMax, dx));
+  [s.playerX, s.playerVx] = springStep(s.playerX, s.playerVx, LANE_X[s.lane], LANE_OMEGA, dt);
 
-  if (input.jump && s.playerY <= 0 && s.vy === 0) {
+  if (input.jump) s.jumpBuffer = INPUT_BUFFER_SECONDS;
+  else s.jumpBuffer = Math.max(0, s.jumpBuffer - dt);
+  if (input.slide) {
+    s.slideBuffer = INPUT_BUFFER_SECONDS;
+    if (!s.grounded && s.vy > SLAM_VELOCITY) s.vy = SLAM_VELOCITY;
+  } else {
+    s.slideBuffer = Math.max(0, s.slideBuffer - dt);
+  }
+  s.coyote = s.grounded ? COYOTE_SECONDS : Math.max(0, s.coyote - dt);
+
+  if (s.jumpBuffer > 0 && (s.grounded || s.coyote > 0)) {
     s.vy = JUMP_VELOCITY;
     s.slideLeft = 0;
+    s.jumpBuffer = 0;
+    s.coyote = 0;
+    s.grounded = false;
+    s.jumpEvent = true;
+    burst(s, s.playerX, 0.08, 0.3, 6, ["#d6c7a8", "#b8a888"], 1.4, 0.8, 0.14, 0.4, 0.35);
   }
-  if (input.slide && s.playerY <= 0) s.slideLeft = SLIDE_SECONDS;
-  if (s.vy !== 0 || s.playerY > 0) {
-    s.playerY += s.vy * dt;
-    s.vy -= GRAVITY * dt;
-    if (s.playerY <= 0) {
-      s.playerY = 0;
-      s.vy = 0;
+  if (s.slideBuffer > 0 && s.grounded) {
+    if (s.slideLeft <= 0) s.slideEvent = true;
+    s.slideLeft = SLIDE_SECONDS;
+    s.slideBuffer = 0;
+  }
+
+  if (!s.grounded || s.vy !== 0 || s.playerY > 0) {
+    const fallSpeed = -s.vy;
+    const [y, vy, landed] = jumpStep(s.playerY, s.vy, GRAVITY, FALL_SCALE, dt);
+    s.playerY = y;
+    s.vy = vy;
+    if (landed) {
+      s.grounded = true;
+      s.landEvent = true;
+      s.squashLeft = 0.16;
+      s.shake = Math.max(s.shake, Math.min(0.22, fallSpeed / 60));
+      burst(s, s.playerX, 0.08, 0.3, 10, ["#d6c7a8", "#b8a888", "#e8dcc0"], 2.0, 1.0, 0.16, 0.5, 0.4);
     }
   }
   if (s.slideLeft > 0) s.slideLeft = Math.max(0, s.slideLeft - dt);
 
   s.speed = Math.min(MAX_SPEED, s.speed + SPEED_RAMP * dt);
   const travel = s.speed * dt;
+  s.lastTravel = travel;
   s.distance += travel;
 
   s.nextRowIn -= travel;
@@ -227,36 +543,62 @@ function stepNative(s: NativeRunner, dt: number, input: NativeInput): void {
     s.nextTreeIn = 7 + nextRandom(s) * 6;
   }
 
+  s.dustIn -= dt;
+  if (s.grounded && s.dustIn <= 0) {
+    const sliding = s.slideLeft > 0;
+    s.dustIn = sliding ? 0.05 : 0.13;
+    burst(s, s.playerX, 0.06, 0.45, sliding ? 3 : 2, ["#cbbfa3", "#b8a888"], 0.9, 0.55, 0.13, 0.45, 0.3);
+  }
+
+  const playerH = s.slideLeft > 0 ? PLAYER_SLIDE_H : PLAYER_H;
+  const playerBox = aabbFromBase(s.prevPlayerX, s.prevPlayerY, 0, PLAYER_W, playerH, PLAYER_DEPTH);
+  const playerVel: [number, number, number] = [
+    (s.playerX - s.prevPlayerX) / dt,
+    (s.playerY - s.prevPlayerY) / dt,
+    0,
+  ];
+
   const dead = new Set<number>();
+  const coinBursts: Entity[] = [];
   for (const e of s.entities) {
-    if (e.kind === "player") continue;
+    if (e.kind === "player" || e.kind === "particle") continue;
+    const startZ = e.z;
     e.z += travel;
     if (e.z > DESPAWN_Z) {
       dead.add(e.id);
       continue;
     }
-    const sameLane = Math.abs(s.playerX - e.x) < 1.1;
-    if (e.kind === "coin") {
-      if (sameLane && Math.abs(e.z) < 0.9 && s.playerY < 1.7) {
-        s.coins += 1;
-        s.coinEvent = true;
-        dead.add(e.id);
-      }
-    } else if (e.kind !== "tree" && sameLane && Math.abs(e.z) < 0.6) {
-      const crash =
-        e.kind === "obstacle-low"
-          ? s.playerY <= CLEAR_HEIGHT
-          : e.kind === "obstacle-high"
-            ? s.slideLeft <= 0
-            : true;
-      if (crash) {
-        s.status = "over";
-        s.crashEvent = true;
-        s.best = Math.max(s.best, nativeScore(s));
+    const box = entityAabb({ ...e, z: startZ });
+    if (box && startZ > -3 && startZ < 3) {
+      const hit = sweptToi(box, [0, 0, s.speed], playerBox, playerVel, dt);
+      if (hit !== null) {
+        if (e.kind === "coin") {
+          s.coins += 1;
+          s.coinEvent = true;
+          s.fovKick = Math.min(2.2, s.fovKick + 0.7);
+          coinBursts.push(e);
+          dead.add(e.id);
+        } else {
+          s.status = "over";
+          s.crashEvent = true;
+          s.hitstopLeft = HITSTOP_SECONDS;
+          s.shake = 1;
+          s.fovKick = 3;
+          s.best = Math.max(s.best, nativeScore(s));
+        }
       }
     }
   }
   if (dead.size > 0) s.entities = s.entities.filter((e) => !dead.has(e.id));
+  for (const e of coinBursts) {
+    burst(s, e.x, e.y, e.z, 12, ["#fbbf24", "#f59e0b", "#fde68a"], 2.6, 2.2, 0.13, 0.55, 0.55);
+  }
+  if (s.crashEvent) {
+    burst(s, s.playerX, 0.9, 0, 28, ["#f97316", "#ef4444", "#9ca3af", "#2563eb"], 4.2, 3.6, 0.17, 0.9, 0.8);
+  }
+
+  updateParticles(s, dt, travel);
+  decayJuice(s, dt);
 }
 
 /** Advance by a real frame dt at fixed 60 Hz steps. Mutates and
@@ -266,17 +608,36 @@ export function advanceNative(
   dt: number,
   input: NativeInput,
 ): NativeRunner {
+  s.startEvent = false;
   if (input.pause) {
     if (s.status === "running") s.status = "paused";
     else if (s.status === "paused") s.status = "running";
   }
   if (input.start) {
-    if (s.status === "ready" || s.status === "paused") s.status = "running";
-    else if (s.status === "over") {
+    if (s.status === "ready" || s.status === "paused") {
+      s.status = "running";
+      s.startEvent = true;
+    } else if (s.status === "over") {
       const fresh = newNativeRunner(s.rng, Math.max(s.best, nativeScore(s)));
       fresh.status = "running";
+      fresh.startEvent = true;
       return fresh;
     }
+  }
+  if (s.status === "over") {
+    // Hit-stop, then the crash burst plays out.
+    let fxDt = Math.min(dt, 0.1);
+    if (s.hitstopLeft > 0) {
+      const used = Math.min(fxDt, s.hitstopLeft);
+      s.hitstopLeft -= used;
+      fxDt -= used;
+    }
+    if (fxDt > 0) {
+      s.time += fxDt;
+      updateParticles(s, fxDt, 0);
+      decayJuice(s, fxDt);
+    }
+    return s;
   }
   if (s.status !== "running") return s;
   s.accumulator += Math.min(dt, 0.1);
@@ -300,9 +661,17 @@ export function advanceNative(
 export const SKY = "#87ceeb";
 
 export function nativeDrawList(s: NativeRunner, width: number, height: number): Quad[] {
+  const alpha = nativeAlpha(s);
+  const playerX = s.prevPlayerX + (s.playerX - s.prevPlayerX) * alpha;
+  const playerY = s.prevPlayerY + (s.playerY - s.prevPlayerY) * alpha;
+  const distance = s.prevDistance + (s.distance - s.prevDistance) * alpha;
   const cam: Camera = {
-    position: { x: s.playerX * 0.45, y: 5.4, z: 8.6 },
-    fov: FOV_DEGREES,
+    position: {
+      x: playerX * 0.45 + s.shake * 0.32 * Math.sin(s.time * 47),
+      y: 5.4 + s.shake * 0.22 * Math.cos(s.time * 59),
+      z: 8.6,
+    },
+    fov: nativeFov(s),
   };
   const out: Quad[] = [];
   const box = (
@@ -313,6 +682,8 @@ export function nativeDrawList(s: NativeRunner, width: number, height: number): 
     h: number,
     color: string,
     radius: number,
+    material: MaterialId,
+    phase: number,
   ): void => {
     const p = project(cam, { x: cx, y: baseY, z }, width, height);
     if (!p) return;
@@ -324,60 +695,130 @@ export function nativeDrawList(s: NativeRunner, width: number, height: number): 
       color,
       radius: radius * p.scale,
       z,
+      material,
+      phase,
     });
   };
+  const shadow = (cx: number, z: number, w: number, strength: number): void => {
+    const color =
+      strength > 0.75 ? "#00000066" : strength > 0.45 ? "#0000004d" : "#00000033";
+    box(cx, 0.02, z, w, 0.18, color, 0.03, Material.Shadow, strength);
+  };
+
+  const skyBands = ["#6db9e8", "#87ceeb", "#a8dcf5", "#cdeffb"];
+  skyBands.forEach((color, i) => {
+    out.push({
+      x: 0,
+      y: height * 0.16 * i,
+      w: width,
+      h: height * 0.16 + 1,
+      color,
+      radius: 0,
+      z: -100,
+      material: Material.Sky,
+      phase: i,
+    });
+  });
 
   const band = 4;
-  const offset = s.distance % (band * 2);
+  const offset = distance % (band * 2);
   for (let i = 0; i < 18; i++) {
     const z = 6 - i * band + offset;
-    box(0, 0, z, 30, 0.02, i % 2 === 0 ? "#2f9e44" : "#2b9340", 0);
-    const l = project(cam, { x: -3.9, y: 0, z }, width, height);
-    const r = project(cam, { x: 3.9, y: 0, z }, width, height);
-    if (l && r) {
-      out.push({
-        x: l.sx,
-        y: l.sy,
-        w: r.sx - l.sx,
-        h: height * 0.09,
-        color: i % 2 === 0 ? "#3a3f4a" : "#343945",
-        radius: 0,
-        z: z + 0.01,
-      });
-    }
-    for (const dashX of [-1.1, 1.1]) box(dashX, 0.02, z - 1, 0.14, 0.05, "#f8fafc", 0);
+    const phase = distance + z;
+    const far = project(cam, { x: 0, y: 0, z }, width, height);
+    if (!far) continue;
+    const near = project(cam, { x: 0, y: 0, z: z + band }, width, height);
+    const yTop = far.sy;
+    const spanH = Math.max(1, (near ? near.sy : height) - yTop);
+    const strip = (
+      x0: number,
+      x1: number,
+      y: number,
+      h: number,
+      color: string,
+      material: MaterialId,
+      zz: number,
+    ): void => {
+      const l = project(cam, { x: x0, y: 0, z }, width, height);
+      const r = project(cam, { x: x1, y: 0, z }, width, height);
+      if (l && r) {
+        out.push({
+          x: l.sx,
+          y,
+          w: Math.max(1, r.sx - l.sx),
+          h,
+          color,
+          radius: 0,
+          z: zz,
+          material,
+          phase,
+        });
+      }
+    };
+    strip(-80, 80, yTop, spanH + 1, i % 2 === 0 ? "#2f9e44" : "#2b9340", Material.Grass, z);
+    strip(-3.9, 3.9, yTop, spanH + 1, i % 2 === 0 ? "#454b57" : "#3f4550", Material.Asphalt, z + 0.01);
+    for (const dashX of [-1.1, 1.1])
+      strip(dashX - 0.075, dashX + 0.075, yTop, Math.max(1, spanH * 0.52), "#f8fafc", Material.LanePaint, z + 0.02);
+    for (const edgeX of [-3.78, 3.78])
+      strip(edgeX - 0.09, edgeX + 0.09, yTop, spanH + 1, "#f97316", Material.LanePaint, z + 0.02);
   }
 
+  const zLag = s.lastTravel * (1 - alpha);
   for (const e of s.entities) {
+    const z = e.z - zLag;
     switch (e.kind) {
       case "tree":
-        box(e.x, 0, e.z, 0.35, 1.1, "#7c4a21", 0);
-        box(e.x, 0.9, e.z, 1.7, 2.6, "#1e7a34", 0.8);
+        shadow(e.x, z, 1.6, 0.5);
+        box(e.x, 0, z, 0.35, 1.1, "#7c4a21", 0, Material.Trunk, e.x);
+        box(e.x, 0.9, z, 1.7, 2.6, "#1e7a34", 0.8, Material.Foliage, e.x * 3);
         break;
       case "obstacle-low":
-        box(e.x, 0, e.z, 1.9, 0.8, "#f97316", 0.08);
+        shadow(e.x, z, 2.0, 0.85);
+        box(e.x, 0, z, 1.9, 0.8, "#f97316", 0.08, Material.HazardLow, 0);
         break;
       case "obstacle-high":
-        box(e.x, 1.05, e.z, 1.9, 0.55, "#ef4444", 0.08);
-        box(e.x - 0.85, 0, e.z, 0.16, 1.6, "#991b1b", 0);
-        box(e.x + 0.85, 0, e.z, 0.16, 1.6, "#991b1b", 0);
+        shadow(e.x, z, 2.0, 0.7);
+        box(e.x, 1.05, z, 1.9, 0.55, "#ef4444", 0.08, Material.HazardHigh, 0);
+        box(e.x - 0.85, 0, z, 0.16, 1.6, "#991b1b", 0, Material.Flat, 0);
+        box(e.x + 0.85, 0, z, 0.16, 1.6, "#991b1b", 0, Material.Flat, 0);
         break;
       case "obstacle-full":
-        box(e.x, 0, e.z, 1.9, 2.1, "#7c3aed", 0.08);
+        shadow(e.x, z, 2.0, 0.9);
+        box(e.x, 0, z, 1.9, 2.1, "#7c3aed", 0.08, Material.HazardFull, 0);
         break;
-      case "coin":
-        box(e.x, e.y - 0.32, e.z, 0.64, 0.64, "#fbbf24", 0.32);
+      case "coin": {
+        const spin = s.time * 4.2 + e.z * 0.35;
+        const squash = Math.max(0.16, Math.min(1, Math.abs(Math.cos(spin))));
+        shadow(e.x, z, 0.7, 0.4);
+        box(e.x, e.y - 0.32, z, 0.64 * squash, 0.64, "#fbbf24", 0.32, Material.Coin, spin);
         break;
+      }
+      case "particle": {
+        const frac = Math.max(0, Math.min(1, (e.life ?? 0) / (e.maxLife ?? 1)));
+        const size = (e.size ?? 0.12) * (0.45 + 0.55 * frac);
+        box(e.x, e.y - size / 2, z, size, size, e.color ?? "#ffffff", size / 2, Material.Particle, frac);
+        break;
+      }
       case "player":
         break;
     }
   }
 
   const sliding = s.slideLeft > 0;
-  box(s.playerX, s.playerY, 0, 0.72, sliding ? 0.65 : 1.15, "#2563eb", 0.36);
+  const squash = s.squashLeft > 0 ? Math.min(1, s.squashLeft / 0.16) * 0.32 : 0;
+  const bodyH = (sliding ? 0.65 : 1.15) * (1 - squash);
+  const bodyW = 0.72 * (1 + squash * 0.7);
+  const lean = Math.max(-0.09, Math.min(0.09, s.playerVx * 0.012));
+  shadow(
+    playerX,
+    0,
+    0.95 / (1 + playerY * 0.55),
+    Math.max(0.25, Math.min(1, 1 - playerY * 0.32)),
+  );
+  box(playerX + lean, playerY, 0, bodyW, bodyH, "#2563eb", 0.36, Material.Player, lean);
   if (!sliding) {
-    box(s.playerX, s.playerY + 1.12, 0, 0.52, 0.52, "#f2c79b", 0.26);
-    box(s.playerX, s.playerY + 1.48, 0, 0.6, 0.2, "#f97316", 0.1);
+    box(playerX + lean * 1.8, playerY + bodyH - 0.03, 0, 0.52, 0.52, "#f2c79b", 0.26, Material.Flat, 0);
+    box(playerX + lean * 1.8, playerY + bodyH + 0.33, 0, 0.6, 0.2, "#f97316", 0.1, Material.Flat, 0);
   }
 
   out.sort((a, b) => a.z - b.z);
@@ -385,15 +826,16 @@ export function nativeDrawList(s: NativeRunner, width: number, height: number): 
 }
 
 // ------------------------------------------------------------------
-// Slice 2: wgpu surface payload + keyboard map (pure, tested)
+// wgpu surface payload + keyboard map (pure, tested)
 // ------------------------------------------------------------------
 
 /** Serialize a draw-list for Sevyn.gameRender (sevyn-gamed):
- * {"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z],...]} in
- * painter order. Coordinates rounded to 0.1px — the payload is
- * per-frame, precision past that is invisible. */
+ * {"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z,material,
+ * phase],...]} in painter order (slice 3; the daemon still
+ * accepts slice-2 7-field quads from older apps). */
 export function drawListJson(quads: Quad[], width: number, height: number): string {
   const r1 = (v: number): number => Math.round(v * 10) / 10;
+  const r2 = (v: number): number => Math.round(v * 100) / 100;
   return JSON.stringify({
     w: Math.round(width),
     h: Math.round(height),
@@ -405,15 +847,16 @@ export function drawListJson(quads: Quad[], width: number, height: number): stri
       q.color,
       r1(q.radius),
       r1(q.z),
+      q.material,
+      r2(q.phase),
     ]),
   });
 }
 
-/** Evdev keycode -> Runner input (Sevyn.onKey delivery, engine
- * slice 2: Fabric delivers unconsumed keys to the app — arrows
- * included, no capture field). Left/Right or A/D steer, Up/W/
- * Space/Enter jump+start, Down/S slide, P/Esc pause. Null for
- * keys the game does not use. */
+/** Evdev keycode -> Runner input (Sevyn.onKey delivery).
+ * Left/Right or A/D steer, Up/W/Space/Enter jump+start,
+ * Down/S slide, P/Esc pause, M mute (handled by the app via
+ * keyToAudioAction). Null for keys the game does not use. */
 export function keyToInput(key: number): Partial<NativeInput> | null {
   switch (key) {
     case 105: // KEY_LEFT
@@ -433,6 +876,22 @@ export function keyToInput(key: number): Partial<NativeInput> | null {
     case 25: // KEY_P
     case 1: // KEY_ESC
       return { pause: true };
+    default:
+      return null;
+  }
+}
+
+/** Audio keys: M mute toggle, +/- volume. */
+export function keyToAudioAction(
+  key: number,
+): "mute" | "volume-up" | "volume-down" | null {
+  switch (key) {
+    case 50: // KEY_M
+      return "mute";
+    case 13: // KEY_EQUAL (+)
+      return "volume-up";
+    case 12: // KEY_MINUS
+      return "volume-down";
     default:
       return null;
   }
@@ -459,4 +918,208 @@ export function surfaceLabel(reply: {
     kind +
     ")"
   );
+}
+
+// ------------------------------------------------------------------
+// Procedural audio — mirror of src/audio.rs
+// ------------------------------------------------------------------
+
+export const SAMPLE_RATE = 22050;
+
+export type SoundName =
+  | "coin"
+  | "jump"
+  | "slide"
+  | "land"
+  | "crash"
+  | "ui"
+  | "start"
+  | "loop";
+
+export const SOUND_DURATIONS: Record<SoundName, number> = {
+  coin: 0.28,
+  jump: 0.22,
+  slide: 0.3,
+  land: 0.18,
+  crash: 0.55,
+  ui: 0.09,
+  start: 0.45,
+  loop: 8.0,
+};
+
+export const SOUND_FILES: Record<SoundName, string> = {
+  coin: "coin.wav",
+  jump: "jump.wav",
+  slide: "slide.wav",
+  land: "land.wav",
+  crash: "crash.wav",
+  ui: "ui.wav",
+  start: "start.wav",
+  loop: "loop.wav",
+};
+
+/** Bundled-asset path inside an installed .sevyn package
+ * (loader extracts to /var/lib/sevyn/apps/<id>/). */
+export function soundAssetPath(appId: string, sound: SoundName): string {
+  return "/var/lib/sevyn/apps/" + appId + "/assets/sounds/" + SOUND_FILES[sound];
+}
+
+function synthNoise(state: { v: number }): number {
+  state.v = (state.v * 1103515245 + 12345) & 0x7fffffff;
+  return state.v / 0x3fffffff - 1;
+}
+
+const sine = (phase: number): number => Math.sin(phase * Math.PI * 2);
+const square = (phase: number): number => (phase - Math.floor(phase) < 0.5 ? 1 : -1);
+const triangle = (phase: number): number =>
+  2 * Math.abs(2 * (phase - Math.floor(phase + 0.5))) - 1;
+const decay = (t: number, duration: number): number => Math.exp((-4 * t) / duration);
+
+function loopSample(
+  t: number,
+  noise: { v: number },
+  lp: { v: number },
+): number {
+  const chords: [number, number[]][] = [
+    [110.0, [440.0, 523.25, 659.25, 880.0]],
+    [87.31, [349.23, 440.0, 523.25, 698.46]],
+    [130.81, [523.25, 659.25, 783.99, 1046.5]],
+    [98.0, [392.0, 493.88, 587.33, 783.99]],
+  ];
+  const chord = Math.min(3, Math.floor(t / 2));
+  const [root, arp] = chords[chord];
+  const ct = t - chord * 2;
+  const eighth = Math.floor(ct / 0.25);
+  const bt = ct - eighth * 0.25;
+  const bassF = eighth % 4 === 3 ? root * 2 : root;
+  const bass = triangle(bassF * bt) * decay(bt, 0.24) * 0.42;
+  const sixteenth = Math.floor(ct / 0.125);
+  const at = ct - sixteenth * 0.125;
+  const arpV = square(arp[sixteenth % 4] * at) * decay(at, 0.11) * 0.13;
+  const n = synthNoise(noise);
+  lp.v += 0.65 * (n - lp.v);
+  const hat =
+    eighth % 2 === 1 && bt < 0.045 ? (n - lp.v) * decay(bt, 0.045) * 0.16 : 0;
+  return bass + arpV + hat;
+}
+
+/** Render one sound to mono PCM in [-1, 1]. Deterministic;
+ * identical recipes/constants to src/audio.rs. */
+export function synthPcm(sound: SoundName, volume = 1): Float32Array {
+  const vol = Math.max(0, Math.min(1, volume));
+  const duration = SOUND_DURATIONS[sound];
+  const count = Math.round(duration * SAMPLE_RATE);
+  const out = new Float32Array(count);
+  const noise = { v: 0x5eed };
+  const lp = { v: 0 };
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    let v = 0;
+    switch (sound) {
+      case "coin":
+        v =
+          t < 0.09
+            ? sine(987.77 * t) * decay(t, 0.09) * 0.55
+            : sine(1318.51 * (t - 0.09)) * decay(t - 0.09, duration - 0.09) * 0.55;
+        break;
+      case "jump": {
+        const f = 300 + 420 * (t / duration);
+        v = sine(f * t) * decay(t, duration) * 0.5;
+        break;
+      }
+      case "slide": {
+        const n = synthNoise(noise);
+        const alpha = 0.35 * (1 - t / duration) + 0.04;
+        lp.v += alpha * (n - lp.v);
+        v = lp.v * Math.sin((t / duration) * Math.PI) * 0.9;
+        break;
+      }
+      case "land": {
+        const n = synthNoise(noise);
+        lp.v += 0.18 * (n - lp.v);
+        v = (sine(85 * t) * 0.8 + lp.v * 0.35) * decay(t, duration);
+        break;
+      }
+      case "crash": {
+        const n = synthNoise(noise);
+        lp.v += 0.5 * (n - lp.v);
+        const f = 220 - 160 * (t / duration);
+        v = (lp.v * 0.85 + square(f * t) * 0.22) * decay(t, duration);
+        break;
+      }
+      case "ui":
+        v = sine(659.25 * t) * decay(t, duration) * 0.45;
+        break;
+      case "start": {
+        const notes = [523.25, 659.25, 783.99, 1046.5];
+        const step = duration / 4;
+        const idx = Math.min(3, Math.floor(t / step));
+        const t2 = t - idx * step;
+        v = triangle(notes[idx] * t2) * decay(t2, step * 1.6) * 0.55;
+        break;
+      }
+      case "loop": {
+        const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
+        v = loopSample(t, noise, lp) * fade;
+        break;
+      }
+    }
+    out[i] = Math.max(-1, Math.min(1, v * vol));
+  }
+  return out;
+}
+
+/** Encode a sound as 16-bit mono WAV bytes (audiod's format). */
+export function synthWavBytes(sound: SoundName, volume = 1): Uint8Array {
+  const pcm = synthPcm(sound, volume);
+  const bytes = new Uint8Array(44 + pcm.length * 2);
+  const view = new DataView(bytes.buffer);
+  const writeAscii = (offset: number, text: string): void => {
+    for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i);
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, SAMPLE_RATE, true);
+  view.setUint32(28, SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) {
+    view.setInt16(44 + i * 2, Math.round(pcm[i] * 32767), true);
+  }
+  return bytes;
+}
+
+/** Playback state: volume, mute, honest availability. The
+ * platform layer sets `unavailable` from its audio probe;
+ * planSound then refuses with that reason. */
+export interface GameAudioState {
+  volume: number; // 0..1
+  muted: boolean;
+  unavailable: string | null;
+}
+
+export function newGameAudio(): GameAudioState {
+  return { volume: 0.8, muted: false, unavailable: null };
+}
+
+export function planSound(
+  audio: GameAudioState,
+  sound: SoundName,
+): { ok: true; sound: SoundName; volume: number } | { ok: false; reason: string } {
+  if (audio.unavailable) return { ok: false, reason: "audio unavailable: " + audio.unavailable };
+  if (audio.muted) return { ok: false, reason: "muted" };
+  return { ok: true, sound, volume: Math.max(0, Math.min(1, audio.volume)) };
+}
+
+export function audioLabel(audio: GameAudioState): string {
+  if (audio.unavailable) return "Sound unavailable (" + audio.unavailable + ")";
+  if (audio.muted) return "Sound off";
+  return "Sound on · vol " + Math.round(audio.volume * 100);
 }

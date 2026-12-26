@@ -33,10 +33,14 @@ struct Viewport { size: vec2<f32>, _pad: vec2<f32> };
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) color: vec4<f32>,
-  @location(1) local: vec2<f32>,   // pixels from quad centre
+  @location(1) local: vec2<f32>,
   @location(2) half_size: vec2<f32>,
   @location(3) radius: f32,
   @location(4) shade: f32,
+  @location(5) material: f32,
+  @location(6) phase: f32,
+  @location(7) uv: vec2<f32>,
+  @location(8) screen: vec2<f32>,
 };
 
 @vertex
@@ -44,9 +48,8 @@ fn vs_main(
   @builtin(vertex_index) vi: u32,
   @location(0) rect: vec4<f32>,
   @location(1) color: vec4<f32>,
-  @location(2) radius_shade: vec2<f32>,
+  @location(2) extra: vec4<f32>,
 ) -> VsOut {
-  // Two triangles, corners in order: TL TR BL / TR BR BL.
   var corners = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
     vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
@@ -62,25 +65,111 @@ fn vs_main(
   out.color = color;
   out.local = (c - vec2<f32>(0.5, 0.5)) * rect.zw;
   out.half_size = rect.zw * 0.5;
-  out.radius = radius_shade.x;
-  out.shade = radius_shade.y;
+  out.radius = extra.x;
+  out.shade = extra.y;
+  out.material = extra.z;
+  out.phase = extra.w;
+  out.uv = c;
+  out.screen = px / viewport.size;
   return out;
+}
+
+fn hash(p: vec2<f32>) -> f32 {
+  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn grain(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i), hash(i + vec2<f32>(1.0, 0.0)), u.x),
+    mix(hash(i + vec2<f32>(0.0, 1.0)), hash(i + vec2<f32>(1.0, 1.0)), u.x),
+    u.y,
+  );
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  // Rounded-rect SDF coverage (1px AA fringe).
   let r = min(in.radius, min(in.half_size.x, in.half_size.y));
   let q = abs(in.local) - (in.half_size - vec2<f32>(r, r));
   let d = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
   let coverage = clamp(0.5 - d, 0.0, 1.0);
   if (coverage <= 0.0) { discard; }
-  // Directional light: top of the quad catches the light.
+  let mat = i32(in.material + 0.5);
+  var rgb = in.color.rgb;
+  var alpha = in.color.a;
   let t = clamp(in.local.y / max(in.half_size.y, 1.0) * 0.5 + 0.5, 0.0, 1.0);
-  let light = mix(1.08, 0.88, t) * in.shade;
-  return vec4<f32>(in.color.rgb * light, in.color.a * coverage);
+  var light = mix(1.08, 0.88, t) * in.shade;
+
+  if (mat == 4) {
+    let top = vec3<f32>(0.36, 0.66, 0.92);
+    let horizon = vec3<f32>(0.84, 0.95, 1.0);
+    rgb = mix(top, horizon, clamp(in.screen.y / 0.62, 0.0, 1.0));
+    let sun_d = distance(in.screen * vec2<f32>(1.6, 1.0), vec2<f32>(1.25, 0.16));
+    rgb += vec3<f32>(1.0, 0.92, 0.66) * pow(clamp(1.0 - sun_d, 0.0, 1.0), 3.0) * 0.55;
+    light = 1.0;
+  } else if (mat == 1) {
+    let n = grain(vec2<f32>(in.local.x * 0.32, in.local.y * 0.32 + in.phase * 7.0));
+    let speckle = hash(floor(vec2<f32>(in.local.x * 0.9, in.local.y * 0.9 + in.phase * 19.0)));
+    rgb *= 0.80 + n * 0.34 + step(0.93, speckle) * 0.28;
+    let wear = smoothstep(0.30, 0.0, abs(fract(in.uv.x * 3.0) - 0.5));
+    rgb *= 1.0 - wear * 0.10;
+  } else if (mat == 2) {
+    let blades = grain(vec2<f32>(in.local.x * 1.4 + in.phase * 2.0, in.local.y * 0.22));
+    let patches = grain(vec2<f32>(in.uv.x * 9.0, in.phase * 0.55));
+    rgb *= 0.72 + blades * 0.36 + patches * 0.12;
+    rgb = mix(rgb, rgb * vec3<f32>(0.82, 1.08, 0.78), patches * 0.6);
+  } else if (mat == 3) {
+    let chip = grain(vec2<f32>(in.local.x * 0.7, in.local.y * 0.7 + in.phase * 11.0));
+    alpha *= 0.72 + chip * 0.28;
+    rgb *= 0.90 + chip * 0.14;
+  } else if (mat == 5) {
+    let c = in.local / max(in.half_size, vec2<f32>(1.0, 1.0));
+    let dist = length(c);
+    let rim = smoothstep(0.68, 0.80, dist) * smoothstep(1.0, 0.92, dist);
+    rgb = mix(rgb, rgb * vec3<f32>(0.72, 0.52, 0.10), rim * 0.85);
+    let shine = pow(clamp(1.0 - distance(c, vec2<f32>(-0.34, -0.38)), 0.0, 1.0), 2.4);
+    rgb += vec3<f32>(1.0, 0.94, 0.72) * shine * (0.35 + 0.30 * abs(sin(in.phase)));
+    let emboss = smoothstep(0.05, 0.0, abs(dist - 0.52));
+    rgb *= 1.0 - emboss * 0.16;
+    light = mix(1.04, 0.96, t) * in.shade;
+  } else if (mat == 6 || mat == 7 || mat == 8) {
+    let stripe = step(0.5, fract((in.local.x + in.local.y) / 15.0));
+    let dark = vec3<f32>(0.10, 0.11, 0.14);
+    if (mat == 8) {
+      rgb = mix(rgb, rgb * 1.35 + vec3<f32>(0.08, 0.03, 0.14), stripe * 0.75);
+    } else {
+      rgb = mix(rgb, dark, stripe * 0.82);
+    }
+    let frame = step(in.uv.x, 0.045) + step(0.955, in.uv.x)
+      + step(in.uv.y, 0.07) + step(0.93, in.uv.y);
+    rgb *= 1.0 - clamp(frame, 0.0, 1.0) * 0.30;
+  } else if (mat == 9) {
+    let leaves = grain(vec2<f32>(in.local.x * 0.30 + in.phase, in.local.y * 0.30));
+    let clumps = grain(vec2<f32>(in.local.x * 0.08 + in.phase * 0.4, in.local.y * 0.08));
+    rgb *= 0.66 + leaves * 0.55 + clumps * 0.28;
+    rgb = mix(rgb, rgb * vec3<f32>(0.80, 1.14, 0.76), (1.0 - t) * 0.45);
+  } else if (mat == 10) {
+    let bark = 0.78 + 0.22 * sin(in.local.x * 1.7 + in.phase)
+      + grain(vec2<f32>(in.local.x * 0.6, in.local.y * 0.18)) * 0.18;
+    rgb *= bark;
+  } else if (mat == 11) {
+    let seam = smoothstep(0.035, 0.0, abs(in.uv.x - 0.5));
+    rgb *= 0.94 + grain(in.local * 0.55) * 0.10 - seam * 0.14;
+    rgb *= 0.86 + 0.14 * sin(in.uv.x * 3.14159);
+  } else if (mat == 12) {
+    let c = in.local / max(in.half_size, vec2<f32>(1.0, 1.0));
+    alpha *= clamp(1.15 - length(c), 0.0, 1.0);
+    light = 1.0;
+  } else if (mat == 13) {
+    let c = in.local / max(in.half_size, vec2<f32>(1.0, 1.0));
+    alpha *= clamp(1.1 - length(c), 0.0, 1.0);
+    light = 1.0;
+  }
+  return vec4<f32>(rgb * light, alpha * coverage);
 }
 "#;
+
 
 /// What adapter the backend actually got — reported to the app
 /// so the surface label is honest (software is labeled software).
@@ -176,9 +265,9 @@ impl WgpuRenderer {
             bind_group_layouts: &[&bind_layout],
             push_constant_ranges: &[],
         });
-        // Instance layout: rect(4) + color(4) + radius/shade(2).
+        // Instance layout: rect(4) + color(4) + radius/shade/material/phase(4).
         let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: 40,
+            array_stride: 48,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -192,7 +281,7 @@ impl WgpuRenderer {
                     shader_location: 1,
                 },
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x2,
+                    format: wgpu::VertexFormat::Float32x4,
                     offset: 32,
                     shader_location: 2,
                 },
@@ -277,18 +366,20 @@ impl WgpuRenderer {
         });
         let view = texture.create_view(&Default::default());
 
-        // Instance buffer (40 bytes per instance).
-        let mut bytes = Vec::with_capacity(instances.len() * 40);
+        // Instance buffer (48 bytes per instance).
+        let mut bytes = Vec::with_capacity(instances.len() * 48);
         for i in instances {
             for v in i.rect.iter().chain(i.color.iter()) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             bytes.extend_from_slice(&i.radius.to_le_bytes());
             bytes.extend_from_slice(&i.shade.to_le_bytes());
+            bytes.extend_from_slice(&i.material.to_le_bytes());
+            bytes.extend_from_slice(&i.phase.to_le_bytes());
         }
         let instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
-            size: bytes.len().max(40) as u64,
+            size: bytes.len().max(48) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -413,10 +504,12 @@ mod tests {
         let quads = draw_list(&r, 320.0, 240.0);
         let rgba = renderer.render(&quads, 320, 240).expect("render");
         assert_eq!(rgba.len(), 320 * 240 * 4);
-        // Sky at top, track/player below: not a blank frame.
+        // Sky gradient at top, track/player below: not blank.
+        // (Slice 3 sky bands shade procedurally; the top row is
+        // the gradient top, bluer than the flat SKY clear.)
         let sky = parse_hex_color(SKY_HEX).unwrap();
         let top = &rgba[0..4];
-        assert!((top[0] as f32 / 255.0 - sky[0]).abs() < 0.05, "sky clear");
+        assert!(top[2] > top[0], "sky gradient blue-dominant: {top:?}");
         let non_sky = rgba
             .chunks_exact(4)
             .filter(|p| (p[0] as f32 / 255.0 - sky[0]).abs() > 0.05)

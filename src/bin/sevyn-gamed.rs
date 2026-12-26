@@ -18,7 +18,9 @@
 //!              the app then falls back to RN Views, labeled.
 //!   RENDER <id 1..4> <json>
 //!          json = {"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",
-//!                  radius,z],...]} (painter order)
+//!                  radius,z,material,phase],...]} (painter
+//!                  order; slice-2 7-field quads still accepted,
+//!                  rendered flat — see protocol.rs)
 //!          -> {"ok":true,"frame":N,"backend":...,...}
 //! Env: SEVYN_GAME_SOCK overrides the socket path (tests).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
@@ -29,7 +31,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sevyn_game_engine::render::Quad;
+use sevyn_game_engine::protocol::parse_draw_list;
 use sevyn_game_engine::wgpu_backend::WgpuRenderer;
 
 // sevynos v2/game/game-frame.h constants (mirrored; keep in lockstep).
@@ -120,113 +122,6 @@ impl Segment {
     }
 }
 
-/// Minimal scanner for the RENDER payload: numbers and "#hex"
-/// strings in order. Shape is ours (host forwards app JSON
-/// verbatim); anything malformed is an error reply, never a
-/// panic. Returns (w, h, quads) with leaked colour strings
-/// (bounded: one frame's colours, daemon-lifetime leak per
-/// distinct string is avoided by interning in a small cache).
-fn parse_render(
-    json: &str,
-    intern: &mut HashMap<String, &'static str>,
-) -> Result<(u32, u32, Vec<Quad>), String> {
-    // Tokenize: numbers (with -/.) and quoted strings.
-    let bytes = json.as_bytes();
-    let mut i = 0;
-    let mut nums: Vec<f64> = Vec::new();
-    let mut quads: Vec<Quad> = Vec::new();
-    let mut width = 0u32;
-    let mut height = 0u32;
-    // First two numbers are w,h (host sends {"w":..,"h":..,...}).
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() && bytes[end] != b'"' {
-                    end += 1;
-                }
-                let s = &json[start..end];
-                if s.starts_with('#') {
-                    // Colour: previous 4 nums are x,y,w,h; the
-                    // next 2 (radius,z) are read after.
-                    if nums.len() < 4 {
-                        return Err("quad colour before rect".into());
-                    }
-                    let n = nums.len();
-                    let (x, y, w, h) = (
-                        nums[n - 4] as f32,
-                        nums[n - 3] as f32,
-                        nums[n - 2] as f32,
-                        nums[n - 1] as f32,
-                    );
-                    let color: &'static str = match intern.get(s) {
-                        Some(c) => c,
-                        None => {
-                            let leaked: &'static str =
-                                Box::leak(s.to_string().into_boxed_str());
-                            intern.insert(s.to_string(), leaked);
-                            leaked
-                        }
-                    };
-                    quads.push(Quad {
-                        x,
-                        y,
-                        w,
-                        h,
-                        color,
-                        radius: 0.0,
-                        z: 0.0,
-                    });
-                    // Mark rect consumed so radius/z land in a
-                    // fresh window; keep a sentinel count.
-                    nums.clear();
-                    nums.push(f64::NAN); // awaiting radius
-                }
-                i = end + 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit()
-                        || matches!(bytes[i], b'-' | b'.' | b'e' | b'E' | b'+'))
-                {
-                    i += 1;
-                }
-                let v: f64 = json[start..i]
-                    .parse()
-                    .map_err(|_| "bad number in render payload".to_string())?;
-                if width == 0 {
-                    width = v as u32;
-                } else if height == 0 {
-                    height = v as u32;
-                } else if nums.len() == 1 && nums[0].is_nan() {
-                    // radius for the quad just pushed
-                    if let Some(q) = quads.last_mut() {
-                        q.radius = v as f32;
-                    }
-                    nums[0] = f64::INFINITY; // awaiting z
-                } else if nums.len() == 1 && nums[0].is_infinite() {
-                    if let Some(q) = quads.last_mut() {
-                        q.z = v as f32;
-                    }
-                    nums.clear();
-                } else {
-                    nums.push(v);
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    if width == 0 || height == 0 || width > MAX_W || height > MAX_H {
-        return Err(format!("bad frame size {width}x{height}"));
-    }
-    if quads.len() > 4096 {
-        return Err("too many quads".into());
-    }
-    Ok((width, height, quads))
-}
-
 struct Daemon {
     renderer: Result<WgpuRenderer, String>,
     segments: HashMap<u32, Segment>,
@@ -279,7 +174,7 @@ impl Daemon {
                     )
                 }
             };
-            let (w, h, quads) = match parse_render(json, &mut self.intern) {
+            let (w, h, quads) = match parse_draw_list(json, &mut self.intern) {
                 Ok(v) => v,
                 Err(e) => {
                     return format!(

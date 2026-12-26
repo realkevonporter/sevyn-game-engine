@@ -1,8 +1,8 @@
 [package]
 name = "sevyn-game-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list, wgpu backend behind the draw-list (sevyn-gamed surface host)"
+description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite, procedural audio synth, wgpu backend (sevyn-gamed surface host)"
 license = "GPL-3.0-or-later"
 
 # Slice 1 was zero-dep (hand-rolled ECS over Bevy: pre-1.0, large
@@ -28,3 +28,7 @@ required-features = ["wgpu"]
 
 [profile.release]
 strip = true
+
+[[example]]
+name = "render_frame"
+required-features = ["wgpu"]
