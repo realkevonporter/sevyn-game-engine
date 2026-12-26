@@ -1699,14 +1699,14 @@ const SESSION_DIGITS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export function parseSessionCode(code: string): string | null {
   const cleaned = code.replace(/[-\s]/g, "").toUpperCase();
   if (cleaned.length === 0 || cleaned.length > 10) return null;
-  let value = 0n;
+  let value = BigInt(0);
   for (const c of cleaned) {
     const digit = SESSION_DIGITS.indexOf(c);
     if (digit < 0) return null;
-    value = value * 32n + BigInt(digit);
+    value = value * BigInt(32) + BigInt(digit);
   }
-  const port = Number(value & 0xffffn);
-  const ipNum = Number(value >> 16n);
+  const port = Number(value & BigInt(0xffff));
+  const ipNum = Number(value >> BigInt(16));
   if (port === 0) return null;
   const ip = [
     (ipNum >>> 24) & 255,
@@ -1726,12 +1726,12 @@ export function sessionCode(addr: string): string | null {
     (Number(match[2]) << 16) |
     (Number(match[3]) << 8) |
     Number(match[4]);
-  let value = (BigInt(ip >>> 0) << 16n) | BigInt(Number(match[5]));
+  let value = (BigInt(ip >>> 0) << BigInt(16)) | BigInt(Number(match[5]));
   let chars = "";
   do {
-    chars = SESSION_DIGITS[Number(value % 32n)] + chars;
-    value /= 32n;
-  } while (value > 0n);
+    chars = SESSION_DIGITS[Number(value % BigInt(32))] + chars;
+    value /= BigInt(32);
+  } while (value > BigInt(0));
   chars = chars.padStart(10, "0");
   return chars.slice(0, 5) + "-" + chars.slice(5);
 }
