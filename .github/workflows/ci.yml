@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The engine core is zero-dep; cargo test proves sim
+# determinism/collision/coin/free-lane + draw-list->instance
+# parity. The wgpu feature test renders a real frame when an
+# adapter exists (llvmpipe GL on the runner) and skips honestly
+# when none does. Moved here from sevynos quality.yml when the
+# engine split into its own repo (2026-12-25); sevynos now
+# verifies the pin/fetch and builds sevyn-gamed from the pinned
+# tree instead of carrying the crate in-tree.
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust (pinned, same as SevynOS host builds)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Test the engine core
+        run: cargo test
+      - name: Test the wgpu backend + build sevyn-gamed
+        run: |
+          cargo test --features wgpu
+          cargo build --release --locked --features wgpu --bin sevyn-gamed
+          ls -l target/release/sevyn-gamed
