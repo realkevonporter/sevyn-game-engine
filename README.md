@@ -45,6 +45,23 @@ still builds/tests alone.
 - `src/physics.rs` — physics-lite: AABB + swept (continuous)
   collision, critically-damped lane spring, gravity jump arc
   with a heavier fall. Pure, unit-tested, TS-mirrored.
+- `src/rigid.rs` — rigid-body physics (0.9.0): static/dynamic/
+  kinematic bodies, sphere/box/capsule/compound shapes,
+  spatial-hash broadphase, sequential-impulse solver (friction,
+  restitution, positional correction), distance/ball/hinge
+  joints (limits + motor), swept-AABB CCD, raycast/overlap,
+  triggers + contact events, sleeping, deterministic fixed
+  step with substeps and a replay checksum. Zero-dep.
+  Honest limits: CCD is swept-AABB (conservative for rotated
+  shapes), capsule-box is alternating-projection closest
+  point, inertia is diagonal-local, no warm-starting.
+- `src/streaming.rs` — world streaming (0.9.0): grid cells
+  with a hard residency budget (bytes + count), priority by
+  distance + velocity-lookahead prefetch + frustum, load/
+  unload hysteresis (thrash counted in stats), async-shaped
+  load queue with concurrency caps and eviction, frustum
+  culling, LOD selection with hysteresis, instancing batcher.
+  GPU skinning is not in this slice (CPU skinning stands).
 - `src/render.rs` — FOV-62 camera projection to a painter-ordered
   draw-list: the render contract every backend consumes. Every
   quad carries a procedural `Material` id + phase (asphalt,
