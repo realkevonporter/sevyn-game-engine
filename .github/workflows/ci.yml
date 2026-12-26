@@ -30,3 +30,11 @@ jobs:
           cargo test --features wgpu
           cargo build --release --locked --features wgpu --bin sevyn-gamed
           ls -l target/release/sevyn-gamed
+      - name: Cook the coin asset + render the glTF model
+        run: |
+          cargo run --features textures --bin sevyn-cook -- assets/coin.glb --out "$RUNNER_TEMP/cooked"
+          cat "$RUNNER_TEMP/cooked/assets/asset-manifest.json"
+          # No adapter on the runner = honest skip (same as the
+          # wgpu tests); with an adapter the PPM must exist.
+          cargo run --features wgpu --example render_model -- assets/coin.glb "$RUNNER_TEMP/coin.ppm" | tee "$RUNNER_TEMP/render.log"
+          grep -q "goldish_px=" "$RUNNER_TEMP/render.log" && ls -l "$RUNNER_TEMP/coin.ppm" || grep -q "honest skip" "$RUNNER_TEMP/render.log"

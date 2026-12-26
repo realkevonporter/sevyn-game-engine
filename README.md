@@ -5,8 +5,10 @@ hand-rolled Rust ECS core with a fixed-timestep sim, an FOV-62
 projection draw-list with procedural materials, ECS particles
 and camera juice, formalized physics-lite (spring lanes,
 buffered/coyote input, swept AABB collision, render
-interpolation), a procedural audio synth, and a wgpu backend
-behind that draw-list,
+interpolation), a procedural audio synth, a glTF 2.0 asset
+pipeline (loader, cook/manifest, textured wgpu mesh rendering
+with depth + lighting), and a wgpu backend behind that
+draw-list,
 exposed to developers through a React Native / TypeScript API
 (`ts/engine.ts`, Three.js-familiar Scene/Camera/Mesh shapes).
 Three.js stays the web/embed layer; this is the native path.
@@ -54,7 +56,11 @@ still builds/tests alone.
   `examples/gen_sounds.rs` writes the WAVs the SevynOS Runner
   bundle carries for audiod (apps cannot synthesize to disk).
 - `src/protocol.rs` — the sevyn-gamed RENDER payload parser
-  (slice-3 material/phase quads; slice-2 quads still accepted).
+  (slice-3 material/phase quads; slice-2 quads still accepted;
+  slice-4 optional `camera3d` + `meshes` glTF instances the
+  daemon loads from allowlisted paths, caches by mtime+size,
+  and draws textured/depth-tested interleaved by painter z;
+  the reply carries per-model stats for editor inspectors).
 - `src/instance.rs` — draw-list -> GPU instances (colour parse,
   distance fog to sky, directional shade), pure + unit-tested
   for 1:1 parity with the draw-list.
@@ -77,6 +83,27 @@ still builds/tests alone.
   expose subsurface placement to app windows yet); no WebView
   or canvas anywhere. `sevyn-gamed --selftest` renders one
   Runner frame and prints the adapter + checksum.
+- `src/gltf.rs` — glTF 2.0 loader (slice 4): .gltf JSON and
+  .glb binary, buffers/bufferViews/accessors (all component
+  types, normalized, interleaved), meshes/primitives
+  (POSITION/NORMAL/TEXCOORD_0), PBR base-colour factor +
+  texture, embedded/external/data-URI images (PNG/JPEG decoded
+  via the `image` crate, feature `textures` — MIT/Apache-2.0,
+  png+jpeg only), node hierarchy flattened to world space,
+  cameras. Skinning/animation/morphs/extensions are named in
+  model warnings, never faked (bind/static pose renders).
+  Hand-rolled over `src/json.rs` so the core stays zero-dep.
+- `src/mesh.rs` — model/mesh types + Mat4/TRS/orbit camera math.
+- `src/cook.rs` + `src/bin/sevyn-cook.rs` — asset cook step:
+  validates models/textures/sounds/scenes for real, packs them
+  under `assets/` with a content-hashed `asset-manifest.json`
+  (sha256, bytes, triangle/texture stats, warnings) + size
+  report. A broken model fails the cook, not the player.
+- `assets/coin.glb` — the Runner coin as a real glTF asset
+  (procedural disc + generated PNG face texture,
+  `examples/gen_coin.rs`); the Runner bundle ships it and
+  sevyn-gamed renders every track coin from it.
+  `examples/render_model.rs` dumps a model render to PPM.
 - `ts/engine.ts` — the developer-facing RN/TypeScript API plus a
   sim mirror implementing the identical constants and rules as
   the Rust crate. Keep constants in lockstep with `src/runner.rs`.
@@ -93,6 +120,8 @@ cargo test --features wgpu    # backend; renders a real frame when
                               # an adapter exists, skips honestly
                               # when none does
 cargo build --release --locked --features wgpu --bin sevyn-gamed
+cargo run --features textures --bin sevyn-cook -- assets/coin.glb --out /tmp/cooked
+cargo run --features wgpu --example render_model -- assets/coin.glb /tmp/coin.ppm
 ```
 
 CI (`.github/workflows/ci.yml`) runs exactly these.

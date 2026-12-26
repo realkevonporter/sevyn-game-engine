@@ -22,6 +22,12 @@
 //!                  order; slice-2 7-field quads still accepted,
 //!                  rendered flat — see protocol.rs)
 //!          -> {"ok":true,"frame":N,"backend":...,...}
+//! Slice 4: payload may add "camera3d":{eye,target,fov} and
+//! "meshes":[{model,pos,rotY,rotX,scale,wireframe,tint}] —
+//! glTF models loaded from allowlisted paths (installed app
+//! assets / editor projects), cached by mtime+size, drawn
+//! textured with depth interleaved by painter z. The reply
+//! carries per-model stats for the editor inspector.
 //! Env: SEVYN_GAME_SOCK overrides the socket path (tests).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -31,8 +37,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sevyn_game_engine::protocol::parse_draw_list;
-use sevyn_game_engine::wgpu_backend::WgpuRenderer;
+use std::sync::Arc;
+
+use sevyn_game_engine::mesh::{mat_instance, Model};
+use sevyn_game_engine::protocol::parse_frame;
+use sevyn_game_engine::wgpu_backend::{MeshDraw, WgpuRenderer};
 
 // sevynos v2/game/game-frame.h constants (mirrored; keep in lockstep).
 const GAME_FRAME_MAGIC: u64 = 0x5345_5659_4e47_414d; // "SEVYNGAM"
@@ -127,6 +136,75 @@ struct Daemon {
     segments: HashMap<u32, Segment>,
     intern: HashMap<String, &'static str>,
     frames: u64,
+    /// Loaded glTF models by path, invalidated by mtime+size so
+    /// the editor's play-in-editor picks up re-cooked assets.
+    models: HashMap<String, (u64, u64, u64, Arc<Model>)>, // (mtime, size, cache_key, model)
+}
+
+/// Model paths a client may ask the daemon to load (slice 4).
+/// Installed app assets, editor projects, and system assets —
+/// never arbitrary filesystem reads. The RN host already gates
+/// on the "game" permission; this is defence in depth.
+fn model_path_allowed(path: &str) -> bool {
+    if path.contains("..") || !path.starts_with('/') {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".glb") || lower.ends_with(".gltf")) {
+        return false;
+    }
+    path.starts_with("/var/lib/sevyn/apps/")
+        || path.starts_with("/data/Projects/")
+        || path.starts_with("/usr/share/sevyn/")
+        || std::env::var("SEVYN_GAME_MODEL_ROOT")
+            .map(|root| !root.is_empty() && path.starts_with(&root))
+            .unwrap_or(false)
+}
+
+impl Daemon {
+    fn load_model(&mut self, path: &str) -> Result<(u64, Arc<Model>), String> {
+        if !model_path_allowed(path) {
+            return Err(format!("model path not allowed: {path}"));
+        }
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("model {path}: {e}"))?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let size = meta.len();
+        if let Some((m, s, key, model)) = self.models.get(path) {
+            if *m == mtime && *s == size {
+                return Ok((*key, model.clone()));
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("model {path}: {e}"))?;
+        let base = std::path::Path::new(path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let model = sevyn_game_engine::gltf::load_model(path, &bytes, &|uri| {
+            if uri.contains("..") || uri.starts_with('/') {
+                return Err(format!("refusing external path {uri:?}"));
+            }
+            std::fs::read(base.join(uri)).map_err(|e| e.to_string())
+        })?;
+        let key = {
+            let digest = sevyn_game_engine::sha256::sha256(
+                format!("{path}:{mtime}:{size}").as_bytes(),
+            );
+            u64::from_le_bytes(digest[0..8].try_into().unwrap()) | 1
+        };
+        let model = Arc::new(model);
+        if self.models.len() > 32 {
+            self.models.clear();
+        }
+        self.models
+            .insert(path.to_string(), (mtime, size, key, model.clone()));
+        Ok((key, model))
+    }
 }
 
 impl Daemon {
@@ -165,16 +243,13 @@ impl Daemon {
             if !(1..=4).contains(&id) {
                 return "{\"ok\":false,\"error\":\"surface id must be 1..4\"}".into();
             }
-            let renderer = match &self.renderer {
-                Ok(r) => r,
-                Err(e) => {
-                    return format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}",
-                        json_escape(e)
-                    )
-                }
-            };
-            let (w, h, quads) = match parse_draw_list(json, &mut self.intern) {
+            if let Err(e) = &self.renderer {
+                return format!(
+                    "{{\"ok\":false,\"error\":\"{}\"}}",
+                    json_escape(e)
+                );
+            }
+            let frame = match parse_frame(json, &mut self.intern) {
                 Ok(v) => v,
                 Err(e) => {
                     return format!(
@@ -183,7 +258,73 @@ impl Daemon {
                     )
                 }
             };
-            let rgba = match renderer.render(&quads, w, h) {
+            let (w, h) = (frame.width, frame.height);
+            // Load/cache glTF models first (mutable cache), then
+            // borrow the renderer. Model stats ride the reply so
+            // the editor inspector shows real numbers.
+            let mut loaded: Vec<(u64, Arc<Model>)> = Vec::new();
+            let mut model_stats: Vec<String> = Vec::new();
+            for req in &frame.meshes {
+                match self.load_model(&req.model) {
+                    Ok((key, model)) => {
+                        if !model_stats.iter().any(|s| s.contains(&json_escape(&req.model))) {
+                            let warnings: Vec<String> = model
+                                .warnings
+                                .iter()
+                                .map(|w| format!("\"{}\"", json_escape(w)))
+                                .collect();
+                            let materials: Vec<String> = model
+                                .meshes
+                                .iter()
+                                .map(|m| {
+                                    format!(
+                                        "{{\"mesh\":\"{}\",\"material\":\"{}\",\"tris\":{},\"texture\":{}}}",
+                                        json_escape(&m.name),
+                                        json_escape(&m.material_name),
+                                        m.triangle_count(),
+                                        m.texture.is_some()
+                                    )
+                                })
+                                .collect();
+                            model_stats.push(format!(
+                                "{{\"path\":\"{}\",\"tris\":{},\"verts\":{},\"meshes\":{},\"materials\":[{}],\"textures\":{},\"nodes\":{},\"boundsMin\":[{},{},{}],\"boundsMax\":[{},{},{}],\"warnings\":[{}]}}",
+                                json_escape(&req.model),
+                                model.triangle_count(),
+                                model.vertex_count(),
+                                model.meshes.len(),
+                                materials.join(","),
+                                model.texture_count,
+                                model.node_count,
+                                model.bounds.min[0], model.bounds.min[1], model.bounds.min[2],
+                                model.bounds.max[0], model.bounds.max[1], model.bounds.max[2],
+                                warnings.join(",")
+                            ));
+                        }
+                        loaded.push((key, model));
+                    }
+                    Err(e) => {
+                        return format!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            json_escape(&e)
+                        );
+                    }
+                }
+            }
+            let draws: Vec<MeshDraw> = frame
+                .meshes
+                .iter()
+                .zip(loaded.iter())
+                .map(|(req, (key, model))| MeshDraw {
+                    model,
+                    cache_key: *key,
+                    transform: mat_instance(req.pos, req.rot_y, req.rot_x, req.scale),
+                    wireframe: req.wireframe,
+                    tint: req.tint,
+                    sort_z: req.pos[2],
+                })
+                .collect();
+            let renderer = self.renderer.as_ref().unwrap();
+            let rgba = match renderer.render_frame(&frame.quads, &draws, frame.camera, w, h) {
                 Ok(r) => r,
                 Err(e) => {
                     return format!(
@@ -210,12 +351,13 @@ impl Daemon {
             self.frames += 1;
             let frame = seg.frame_no;
             return format!(
-                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{}}}",
+                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"models\":[{}]}}",
                 frame,
                 json_escape(&renderer.info.backend),
                 json_escape(&renderer.info.name),
                 json_escape(&renderer.info.device_type),
-                renderer.info.software
+                renderer.info.software,
+                model_stats.join(",")
             );
         }
         "{\"ok\":false,\"error\":\"unknown verb\"}".into()
@@ -268,6 +410,47 @@ fn selftest() -> i32 {
         r.advance(FIXED_DT, Input::default());
     }
     let quads = draw_list(&r, 320.0, 240.0);
+    // Slice 4: also prove the glTF coin mesh path end-to-end.
+    match sevyn_game_engine::gltf::load_model_embedded(
+        "coin.glb",
+        &sevyn_game_engine::showcase::coin_glb(),
+    ) {
+        Ok(model) => {
+            let camera = sevyn_game_engine::mesh::Camera3d::runner(0.0, 62.0);
+            let draws = vec![MeshDraw {
+                model: &model,
+                cache_key: 1,
+                transform: mat_instance([0.0, 0.9, -8.0], 0.5, 0.0, 1.0),
+                wireframe: false,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                sort_z: -8.0,
+            }];
+            match renderer.render_frame(&quads, &draws, Some(camera), 320, 240) {
+                Ok(rgba) => {
+                    let gold = rgba
+                        .chunks_exact(4)
+                        .filter(|p| p[0] > 170 && p[1] > 110 && p[2] < 140)
+                        .count();
+                    println!(
+                        "GAMED selftest: glTF coin {} tris, gold_px={}",
+                        model.triangle_count(),
+                        gold
+                    );
+                    if gold == 0 {
+                        return 1;
+                    }
+                }
+                Err(e) => {
+                    println!("GAMED selftest: mesh render failed: {e}");
+                    return 1;
+                }
+            }
+        }
+        Err(e) => {
+            println!("GAMED selftest: coin load failed: {e}");
+            return 1;
+        }
+    }
     match renderer.render(&quads, 320, 240) {
         Ok(rgba) => {
             let checksum: u64 = rgba.iter().map(|b| *b as u64).sum();
@@ -320,6 +503,7 @@ fn main() {
         segments: HashMap::new(),
         intern: HashMap::new(),
         frames: 0,
+        models: HashMap::new(),
     };
     for stream in listener.incoming() {
         match stream {

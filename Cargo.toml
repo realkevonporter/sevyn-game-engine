@@ -1,8 +1,8 @@
 [package]
 name = "sevyn-game-engine"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite, procedural audio synth, wgpu backend (sevyn-gamed surface host)"
+description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite, procedural audio synth, glTF 2.0 asset pipeline with cook/manifest, wgpu textured-mesh renderer (sevyn-gamed surface host)"
 license = "GPL-3.0-or-later"
 
 # Slice 1 was zero-dep (hand-rolled ECS over Bevy: pre-1.0, large
@@ -14,12 +14,18 @@ license = "GPL-3.0-or-later"
 # (Mesa EGL/GLES, what the image stages) otherwise, software
 # adapter last and labeled as such. See README.md.
 [features]
-wgpu = ["dep:wgpu", "dep:libc", "dep:pollster"]
+wgpu = ["dep:wgpu", "dep:libc", "dep:pollster", "textures"]
+# Slice 4: PNG/JPEG texture decode for glTF materials. The one
+# new dependency; MIT/Apache-2.0, png+jpeg only (no gif/webp/
+# tiff tree). Core (ECS/sim/glTF parse/cook hashing) stays
+# zero-dep; only sevyn-gamed/sevyn-cook pull this in.
+textures = ["dep:image"]
 
 [dependencies]
 wgpu = { version = "24", optional = true }
 libc = { version = "0.2", optional = true }
 pollster = { version = "0.4", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 
 [[bin]]
 name = "sevyn-gamed"
@@ -31,4 +37,16 @@ strip = true
 
 [[example]]
 name = "render_frame"
+required-features = ["wgpu"]
+
+[[bin]]
+name = "sevyn-cook"
+path = "src/bin/sevyn-cook.rs"
+required-features = ["textures"]
+
+[[example]]
+name = "gen_coin"
+
+[[example]]
+name = "render_model"
 required-features = ["wgpu"]
