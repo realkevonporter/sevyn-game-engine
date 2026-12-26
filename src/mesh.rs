@@ -42,7 +42,27 @@ impl TextureImage {
     }
 }
 
-/// One drawable primitive in model space (node transforms baked).
+/// glTF alphaMode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+/// One morph target: per-vertex position/normal deltas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphTarget {
+    pub name: String,
+    pub pos_deltas: Vec<[f32; 3]>,
+    pub normal_deltas: Vec<[f32; 3]>,
+}
+
+/// One drawable primitive. For static meshes vertices are in
+/// model space (node transforms baked, slice 4). For skinned
+/// meshes vertices stay in bind/model space and `joints`/
+/// `joint_weights` + `skin` drive CPU skinning in
+/// Model::posed_meshes; morph targets blend on top.
 #[derive(Clone, Debug)]
 pub struct DrawMesh {
     pub name: String,
@@ -54,6 +74,37 @@ pub struct DrawMesh {
     pub double_sided: bool,
     /// Material name from the asset, for the inspector.
     pub material_name: String,
+    // --- PBR (engine completion) ---
+    pub metallic: f32,
+    pub roughness: f32,
+    /// metallicRoughnessTexture (G=roughness, B=metallic).
+    pub metallic_roughness_texture: Option<TextureImage>,
+    pub normal_texture: Option<TextureImage>,
+    pub normal_scale: f32,
+    pub emissive: [f32; 3],
+    pub emissive_texture: Option<TextureImage>,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    // --- Skinning / morphs ---
+    /// Per-vertex joint indices (JOINTS_0), empty when unskinned.
+    pub joints: Vec<[u16; 4]>,
+    /// Per-vertex joint weights (WEIGHTS_0).
+    pub joint_weights: Vec<[f32; 4]>,
+    /// Index into Model.skins, when skinned.
+    pub skin: Option<usize>,
+    pub morph_targets: Vec<MorphTarget>,
+    /// Node carrying this mesh (morph weights live on the node).
+    pub node: usize,
+    /// True when vertices are bind-pose model space (skinned or
+    /// morphed): posed_meshes must transform them, the static
+    /// flatten did not bake the node transform.
+    pub dynamic: bool,
+}
+
+impl DrawMesh {
+    pub fn is_skinned(&self) -> bool {
+        self.skin.is_some() && !self.joints.is_empty()
+    }
 }
 
 impl DrawMesh {
@@ -111,6 +162,19 @@ impl Bounds {
 /// the loader could not honour (skinning, animation, morph
 /// targets, unsupported extensions) is named in `warnings` —
 /// never silently faked.
+/// One scene node: rest pose + hierarchy + attachments.
+#[derive(Clone, Debug)]
+pub struct NodeDef {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub rest: crate::anim::NodePose,
+    /// Default morph weights (node.weights or mesh.weights).
+    pub morph_weights: Vec<f32>,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Model {
     pub name: String,
@@ -122,6 +186,13 @@ pub struct Model {
     pub node_count: usize,
     pub material_count: usize,
     pub texture_count: usize,
+    // --- Animation / lights (engine completion) ---
+    pub nodes: Vec<NodeDef>,
+    pub skins: Vec<crate::anim::Skin>,
+    pub animations: Vec<crate::anim::AnimationClip>,
+    /// KHR_lights_punctual lights placed in model space.
+    pub lights: crate::light::SceneLights,
+    pub has_lights: bool,
 }
 
 impl Model {
@@ -130,6 +201,99 @@ impl Model {
     }
     pub fn vertex_count(&self) -> usize {
         self.meshes.iter().map(|m| m.vertices.len()).sum()
+    }
+    pub fn is_animated(&self) -> bool {
+        !self.animations.is_empty() || !self.skins.is_empty()
+    }
+    pub fn clip_index(&self, name: &str) -> Option<usize> {
+        self.animations.iter().position(|c| c.name == name)
+    }
+    pub fn rest_poses(&self) -> Vec<crate::anim::NodePose> {
+        self.nodes.iter().map(|n| n.rest).collect()
+    }
+    pub fn rest_weights(&self) -> Vec<Vec<f32>> {
+        self.nodes.iter().map(|n| n.morph_weights.clone()).collect()
+    }
+    pub fn parents(&self) -> Vec<Option<usize>> {
+        self.nodes.iter().map(|n| n.parent).collect()
+    }
+
+    /// Evaluate a mixer pose into draw meshes: static meshes
+    /// pass through (node transform already baked); dynamic
+    /// (skinned/morphed) meshes get morph blending then CPU
+    /// skinning, or the node's world transform when morphed
+    /// but unskinned. `extra_morph` overrides morph weights on
+    /// every dynamic mesh's node (editor sliders / gameplay).
+    pub fn posed_meshes(
+        &self,
+        mixer: &crate::anim::AnimationMixer,
+        extra_morph: Option<&[f32]>,
+    ) -> Vec<DrawMesh> {
+        let rest = self.rest_poses();
+        let rest_w = self.rest_weights();
+        let (poses, mut weights) = mixer.evaluate(&self.animations, &rest, &rest_w);
+        if let Some(extra) = extra_morph {
+            for w in weights.iter_mut() {
+                for (i, v) in extra.iter().enumerate() {
+                    if i < w.len() {
+                        w[i] = *v;
+                    }
+                }
+            }
+        }
+        let world = crate::anim::world_matrices(&poses, &self.parents());
+        let joint_mats: Vec<Vec<Mat4>> = self
+            .skins
+            .iter()
+            .map(|skin| crate::anim::joint_matrices(skin, &world))
+            .collect();
+        self.meshes
+            .iter()
+            .map(|mesh| {
+                if !mesh.dynamic {
+                    return mesh.clone();
+                }
+                let mut posed = mesh.clone();
+                let node_weights: &[f32] =
+                    weights.get(mesh.node).map(|w| w.as_slice()).unwrap_or(&[]);
+                let skin_mats = mesh.skin.and_then(|s| joint_mats.get(s));
+                let node_world = world.get(mesh.node).copied().unwrap_or_else(mat_identity);
+                for (vi, vertex) in posed.vertices.iter_mut().enumerate() {
+                    let mut pos = vertex.pos;
+                    let mut normal = vertex.normal;
+                    // Morph blend first (bind space), then skin.
+                    for (ti, target) in mesh.morph_targets.iter().enumerate() {
+                        let w = node_weights.get(ti).copied().unwrap_or(0.0);
+                        if w == 0.0 {
+                            continue;
+                        }
+                        if let Some(d) = target.pos_deltas.get(vi) {
+                            pos = [pos[0] + d[0] * w, pos[1] + d[1] * w, pos[2] + d[2] * w];
+                        }
+                        if let Some(d) = target.normal_deltas.get(vi) {
+                            normal = [
+                                normal[0] + d[0] * w,
+                                normal[1] + d[1] * w,
+                                normal[2] + d[2] * w,
+                            ];
+                        }
+                    }
+                    normal = normalize(normal);
+                    if let (Some(mats), Some(joints), Some(jw)) =
+                        (skin_mats, mesh.joints.get(vi), mesh.joint_weights.get(vi))
+                    {
+                        let (p, n) = crate::anim::skin_vertex(pos, normal, *joints, *jw, mats);
+                        vertex.pos = p;
+                        vertex.normal = n;
+                    } else {
+                        vertex.pos = mat_transform_point(&node_world, pos);
+                        vertex.normal = mat_transform_dir(&node_world, normal);
+                    }
+                }
+                posed.dynamic = false;
+                posed
+            })
+            .collect()
     }
 }
 
@@ -344,6 +508,58 @@ impl Camera3d {
         let proj = mat_perspective(self.fov_degrees.to_radians(), aspect, self.near, self.far);
         mat_mul(&proj, &view)
     }
+}
+
+/// General 4x4 inverse (adjugate). Used for inverse bind
+/// matrices when authoring rigged assets; returns identity for
+/// singular matrices (caller-visible via det check in tests).
+pub fn mat_inverse(m: &Mat4) -> Mat4 {
+    // Row-major view for the cofactor math.
+    let a = |r: usize, c: usize| m[c * 4 + r];
+    let det3 = |m00: f32,
+                m01: f32,
+                m02: f32,
+                m10: f32,
+                m11: f32,
+                m12: f32,
+                m20: f32,
+                m21: f32,
+                m22: f32| {
+        m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20)
+            + m02 * (m10 * m21 - m11 * m20)
+    };
+    let mut cof = [[0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            let rows: Vec<usize> = (0..4).filter(|&x| x != r).collect();
+            let cols: Vec<usize> = (0..4).filter(|&x| x != c).collect();
+            let minor = det3(
+                a(rows[0], cols[0]),
+                a(rows[0], cols[1]),
+                a(rows[0], cols[2]),
+                a(rows[1], cols[0]),
+                a(rows[1], cols[1]),
+                a(rows[1], cols[2]),
+                a(rows[2], cols[0]),
+                a(rows[2], cols[1]),
+                a(rows[2], cols[2]),
+            );
+            cof[r][c] = if (r + c) % 2 == 0 { minor } else { -minor };
+        }
+    }
+    let det = a(0, 0) * cof[0][0] + a(0, 1) * cof[0][1] + a(0, 2) * cof[0][2] + a(0, 3) * cof[0][3];
+    if det.abs() < 1e-12 {
+        return mat_identity();
+    }
+    let inv_det = 1.0 / det;
+    let mut out = [0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            // Inverse = transpose of cofactor matrix / det.
+            out[c * 4 + r] = cof[c][r] * inv_det;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

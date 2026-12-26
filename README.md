@@ -6,9 +6,11 @@ projection draw-list with procedural materials, ECS particles
 and camera juice, formalized physics-lite (spring lanes,
 buffered/coyote input, swept AABB collision, render
 interpolation), a procedural audio synth, a glTF 2.0 asset
-pipeline (loader, cook/manifest, textured wgpu mesh rendering
-with depth + lighting), and a wgpu backend behind that
-draw-list,
+pipeline (loader, cook/manifest, skeletal/morph animation,
+PBR materials + punctual lights, wgpu PBR rendering with
+shadow maps and point/spot lights), UDP/TCP multiplayer with
+entity replication, direct Wayland swapchain presentation,
+and a wgpu backend behind that draw-list,
 exposed to developers through a React Native / TypeScript API
 (`ts/engine.ts`, Three.js-familiar Scene/Camera/Mesh shapes).
 Three.js stays the web/embed layer; this is the native path.
@@ -129,3 +131,36 @@ CI (`.github/workflows/ci.yml`) runs exactly these.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Engine completion (2026-12-25, v0.5.0)
+
+- `src/anim.rs` — glTF animation: channels/samplers
+  (LINEAR/STEP/CUBICSPLINE), skins/joints/inverse-bind
+  matrices, morph targets, CPU skinning + morph blending,
+  `AnimationMixer` (loop once/repeat/ping-pong, time scale,
+  crossfade weights). `assets/runner.glb` is a rigged
+  13-joint character (run/idle/jump/slide + squash morph)
+  authored in-repo by `examples/gen_runner.rs`.
+- `src/light.rs` + PBR mesh shader — metallic-roughness GGX,
+  normal maps (derivative TBN), emissive, alpha MASK/BLEND,
+  directional shadow map (1024, PCF 3x3, one cascade),
+  point/spot lights (inverse-square + range cutoff),
+  hemisphere ambient, ACES tone mapping. Runner scene casts
+  real shadows.
+- `src/net.rs` — multiplayer: UDP (reliable-ordered control
+  channel + unreliable snapshots) and TCP transports sharing
+  one codec, host/join by session code or address, entity
+  replication with snapshot interpolation, host relay.
+  **LAN/direct only**: the code encodes the host IP:port —
+  no NAT traversal, relay, or matchmaking. Runner ghost mode
+  proves two instances sync (CI loopback test).
+- `src/present.rs` — direct swapchain: sevyn-gamed is a
+  Wayland client (xdg_toplevel `sevyn-game`), wgpu presents
+  straight to Genesis, which adopts the surface into the app
+  window's game-view rect. Frame callbacks pace vsync;
+  configure drives resize. SHM readback remains the labeled
+  fallback when no compositor surface is available.
+- Daemon verbs: `RENDER` (quads + posed meshes + lights),
+  `NET <json>` (host/join/start/snapshot/poll/leave),
+  `PRESENT <json>` (start/stop/status), `STATUS` (adapter +
+  present mode + pid, honest labels).

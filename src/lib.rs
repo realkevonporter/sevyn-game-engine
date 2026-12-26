@@ -14,20 +14,25 @@
 //! ts/engine.ts implements the identical sim so the
 //! RN Native screen plays the same game today.
 
+pub mod anim;
 pub mod audio;
 pub mod cook;
 pub mod gltf;
-pub mod json;
-pub mod mesh;
-pub mod png;
-pub mod sha256;
-pub mod showcase;
-pub mod texture;
 pub mod instance;
+pub mod json;
+pub mod light;
+pub mod mesh;
+pub mod net;
 pub mod physics;
+pub mod png;
+#[cfg(feature = "wgpu")]
+pub mod present;
 pub mod protocol;
 pub mod render;
 pub mod runner;
+pub mod sha256;
+pub mod showcase;
+pub mod texture;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 
@@ -188,12 +193,33 @@ mod tests {
     #[test]
     fn spawn_despawn_reuses_slots() {
         let mut w = World::new();
-        let a = w.spawn(Kind::Coin, Position { x: 0.0, y: 0.0, z: -5.0 });
-        let b = w.spawn(Kind::Tree, Position { x: 4.0, y: 0.0, z: -9.0 });
+        let a = w.spawn(
+            Kind::Coin,
+            Position {
+                x: 0.0,
+                y: 0.0,
+                z: -5.0,
+            },
+        );
+        let b = w.spawn(
+            Kind::Tree,
+            Position {
+                x: 4.0,
+                y: 0.0,
+                z: -9.0,
+            },
+        );
         assert_eq!(w.iter().count(), 2);
         w.despawn(a);
         assert!(!w.is_alive(a));
-        let c = w.spawn(Kind::ObstacleLow, Position { x: 0.0, y: 0.0, z: -20.0 });
+        let c = w.spawn(
+            Kind::ObstacleLow,
+            Position {
+                x: 0.0,
+                y: 0.0,
+                z: -20.0,
+            },
+        );
         assert_eq!(c, a, "dead slot reused");
         assert!(w.is_alive(b));
         assert_eq!(w.count_kind(Kind::ObstacleLow), 1);
@@ -203,7 +229,11 @@ mod tests {
     fn particles_are_ecs_entities() {
         let mut w = World::new();
         let e = w.spawn_particle(
-            Position { x: 0.0, y: 1.0, z: 0.0 },
+            Position {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
             Particle {
                 vx: 0.0,
                 vy: 2.0,
@@ -221,7 +251,14 @@ mod tests {
         w.despawn(e);
         assert_eq!(w.iter_particles().count(), 0);
         // Slot reuse clears the particle component.
-        let c = w.spawn(Kind::Coin, Position { x: 0.0, y: 0.9, z: -3.0 });
+        let c = w.spawn(
+            Kind::Coin,
+            Position {
+                x: 0.0,
+                y: 0.9,
+                z: -3.0,
+            },
+        );
         assert_eq!(c, e);
         assert!(w.particles[c as usize].is_none());
     }

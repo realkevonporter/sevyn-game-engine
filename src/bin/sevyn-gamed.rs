@@ -39,7 +39,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::sync::Arc;
 
+use sevyn_game_engine::anim::{AnimationMixer, LoopMode};
+use sevyn_game_engine::light::SceneLights;
 use sevyn_game_engine::mesh::{mat_instance, Model};
+use sevyn_game_engine::net::{NetEntity, NetEvent, NetSession};
+use sevyn_game_engine::present::WaylandPresent;
 use sevyn_game_engine::protocol::parse_frame;
 use sevyn_game_engine::wgpu_backend::{MeshDraw, WgpuRenderer};
 
@@ -70,11 +74,7 @@ impl Segment {
         let name = format!("/sevyn-game-{id}");
         let cname = std::ffi::CString::new(name.clone()).unwrap();
         unsafe {
-            let fd = libc::shm_open(
-                cname.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR,
-                0o644,
-            );
+            let fd = libc::shm_open(cname.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o644);
             if fd < 0 {
                 return Err(format!("shm_open {name} failed"));
             }
@@ -120,11 +120,7 @@ impl Segment {
             std::ptr::write_unaligned(h.add(20) as *mut u32, 0);
             std::ptr::write_unaligned(h.add(24) as *mut u64, now_ms);
             std::ptr::write_unaligned(h.add(32) as *mut u64, self.frame_no);
-            std::ptr::copy_nonoverlapping(
-                rgba.as_ptr(),
-                h.add(HEADER_SIZE),
-                rgba.len(),
-            );
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), h.add(HEADER_SIZE), rgba.len());
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             std::ptr::write_volatile(h.add(8) as *mut u32, self.seq & !1);
         }
@@ -139,6 +135,26 @@ struct Daemon {
     /// Loaded glTF models by path, invalidated by mtime+size so
     /// the editor's play-in-editor picks up re-cooked assets.
     models: HashMap<String, (u64, u64, u64, Arc<Model>)>, // (mtime, size, cache_key, model)
+    /// Multiplayer session (engine completion): host or joined
+    /// client, pumped on every NET verb + RENDER.
+    net: Option<NetSession>,
+    net_events: Vec<String>,
+    /// Direct swapchain present (engine completion): when
+    /// active, RENDER presents to Genesis instead of SHM.
+    present: Option<PresentState>,
+    present_error: Option<String>,
+}
+
+/// Live direct-present state: Wayland toplevel + wgpu surface
+/// configured for it. Created by the PRESENT verb; any failure
+/// leaves the daemon on SHM with the reason labeled.
+struct PresentState {
+    wayland: WaylandPresent,
+    surface: wgpu::Surface<'static>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    presented: u64,
 }
 
 /// Model paths a client may ask the daemon to load (slice 4).
@@ -166,8 +182,7 @@ impl Daemon {
         if !model_path_allowed(path) {
             return Err(format!("model path not allowed: {path}"));
         }
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("model {path}: {e}"))?;
+        let meta = std::fs::metadata(path).map_err(|e| format!("model {path}: {e}"))?;
         let mtime = meta
             .modified()
             .ok()
@@ -192,9 +207,8 @@ impl Daemon {
             std::fs::read(base.join(uri)).map_err(|e| e.to_string())
         })?;
         let key = {
-            let digest = sevyn_game_engine::sha256::sha256(
-                format!("{path}:{mtime}:{size}").as_bytes(),
-            );
+            let digest =
+                sevyn_game_engine::sha256::sha256(format!("{path}:{mtime}:{size}").as_bytes());
             u64::from_le_bytes(digest[0..8].try_into().unwrap()) | 1
         };
         let model = Arc::new(model);
@@ -208,21 +222,405 @@ impl Daemon {
 }
 
 impl Daemon {
+    fn present_label(&self) -> String {
+        match &self.present {
+            Some(p) => format!(
+                "\"present\":\"swapchain\",\"presented\":{},\"presentSize\":[{},{}]",
+                p.presented, p.width, p.height
+            ),
+            None => match &self.present_error {
+                Some(e) => format!(
+                    "\"present\":\"shm\",\"presentError\":\"{}\"",
+                    json_escape(e)
+                ),
+                None => "\"present\":\"shm\"".to_string(),
+            },
+        }
+    }
+
     fn status_json(&self) -> String {
         match &self.renderer {
             Ok(r) => format!(
-                "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{}}}",
+                "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"pid\":{},{} }}",
                 json_escape(&r.info.backend),
                 json_escape(&r.info.name),
                 json_escape(&r.info.device_type),
                 r.info.software,
-                self.frames
-            ),
+                self.frames,
+                std::process::id(),
+                self.present_label()
+            ).replace(", }", "}"),
             Err(e) => format!(
                 "{{\"ok\":false,\"error\":\"{}\"}}",
                 json_escape(e)
             ),
         }
+    }
+
+    /// Pump networking, collecting events as JSON strings for
+    /// the next NET poll reply.
+    fn pump_net(&mut self) {
+        if let Some(net) = &mut self.net {
+            for event in net.poll() {
+                let json = match event {
+                    NetEvent::PeerJoined { peer_id, name } => format!(
+                        "{{\"type\":\"joined\",\"peerId\":{peer_id},\"name\":\"{}\"}}",
+                        json_escape(&name)
+                    ),
+                    NetEvent::PeerLeft { peer_id } => {
+                        format!("{{\"type\":\"left\",\"peerId\":{peer_id}}}")
+                    }
+                    NetEvent::Welcomed {
+                        peer_id,
+                        seed,
+                        host_name,
+                    } => format!(
+                        "{{\"type\":\"welcomed\",\"peerId\":{peer_id},\"seed\":{seed},\"hostName\":\"{}\"}}",
+                        json_escape(&host_name)
+                    ),
+                    NetEvent::Started { seed } => {
+                        format!("{{\"type\":\"started\",\"seed\":{seed}}}")
+                    }
+                    NetEvent::Snapshot { .. } => continue,
+                    NetEvent::Input { peer_id, payload } => format!(
+                        "{{\"type\":\"input\",\"peerId\":{peer_id},\"data\":\"{}\"}}",
+                        json_escape(&String::from_utf8_lossy(&payload))
+                    ),
+                };
+                self.net_events.push(json);
+            }
+        }
+    }
+
+    /// NET <json> verb: {"op":"host","name":"Kevon","port":47921,
+    /// "seed":7,"transport":"udp"} / {"op":"join","code":"..."} /
+    /// {"op":"join","addr":"192.168.1.5:47921"} / {"op":"start"} /
+    /// {"op":"snapshot","entities":[[id,kind,x,y,z,rotY,c0,c1,c2,c3]]} /
+    /// {"op":"poll"} -> events + interpolated remote entities /
+    /// {"op":"leave"} / {"op":"status"}.
+    /// LAN/direct only — the code encodes the host address; no
+    /// NAT traversal or matchmaking (labeled in replies).
+    fn handle_net(&mut self, json: &str) -> String {
+        self.pump_net();
+        let root = match sevyn_game_engine::json::parse(json) {
+            Ok(r) => r,
+            Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+        };
+        let op = root.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let name = root
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Player")
+            .to_string();
+        match op {
+            "host" => {
+                let port = root.get("port").and_then(|v| v.as_usize()).unwrap_or(47921) as u16;
+                let seed = root.get("seed").and_then(|v| v.as_usize()).unwrap_or(7) as u32;
+                let transport = root
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("udp");
+                let session = if transport == "tcp" {
+                    NetSession::host_tcp(&name, port, seed)
+                } else {
+                    NetSession::host_udp(&name, port, seed)
+                };
+                match session {
+                    Ok(net) => {
+                        let bound_port = net.local_addr().map(|a| a.port()).unwrap_or(port);
+                        let lan = sevyn_game_engine::net::lan_ipv4();
+                        let code = lan.and_then(|ip| {
+                            sevyn_game_engine::net::session_code(std::net::SocketAddr::from((
+                                ip, bound_port,
+                            )))
+                        });
+                        self.net = Some(net);
+                        format!(
+                            "{{\"ok\":true,\"hosting\":true,\"port\":{bound_port},\"code\":{},\"lanIp\":{},\"seed\":{seed},\"transport\":\"{transport}\",\"note\":\"LAN/direct only — no NAT traversal or matchmaking\"}}",
+                            code.map(|c| format!("\"{c}\"")).unwrap_or_else(|| "null".into()),
+                            lan.map(|ip| format!("\"{ip}\"")).unwrap_or_else(|| "null".into()),
+                        )
+                    }
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                }
+            }
+            "join" => {
+                let addr = if let Some(code) = root.get("code").and_then(|v| v.as_str()) {
+                    sevyn_game_engine::net::parse_session_code(code)
+                } else if let Some(addr) = root.get("addr").and_then(|v| v.as_str()) {
+                    addr.parse().ok()
+                } else {
+                    None
+                };
+                let Some(addr) = addr else {
+                    return "{\"ok\":false,\"error\":\"join needs a valid code or addr\"}".into();
+                };
+                let transport = root
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("udp");
+                let session = if transport == "tcp" {
+                    NetSession::join_tcp(&name, addr)
+                } else {
+                    NetSession::join_udp(&name, addr)
+                };
+                match session {
+                    Ok(net) => {
+                        self.net = Some(net);
+                        format!(
+                            "{{\"ok\":true,\"joining\":\"{addr}\",\"transport\":\"{transport}\"}}"
+                        )
+                    }
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                }
+            }
+            "start" => match &mut self.net {
+                Some(net) if net.is_host => {
+                    net.broadcast_start();
+                    "{\"ok\":true,\"started\":true}".into()
+                }
+                Some(_) => "{\"ok\":false,\"error\":\"only the host starts\"}".into(),
+                None => "{\"ok\":false,\"error\":\"no net session\"}".into(),
+            },
+            "snapshot" => {
+                let entities: Vec<NetEntity> = root
+                    .get("entities")
+                    .and_then(|v| v.as_arr())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| {
+                                let a = e.as_arr()?;
+                                let f = |i: usize| {
+                                    a.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32
+                                };
+                                Some(NetEntity {
+                                    id: f(0) as u32,
+                                    kind: f(1) as u16,
+                                    pos: [f(2), f(3), f(4)],
+                                    rot_y: f(5),
+                                    custom: [f(6), f(7), f(8), f(9)],
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match &mut self.net {
+                    Some(net) => {
+                        net.broadcast_snapshot(&entities);
+                        "{\"ok\":true}".into()
+                    }
+                    None => "{\"ok\":false,\"error\":\"no net session\"}".into(),
+                }
+            }
+            "poll" => {
+                self.pump_net();
+                let events = std::mem::take(&mut self.net_events);
+                match &self.net {
+                    Some(net) => {
+                        let remote: Vec<String> = net
+                            .all_remote_entities()
+                            .iter()
+                            .map(|e| {
+                                format!(
+                                    "[{},{},{},{},{},{},{},{},{},{}]",
+                                    e.id,
+                                    e.kind,
+                                    e.pos[0],
+                                    e.pos[1],
+                                    e.pos[2],
+                                    e.rot_y,
+                                    e.custom[0],
+                                    e.custom[1],
+                                    e.custom[2],
+                                    e.custom[3]
+                                )
+                            })
+                            .collect();
+                        let peers: Vec<String> = net
+                            .peer_names()
+                            .iter()
+                            .map(|(id, name)| {
+                                format!(
+                                    "{{\"peerId\":{id},\"name\":\"{}\",\"rttMs\":{}}}",
+                                    json_escape(name),
+                                    net.peer_rtt_ms(*id)
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "{{\"ok\":true,\"isHost\":{},\"peerId\":{},\"seed\":{},\"events\":[{}],\"remote\":[{}],\"peers\":[{}]}}",
+                            net.is_host,
+                            net.peer_id,
+                            net.seed,
+                            events.join(","),
+                            remote.join(","),
+                            peers.join(",")
+                        )
+                    }
+                    None => "{\"ok\":false,\"error\":\"no net session\"}".into(),
+                }
+            }
+            "leave" => {
+                if let Some(net) = &mut self.net {
+                    net.leave();
+                    net.poll();
+                }
+                self.net = None;
+                "{\"ok\":true,\"left\":true}".into()
+            }
+            "status" => match &self.net {
+                Some(net) => format!(
+                    "{{\"ok\":true,\"isHost\":{},\"peerId\":{},\"peers\":{}}}",
+                    net.is_host,
+                    net.peer_id,
+                    net.peer_count()
+                ),
+                None => "{\"ok\":true,\"isHost\":false,\"peers\":0,\"session\":null}".into(),
+            },
+            _ => format!("{{\"ok\":false,\"error\":\"unknown net op {op:?}\"}}"),
+        }
+    }
+
+    /// PRESENT verb: {"op":"start","width":800,"height":600} /
+    /// {"op":"stop"} / {"op":"status"}. Start creates the
+    /// Wayland toplevel + wgpu surface; the host then asks
+    /// Genesis to adopt this daemon's pid into the game-view
+    /// rect. Failure keeps SHM and labels the reason.
+    fn handle_present(&mut self, json: &str) -> String {
+        let root = match sevyn_game_engine::json::parse(json) {
+            Ok(r) => r,
+            Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+        };
+        let op = root.get("op").and_then(|v| v.as_str()).unwrap_or("status");
+        match op {
+            "stop" => {
+                self.present = None;
+                "{\"ok\":true,\"present\":\"shm\"}".into()
+            }
+            "start" => {
+                if self.present.is_some() {
+                    return format!("{{\"ok\":true,{}}}", self.present_label());
+                }
+                let width = root.get("width").and_then(|v| v.as_usize()).unwrap_or(800) as u32;
+                let height = root.get("height").and_then(|v| v.as_usize()).unwrap_or(600) as u32;
+                match self.start_present(width, height) {
+                    Ok(()) => format!(
+                        "{{\"ok\":true,\"pid\":{},{} }}",
+                        std::process::id(),
+                        self.present_label()
+                    )
+                    .replace(", }", "}"),
+                    Err(e) => {
+                        self.present_error = Some(e.clone());
+                        format!(
+                            "{{\"ok\":false,\"present\":\"shm\",\"error\":\"{}\"}}",
+                            json_escape(&e)
+                        )
+                    }
+                }
+            }
+            _ => format!(
+                "{{\"ok\":true,\"pid\":{},{} }}",
+                std::process::id(),
+                self.present_label()
+            )
+            .replace(", }", "}"),
+        }
+    }
+
+    fn start_present(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let renderer = self
+            .renderer
+            .as_ref()
+            .map_err(|e| format!("no wgpu renderer: {e}"))?;
+        let wayland = WaylandPresent::connect("sevyn-game", "Sevyn Game", width, height)?;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            ..Default::default()
+        });
+        let surface = wayland.create_wgpu_surface(&instance)?;
+        let caps = surface.get_capabilities(&renderer.adapter);
+        if caps.formats.is_empty() {
+            return Err("wgpu adapter does not support this Wayland surface (SHM fallback)".into());
+        }
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: wayland.width,
+            height: wayland.height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(renderer.device(), &config);
+        self.present = Some(PresentState {
+            width: wayland.width,
+            height: wayland.height,
+            wayland,
+            surface,
+            format,
+            presented: 0,
+        });
+        self.present_error = None;
+        Ok(())
+    }
+
+    fn render_present(
+        &mut self,
+        frame: &sevyn_game_engine::protocol::Frame,
+        draws: &[MeshDraw],
+        lights: &SceneLights,
+    ) -> Result<u64, String> {
+        let renderer = self.renderer.as_ref().map_err(|e| e.clone())?;
+        let present = self.present.as_mut().ok_or("present not active")?;
+        if present.wayland.closed() {
+            return Err("compositor closed the game surface".into());
+        }
+        if let Some((w, h)) = present.wayland.poll() {
+            present.width = w;
+            present.height = h;
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: present.format,
+                width: w,
+                height: h,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            };
+            present.surface.configure(renderer.device(), &config);
+        }
+        let surface_texture = present
+            .surface
+            .get_current_texture()
+            .map_err(|e| format!("swapchain acquire failed: {e:?}"))?;
+        let view = surface_texture.texture.create_view(&Default::default());
+        present.wayland.request_frame_callback();
+        renderer.render_frame_to_view(
+            &frame.quads,
+            draws,
+            frame.camera,
+            lights,
+            &view,
+            present.format,
+            present.width,
+            present.height,
+        )?;
+        surface_texture.present();
+        present.presented += 1;
+        let presented = present.presented;
+        // Vsync pacing: brief wait for the frame callback so
+        // the daemon does not run ahead of the compositor.
+        present.wayland.wait_frame(20);
+        Ok(presented)
     }
 
     fn handle(&mut self, line: &str) -> String {
@@ -232,6 +630,12 @@ impl Daemon {
         }
         if line == "STATUS" {
             return self.status_json();
+        }
+        if let Some(json) = line.strip_prefix("NET ") {
+            return self.handle_net(json);
+        }
+        if let Some(json) = line.strip_prefix("PRESENT ") {
+            return self.handle_present(json);
         }
         if let Some(rest) = line.strip_prefix("RENDER ") {
             let Some((id_s, json)) = rest.split_once(' ') else {
@@ -244,19 +648,11 @@ impl Daemon {
                 return "{\"ok\":false,\"error\":\"surface id must be 1..4\"}".into();
             }
             if let Err(e) = &self.renderer {
-                return format!(
-                    "{{\"ok\":false,\"error\":\"{}\"}}",
-                    json_escape(e)
-                );
+                return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(e));
             }
             let frame = match parse_frame(json, &mut self.intern) {
                 Ok(v) => v,
-                Err(e) => {
-                    return format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}",
-                        json_escape(&e)
-                    )
-                }
+                Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
             };
             let (w, h) = (frame.width, frame.height);
             // Load/cache glTF models first (mutable cache), then
@@ -267,7 +663,10 @@ impl Daemon {
             for req in &frame.meshes {
                 match self.load_model(&req.model) {
                     Ok((key, model)) => {
-                        if !model_stats.iter().any(|s| s.contains(&json_escape(&req.model))) {
+                        if !model_stats
+                            .iter()
+                            .any(|s| s.contains(&json_escape(&req.model)))
+                        {
                             let warnings: Vec<String> = model
                                 .warnings
                                 .iter()
@@ -286,8 +685,19 @@ impl Daemon {
                                     )
                                 })
                                 .collect();
+                            let clips: Vec<String> = model
+                                .animations
+                                .iter()
+                                .map(|c| {
+                                    format!(
+                                        "{{\"name\":\"{}\",\"duration\":{}}}",
+                                        json_escape(&c.name),
+                                        c.duration
+                                    )
+                                })
+                                .collect();
                             model_stats.push(format!(
-                                "{{\"path\":\"{}\",\"tris\":{},\"verts\":{},\"meshes\":{},\"materials\":[{}],\"textures\":{},\"nodes\":{},\"boundsMin\":[{},{},{}],\"boundsMax\":[{},{},{}],\"warnings\":[{}]}}",
+                                "{{\"path\":\"{}\",\"tris\":{},\"verts\":{},\"meshes\":{},\"materials\":[{}],\"textures\":{},\"nodes\":{},\"boundsMin\":[{},{},{}],\"boundsMax\":[{},{},{}],\"warnings\":[{}],\"clips\":[{}],\"skins\":{},\"joints\":{},\"hasLights\":{}}}",
                                 json_escape(&req.model),
                                 model.triangle_count(),
                                 model.vertex_count(),
@@ -297,62 +707,115 @@ impl Daemon {
                                 model.node_count,
                                 model.bounds.min[0], model.bounds.min[1], model.bounds.min[2],
                                 model.bounds.max[0], model.bounds.max[1], model.bounds.max[2],
-                                warnings.join(",")
+                                warnings.join(","),
+                                clips.join(","),
+                                model.skins.len(),
+                                model.skins.first().map(|s| s.joints.len()).unwrap_or(0),
+                                model.has_lights
                             ));
                         }
                         loaded.push((key, model));
                     }
                     Err(e) => {
-                        return format!(
-                            "{{\"ok\":false,\"error\":\"{}\"}}",
-                            json_escape(&e)
-                        );
+                        return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e));
                     }
+                }
+            }
+            // Pose animated instances (CPU skinning/morph in
+            // the daemon); static instances keep GPU cache keys.
+            let mut posed_models: Vec<Option<Model>> = Vec::new();
+            for (req, (_, model)) in frame.meshes.iter().zip(loaded.iter()) {
+                if req.anim.is_some() || !req.morph.is_empty() {
+                    let mut mixer = AnimationMixer::new();
+                    if let Some(anim) = &req.anim {
+                        if let Some(clip) = model.clip_index(&anim.clip) {
+                            let a = mixer.play(clip, 0.0);
+                            mixer.actions[a].time = anim.time;
+                            mixer.actions[a].loop_mode = if anim.looping {
+                                LoopMode::Repeat
+                            } else {
+                                LoopMode::Once
+                            };
+                        }
+                    }
+                    let mut posed = (**model).clone();
+                    posed.meshes = model.posed_meshes(
+                        &mixer,
+                        if req.morph.is_empty() {
+                            None
+                        } else {
+                            Some(&req.morph)
+                        },
+                    );
+                    posed_models.push(Some(posed));
+                } else {
+                    posed_models.push(None);
                 }
             }
             let draws: Vec<MeshDraw> = frame
                 .meshes
                 .iter()
                 .zip(loaded.iter())
-                .map(|(req, (key, model))| MeshDraw {
-                    model,
-                    cache_key: *key,
+                .zip(posed_models.iter())
+                .map(|((req, (key, model)), posed)| MeshDraw {
+                    model: posed.as_ref().unwrap_or(model),
+                    cache_key: if posed.is_some() { 0 } else { *key },
                     transform: mat_instance(req.pos, req.rot_y, req.rot_x, req.scale),
                     wireframe: req.wireframe,
                     tint: req.tint,
                     sort_z: req.pos[2],
+                    cast_shadow: req.cast_shadow,
                 })
                 .collect();
-            let renderer = self.renderer.as_ref().unwrap();
-            let rgba = match renderer.render_frame(&frame.quads, &draws, frame.camera, w, h) {
-                Ok(r) => r,
-                Err(e) => {
-                    return format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}",
-                        json_escape(&e)
-                    )
+            let lights = frame.lights.clone().unwrap_or_default();
+            self.pump_net();
+            // Direct swapchain when PRESENT is active: render
+            // into the surface texture and present (vsync via
+            // frame callback). Any surface failure drops back
+            // to SHM with the reason labeled, same frame.
+            if self.present.is_some() {
+                match self.render_present(&frame, &draws, &lights) {
+                    Ok(frame_no) => {
+                        self.frames += 1;
+                        let renderer = self.renderer.as_ref().unwrap();
+                        return format!(
+                            "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]}}",
+                            frame_no,
+                            json_escape(&renderer.info.backend),
+                            json_escape(&renderer.info.name),
+                            json_escape(&renderer.info.device_type),
+                            renderer.info.software,
+                            model_stats.join(",")
+                        );
+                    }
+                    Err(e) => {
+                        self.present = None;
+                        self.present_error = Some(e);
+                    }
                 }
-            };
+            }
+            let renderer = self.renderer.as_ref().unwrap();
+            let rgba =
+                match renderer.render_frame(&frame.quads, &draws, frame.camera, &lights, w, h) {
+                    Ok(r) => r,
+                    Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+                };
             if !self.segments.contains_key(&id) {
                 match Segment::open(id) {
                     Ok(seg) => {
                         self.segments.insert(id, seg);
                     }
-                    Err(e) => {
-                        return format!(
-                            "{{\"ok\":false,\"error\":\"{}\"}}",
-                            json_escape(&e)
-                        )
-                    }
+                    Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
                 }
             }
             let seg = self.segments.get_mut(&id).unwrap();
             seg.publish(&rgba, w, h);
             self.frames += 1;
-            let frame = seg.frame_no;
+            let frame_no = seg.frame_no;
+            let renderer = self.renderer.as_ref().unwrap();
             return format!(
-                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"models\":[{}]}}",
-                frame,
+                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]}}",
+                frame_no,
                 json_escape(&renderer.info.backend),
                 json_escape(&renderer.info.name),
                 json_escape(&renderer.info.device_type),
@@ -401,11 +864,19 @@ fn selftest() -> i32 {
     };
     println!(
         "GAMED selftest: backend={} device={} type={} software={}",
-        renderer.info.backend, renderer.info.name, renderer.info.device_type,
+        renderer.info.backend,
+        renderer.info.name,
+        renderer.info.device_type,
         renderer.info.software
     );
     let mut r = Runner::new(7, 0);
-    r.advance(0.0, Input { start: true, ..Default::default() });
+    r.advance(
+        0.0,
+        Input {
+            start: true,
+            ..Default::default()
+        },
+    );
     for _ in 0..60 {
         r.advance(FIXED_DT, Input::default());
     }
@@ -424,8 +895,16 @@ fn selftest() -> i32 {
                 wireframe: false,
                 tint: [1.0, 1.0, 1.0, 1.0],
                 sort_z: -8.0,
+                cast_shadow: true,
             }];
-            match renderer.render_frame(&quads, &draws, Some(camera), 320, 240) {
+            match renderer.render_frame(
+                &quads,
+                &draws,
+                Some(camera),
+                &SceneLights::default(),
+                320,
+                240,
+            ) {
                 Ok(rgba) => {
                     let gold = rgba
                         .chunks_exact(4)
@@ -473,8 +952,8 @@ fn main() {
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest());
     }
-    let sock = std::env::var("SEVYN_GAME_SOCK")
-        .unwrap_or_else(|_| "/run/sevyn-game.sock".to_string());
+    let sock =
+        std::env::var("SEVYN_GAME_SOCK").unwrap_or_else(|_| "/run/sevyn-game.sock".to_string());
     let _ = std::fs::remove_file(&sock);
     let listener = match UnixListener::bind(&sock) {
         Ok(l) => l,
@@ -504,6 +983,10 @@ fn main() {
         intern: HashMap::new(),
         frames: 0,
         models: HashMap::new(),
+        net: None,
+        net_events: Vec::new(),
+        present: None,
+        present_error: None,
     };
     for stream in listener.incoming() {
         match stream {
