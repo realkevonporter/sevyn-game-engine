@@ -910,9 +910,19 @@ export function surfaceLabel(reply: {
   device?: string;
   software?: boolean;
   error?: string;
+  code?: string;
 }): string {
-  if (!reply.ok)
-    return "RN Views fallback (wgpu unavailable: " + (reply.error ?? "unknown") + ")";
+  if (!reply.ok) {
+    // Daemon unreachable (host code game-unavailable), daemon up
+    // but still probing, and daemon up with no adapter are three
+    // different faults — label them differently; the first two
+    // heal on their own and the app keeps re-probing.
+    if (reply.code === "game-unavailable")
+      return "game service unreachable — retrying";
+    if (reply.code === "probing")
+      return "game service probing GPU adapter — retrying";
+    return "no wgpu adapter: " + (reply.error ?? "unknown");
+  }
   const kind = reply.software ? "software" : "GPU";
   return (
     "wgpu " +
