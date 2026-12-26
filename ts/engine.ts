@@ -1156,6 +1156,11 @@ export interface MeshInstance {
   scale?: number;
   wireframe?: boolean;
   tint?: [number, number, number, number];
+  /** Skeletal/morph animation clip to pose in the daemon. */
+  anim?: { clip: string; time: number; loop?: boolean };
+  /** Morph target weights (editor sliders / gameplay squash). */
+  morph?: number[];
+  castShadow?: boolean;
 }
 
 export interface Camera3d {
@@ -1184,6 +1189,10 @@ export interface ModelStats {
   boundsMin: [number, number, number];
   boundsMax: [number, number, number];
   warnings: string[];
+  clips?: { name: string; duration: number }[];
+  skins?: number;
+  joints?: number;
+  hasLights?: boolean;
 }
 
 /** Bundled-asset path inside an installed .sevyn package. */
@@ -1249,6 +1258,7 @@ export function frameJson(
   height: number,
   meshes: MeshInstance[] = [],
   camera?: Camera3d,
+  lights?: SceneLights,
 ): string {
   const r1 = (v: number): number => Math.round(v * 10) / 10;
   const r2 = (v: number): number => Math.round(v * 100) / 100;
@@ -1285,9 +1295,14 @@ export function frameJson(
       };
       if (m.wireframe) entry.wireframe = true;
       if (m.tint) entry.tint = m.tint.map(r3);
+      if (m.anim)
+        entry.anim = { clip: m.anim.clip, time: r3(m.anim.time), loop: m.anim.loop ?? true };
+      if (m.morph && m.morph.length > 0) entry.morph = m.morph.map(r3);
+      if (m.castShadow === false) entry.castShadow = false;
       return entry;
     });
   }
+  if (lights) payload.lights = lights;
   return JSON.stringify(payload);
 }
 
@@ -1446,4 +1461,371 @@ export function meshLabel(
     " tris" +
     (warnings.length > 0 ? " · " + warnings.join("; ") : "")
   );
+}
+
+// ------------------------------------------------------------------
+// Lighting (light.rs mirror): PBR sun + shadow map, point/spot
+// ------------------------------------------------------------------
+
+export interface DirectionalLight {
+  dir: [number, number, number];
+  color?: [number, number, number];
+  intensity?: number;
+  shadow?: boolean;
+  off?: boolean;
+}
+
+export interface PointLight {
+  pos: [number, number, number];
+  color?: [number, number, number];
+  intensity?: number;
+  range?: number;
+}
+
+export interface SpotLight {
+  pos: [number, number, number];
+  dir: [number, number, number];
+  color?: [number, number, number];
+  intensity?: number;
+  range?: number;
+  inner?: number;
+  outer?: number;
+}
+
+export interface SceneLights {
+  sun?: DirectionalLight;
+  ambient?: {
+    sky?: [number, number, number];
+    ground?: [number, number, number];
+    intensity?: number;
+  };
+  points?: PointLight[];
+  spots?: SpotLight[];
+  shadowCenter?: [number, number, number];
+  shadowRadius?: number;
+  exposure?: number;
+}
+
+/** Runner daytime rig with the shadow cascade fitted around
+ * the player (coins/player cast onto the track). */
+export function runnerLights(s: NativeRunner): SceneLights {
+  return {
+    sun: { dir: [0.45, 0.85, 0.55], color: [1, 0.95, 0.85], intensity: 2.6, shadow: true },
+    ambient: { sky: [0.55, 0.7, 0.95], ground: [0.35, 0.42, 0.3], intensity: 0.55 },
+    shadowCenter: [s.playerX * 0.5, 0, -10],
+    shadowRadius: 26,
+    exposure: 1,
+  };
+}
+
+// ------------------------------------------------------------------
+// Animation (anim.rs mirror): mixer state the app drives; the
+// daemon samples/skins. Sampling math here powers the editor
+// preview + gameplay clip selection identically.
+// ------------------------------------------------------------------
+
+export type LoopMode = "once" | "repeat" | "pingpong";
+
+export interface AnimationAction {
+  clip: string;
+  time: number;
+  timeScale: number;
+  loop: LoopMode;
+  weight: number;
+  playing: boolean;
+  finished: boolean;
+}
+
+export interface AnimationMixer {
+  actions: AnimationAction[];
+  /** Current dominant clip name (for labels). */
+  current: string | null;
+}
+
+export function newAnimationMixer(): AnimationMixer {
+  return { actions: [], current: null };
+}
+
+/** Play a clip (hard switch; crossfade weight ramping is the
+ * daemon mixer's job when both clips are sent — the app sends
+ * the dominant clip per instance). */
+export function mixerPlay(
+  mixer: AnimationMixer,
+  clip: string,
+  loop: LoopMode = "repeat",
+): AnimationAction {
+  const existing = mixer.actions.find((a) => a.clip === clip && a.playing);
+  if (existing && mixer.current === clip) return existing;
+  const action: AnimationAction = {
+    clip,
+    time: 0,
+    timeScale: 1,
+    loop,
+    weight: 1,
+    playing: true,
+    finished: false,
+  };
+  mixer.actions = [action];
+  mixer.current = clip;
+  return action;
+}
+
+export function mixerUpdate(mixer: AnimationMixer, dt: number): void {
+  for (const a of mixer.actions) {
+    if (a.playing) a.time += dt * a.timeScale;
+  }
+}
+
+/** Clip-local sample time (anim.rs Action::sample_time). */
+export function actionSampleTime(
+  action: AnimationAction,
+  duration: number,
+): number {
+  if (duration <= 0) return 0;
+  if (action.loop === "once") return Math.max(0, Math.min(duration, action.time));
+  if (action.loop === "repeat") return ((action.time % duration) + duration) % duration;
+  const cycle = ((action.time % (duration * 2)) + duration * 2) % (duration * 2);
+  return cycle <= duration ? cycle : duration * 2 - cycle;
+}
+
+/** Quaternion slerp (anim.rs quat_slerp mirror). */
+export function quatSlerp(
+  a: [number, number, number, number],
+  b: [number, number, number, number],
+  t: number,
+): [number, number, number, number] {
+  const norm = (q: [number, number, number, number]) => {
+    const len = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+    return [q[0] / len, q[1] / len, q[2] / len, q[3] / len] as [
+      number,
+      number,
+      number,
+      number,
+    ];
+  };
+  const qa = norm(a);
+  let qb = norm(b);
+  let dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+  if (dot < 0) {
+    dot = -dot;
+    qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+  }
+  if (dot > 0.9995) {
+    return norm([
+      qa[0] + (qb[0] - qa[0]) * t,
+      qa[1] + (qb[1] - qa[1]) * t,
+      qa[2] + (qb[2] - qa[2]) * t,
+      qa[3] + (qb[3] - qa[3]) * t,
+    ]);
+  }
+  const theta = Math.acos(Math.max(-1, Math.min(1, dot)));
+  const sinTheta = Math.sin(theta);
+  const wa = Math.sin((1 - t) * theta) / sinTheta;
+  const wb = Math.sin(t * theta) / sinTheta;
+  return [
+    qa[0] * wa + qb[0] * wb,
+    qa[1] * wa + qb[1] * wb,
+    qa[2] * wa + qb[2] * wb,
+    qa[3] * wa + qb[3] * wb,
+  ];
+}
+
+/** The rigged Runner character shipped in the Runner bundle. */
+export const RUNNER_MODEL_FILE = "runner.glb";
+export function runnerModelPath(appId = "runner"): string {
+  return modelAssetPath(appId, RUNNER_MODEL_FILE);
+}
+
+/** Animated player mesh instance for the current sim state:
+ * run cycle scaled by speed, jump/slide poses, idle at menu,
+ * squash morph on landing. Facing -Z (rotY = PI from the
+ * camera's view of the model's front). */
+export function playerMeshInstance(
+  s: NativeRunner,
+  mixer: AnimationMixer,
+  modelPath: string,
+): MeshInstance {
+  const alpha = nativeAlpha(s);
+  const playerX = s.prevPlayerX + (s.playerX - s.prevPlayerX) * alpha;
+  const playerY = s.prevPlayerY + (s.playerY - s.prevPlayerY) * alpha;
+  let clip = "idle";
+  let loop: LoopMode = "repeat";
+  if (s.status === "running") {
+    if (s.playerY > 0.05) {
+      clip = "jump";
+      loop = "once";
+    } else if (s.slideLeft > 0) {
+      clip = "slide";
+      loop = "once";
+    } else {
+      clip = "run";
+    }
+  }
+  const action = mixerPlay(mixer, clip, loop);
+  action.timeScale = clip === "run" ? 0.75 + s.speed / 26 : 1;
+  return {
+    model: modelPath,
+    pos: [playerX, playerY, 0],
+    rotY: Math.PI,
+    scale: 1,
+    anim: { clip, time: action.time, loop: loop === "repeat" },
+    morph: [Math.min(1, s.squashLeft / 0.16)],
+    castShadow: true,
+  };
+}
+
+// ------------------------------------------------------------------
+// Networking (net.rs mirror): session codes, entity replication
+// shapes, snapshot interpolation for ghost rendering. Transport
+// lives in sevyn-gamed (NET verb via Sevyn.gameNet); LAN/direct
+// only — no NAT traversal, no matchmaking.
+// ------------------------------------------------------------------
+
+export interface NetEntity {
+  id: number;
+  kind: number;
+  pos: [number, number, number];
+  rotY: number;
+  /** Game-packed: [distance, score, clipIndex, clipTime]. */
+  custom: [number, number, number, number];
+}
+
+export const NET_PLAYER_KIND = 1;
+export const RUNNER_CLIPS = ["run", "idle", "jump", "slide"] as const;
+
+const SESSION_DIGITS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/** Decode a session code to "ip:port" (net.rs mirror). */
+export function parseSessionCode(code: string): string | null {
+  const cleaned = code.replace(/[-\s]/g, "").toUpperCase();
+  if (cleaned.length === 0 || cleaned.length > 10) return null;
+  let value = 0n;
+  for (const c of cleaned) {
+    const digit = SESSION_DIGITS.indexOf(c);
+    if (digit < 0) return null;
+    value = value * 32n + BigInt(digit);
+  }
+  const port = Number(value & 0xffffn);
+  const ipNum = Number(value >> 16n);
+  if (port === 0) return null;
+  const ip = [
+    (ipNum >>> 24) & 255,
+    (ipNum >>> 16) & 255,
+    (ipNum >>> 8) & 255,
+    ipNum & 255,
+  ].join(".");
+  return ip + ":" + port;
+}
+
+/** Encode "ip:port" as a session code (net.rs mirror). */
+export function sessionCode(addr: string): string | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)\.(\d+):(\d+)$/.exec(addr.trim());
+  if (!match) return null;
+  const ip =
+    (Number(match[1]) << 24) |
+    (Number(match[2]) << 16) |
+    (Number(match[3]) << 8) |
+    Number(match[4]);
+  let value = (BigInt(ip >>> 0) << 16n) | BigInt(Number(match[5]));
+  let chars = "";
+  do {
+    chars = SESSION_DIGITS[Number(value % 32n)] + chars;
+    value /= 32n;
+  } while (value > 0n);
+  chars = chars.padStart(10, "0");
+  return chars.slice(0, 5) + "-" + chars.slice(5);
+}
+
+/** Snapshot interpolation buffer (net.rs InterpBuffer mirror). */
+export interface InterpBuffer {
+  snapshots: { at: number; tick: number; entities: NetEntity[] }[];
+}
+
+export function newInterpBuffer(): InterpBuffer {
+  return { snapshots: [] };
+}
+
+export const NET_INTERP_DELAY = 0.12;
+
+export function interpPush(
+  buffer: InterpBuffer,
+  now: number,
+  tick: number,
+  entities: NetEntity[],
+): void {
+  const last = buffer.snapshots[buffer.snapshots.length - 1];
+  if (last && tick <= last.tick) return;
+  buffer.snapshots.push({ at: now, tick, entities });
+  while (buffer.snapshots.length > 32) buffer.snapshots.shift();
+}
+
+export function interpSample(buffer: InterpBuffer, now: number): NetEntity[] {
+  const snaps = buffer.snapshots;
+  if (snaps.length === 0) return [];
+  const newest = snaps[snaps.length - 1];
+  const target = Math.min(now - NET_INTERP_DELAY, newest.at);
+  let before: (typeof snaps)[number] | undefined;
+  let after: (typeof snaps)[number] | undefined;
+  for (const snap of snaps) {
+    if (snap.at <= target) before = snap;
+    else {
+      after = snap;
+      break;
+    }
+  }
+  if (before && after) {
+    const span = Math.max(after.at - before.at, 1e-6);
+    const f = Math.max(0, Math.min(1, (target - before.at) / span));
+    return after.entities.map((e) => {
+      const prev = before.entities.find((x) => x.id === e.id);
+      if (!prev) return e;
+      return {
+        ...e,
+        pos: [
+          prev.pos[0] + (e.pos[0] - prev.pos[0]) * f,
+          prev.pos[1] + (e.pos[1] - prev.pos[1]) * f,
+          prev.pos[2] + (e.pos[2] - prev.pos[2]) * f,
+        ] as [number, number, number],
+        custom: prev.custom.map(
+          (c, i) => c + (e.custom[i] - c) * f,
+        ) as [number, number, number, number],
+      };
+    });
+  }
+  return (before ?? newest).entities;
+}
+
+/** Our player as a replicated entity (ghost mode). Distance is
+ * the race-progress axis; ghosts render at relative z. */
+export function playerNetEntity(s: NativeRunner, peerId: number): NetEntity {
+  const clipIndex =
+    s.playerY > 0.05 ? 2 : s.slideLeft > 0 ? 3 : s.status === "running" ? 0 : 1;
+  return {
+    id: 100 + peerId,
+    kind: NET_PLAYER_KIND,
+    pos: [s.playerX, s.playerY, 0],
+    rotY: Math.PI,
+    custom: [s.distance, nativeScore(s), clipIndex, s.time],
+  };
+}
+
+/** Remote ghost as an animated, translucent mesh instance at
+ * relative distance to us (ahead = farther -Z). */
+export function ghostMeshInstance(
+  ghost: NetEntity,
+  localDistance: number,
+  modelPath: string,
+): MeshInstance | null {
+  const relativeZ = -(ghost.custom[0] - localDistance);
+  if (relativeZ > 6 || relativeZ < -70) return null;
+  const clip = RUNNER_CLIPS[Math.round(ghost.custom[2])] ?? "run";
+  return {
+    model: modelPath,
+    pos: [ghost.pos[0], ghost.pos[1], relativeZ],
+    rotY: Math.PI,
+    scale: 1,
+    tint: [0.65, 0.85, 1, 0.55],
+    anim: { clip, time: ghost.custom[3], loop: true },
+    castShadow: false,
+  };
 }

@@ -1,8 +1,8 @@
 [package]
 name = "sevyn-game-engine"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite, procedural audio synth, glTF 2.0 asset pipeline with cook/manifest, wgpu textured-mesh renderer (sevyn-gamed surface host)"
+description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite, procedural audio synth, glTF 2.0 pipeline (skinning/morph animation, PBR materials, punctual lights), wgpu PBR renderer with shadow maps + point/spot lights, UDP/TCP multiplayer with entity replication, direct Wayland swapchain present (sevyn-gamed surface host)"
 license = "GPL-3.0-or-later"
 
 # Slice 1 was zero-dep (hand-rolled ECS over Bevy: pre-1.0, large
@@ -49,4 +49,11 @@ name = "gen_coin"
 
 [[example]]
 name = "render_model"
+required-features = ["wgpu"]
+
+[[example]]
+name = "gen_runner"
+
+[[example]]
+name = "present_test"
 required-features = ["wgpu"]

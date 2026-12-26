@@ -38,3 +38,21 @@ jobs:
           # wgpu tests); with an adapter the PPM must exist.
           cargo run --features wgpu --example render_model -- assets/coin.glb "$RUNNER_TEMP/coin.ppm" | tee "$RUNNER_TEMP/render.log"
           grep -q "goldish_px=" "$RUNNER_TEMP/render.log" && ls -l "$RUNNER_TEMP/coin.ppm" || grep -q "honest skip" "$RUNNER_TEMP/render.log"
+      - name: Cook + render the rigged runner, present smoke
+        run: |
+          cargo run --features textures --bin sevyn-cook -- assets/runner.glb --out "$RUNNER_TEMP/cooked-runner"
+          cat "$RUNNER_TEMP/cooked-runner/assets/asset-manifest.json"
+          cargo run --features wgpu --example render_model -- assets/runner.glb "$RUNNER_TEMP/runner.ppm" 2.6 | tee "$RUNNER_TEMP/runner-render.log"
+          grep -q "goldish_px=" "$RUNNER_TEMP/runner-render.log" && ls -l "$RUNNER_TEMP/runner.ppm" || grep -q "honest skip" "$RUNNER_TEMP/runner-render.log"
+          # Direct swapchain: no compositor on the runner, so
+          # the honest-unavailable exit (2) is the pass; with a
+          # compositor it must present frames (exit 0).
+          set +e
+          cargo run --features wgpu --example present_test | tee "$RUNNER_TEMP/present.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" = "2" ]; then grep -q "honest-unavailable" "$RUNNER_TEMP/present.log";
+          elif [ "$code" = "0" ]; then grep -q "presented=" "$RUNNER_TEMP/present.log";
+          else exit "$code"; fi
+          # Daemon selftest: draw-list + glTF coin through wgpu.
+          ./target/release/sevyn-gamed --selftest | tee "$RUNNER_TEMP/selftest.log" || grep -q "no adapter" "$RUNNER_TEMP/selftest.log"

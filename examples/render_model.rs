@@ -65,15 +65,23 @@ fn main() {
         wireframe: false,
         tint: [1.0, 1.0, 1.0, 1.0],
         sort_z: 0.0,
+        cast_shadow: true,
     }];
     let (w, h) = (480u32, 360u32);
     let rgba = renderer
-        .render_frame(&[], &draws, Some(camera), w, h)
+        .render_frame(
+            &[],
+            &draws,
+            Some(camera),
+            &sevyn_game_engine::light::SceneLights::default(),
+            w,
+            h,
+        )
         .expect("render");
     let checksum: u64 = rgba.iter().map(|b| *b as u64).sum();
     let gold = rgba
         .chunks_exact(4)
-        .filter(|p| p[0] > 180 && p[1] > 120 && p[2] < 120)
+        .filter(|p| p[0] > 140 && p[1] > 90 && p[2] < 170)
         .count();
     println!("frame {w}x{h} checksum={checksum} goldish_px={gold}");
     let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();

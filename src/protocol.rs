@@ -96,8 +96,7 @@ pub fn parse_draw_list(
                     color = Some(match intern.get(s) {
                         Some(c) => c,
                         None => {
-                            let leaked: &'static str =
-                                Box::leak(s.to_string().into_boxed_str());
+                            let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
                             intern.insert(s.to_string(), leaked);
                             leaked
                         }
@@ -199,7 +198,10 @@ mod tests {
             "{\"w\":10,\"h\":10,\"quads\":[[1,2,3,4,\"#fff\",0,0]",
             "{\"w\":10,\"h\":10,\"quads\":[[1,2,3,4,\"#ffffff\",0,0,1]]}",
         ] {
-            assert!(parse_draw_list(bad, &mut intern).is_err(), "accepted: {bad}");
+            assert!(
+                parse_draw_list(bad, &mut intern).is_err(),
+                "accepted: {bad}"
+            );
         }
         // Empty quad list is a valid (sky-only) frame.
         let (_, _, quads) =
@@ -244,6 +246,9 @@ pub struct MeshInstanceReq {
     pub scale: f32,
     pub wireframe: bool,
     pub tint: [f32; 4],
+    pub anim: Option<AnimReq>,
+    pub morph: Vec<f32>,
+    pub cast_shadow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +258,7 @@ pub struct Frame {
     pub quads: Vec<Quad>,
     pub meshes: Vec<MeshInstanceReq>,
     pub camera: Option<Camera3d>,
+    pub lights: Option<crate::light::SceneLights>,
 }
 
 /// Parse a full RENDER payload (quads + optional meshes/camera).
@@ -267,11 +273,16 @@ pub fn parse_frame(
         quads,
         meshes: Vec::new(),
         camera: None,
+        lights: None,
     };
-    if !json.contains("\"meshes\"") && !json.contains("\"camera3d\"") {
+    if !json.contains("\"meshes\"")
+        && !json.contains("\"camera3d\"")
+        && !json.contains("\"lights\"")
+    {
         return Ok(frame);
     }
     let root = crate::json::parse(json).map_err(|e| format!("frame payload: {e}"))?;
+    frame.lights = parse_lights(&root)?;
     if let Some(cam) = root.get("camera3d") {
         let eye = cam
             .get("eye")
@@ -329,6 +340,26 @@ pub fn parse_frame(
                     .get("tint")
                     .and_then(|v| v.as_f32s::<4>())
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                anim: m.get("anim").and_then(|a| {
+                    a.get("clip").and_then(|c| c.as_str()).map(|clip| AnimReq {
+                        clip: clip.to_string(),
+                        time: a.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        looping: a.get("loop").and_then(|v| v.as_bool()).unwrap_or(true),
+                    })
+                }),
+                morph: m
+                    .get("morph")
+                    .and_then(|v| v.as_arr())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                cast_shadow: m
+                    .get("castShadow")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
             });
         }
     }
@@ -390,5 +421,157 @@ mod frame_tests {
         ] {
             assert!(parse_frame(bad, &mut intern).is_err(), "accepted: {bad}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Engine completion: lights + animation in the frame payload
+// ---------------------------------------------------------------------
+//
+// Extended shape (all additions optional):
+//   "lights":{"sun":{"dir":[x,y,z],"color":[r,g,b],"intensity":2.6,
+//                    "shadow":true},
+//             "ambient":{"sky":[r,g,b],"ground":[r,g,b],"intensity":0.55},
+//             "points":[{"pos":[x,y,z],"color":[r,g,b],"intensity":6,"range":0}],
+//             "spots":[{"pos":[...],"dir":[...],"color":[...],
+//                       "intensity":14,"range":0,"inner":18,"outer":32}],
+//             "shadowCenter":[x,y,z],"shadowRadius":26,"exposure":1}
+//   meshes[i] may add "anim":{"clip":"run","time":1.25,"loop":true},
+//   "morph":[0.5], "castShadow":false.
+// No "lights" = the default Runner daytime rig (sun+shadows).
+
+use crate::light::{DirectionalLight, PointLight, SceneLights, SpotLight};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimReq {
+    pub clip: String,
+    pub time: f32,
+    pub looping: bool,
+}
+
+pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, String> {
+    let Some(l) = root.get("lights") else {
+        return Ok(None);
+    };
+    let mut lights = SceneLights::default();
+    if let Some(sun) = l.get("sun") {
+        if sun.get("off").and_then(|v| v.as_bool()).unwrap_or(false) {
+            lights.directional = None;
+        } else {
+            lights.directional = Some(DirectionalLight {
+                direction: sun
+                    .get("dir")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([0.45, 0.85, 0.55]),
+                color: sun
+                    .get("color")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([1.0, 0.95, 0.85]),
+                intensity: sun.get("intensity").and_then(|v| v.as_f64()).unwrap_or(2.6) as f32,
+                cast_shadow: sun.get("shadow").and_then(|v| v.as_bool()).unwrap_or(true),
+            });
+        }
+    }
+    if let Some(ambient) = l.get("ambient") {
+        if let Some(sky) = ambient.get("sky").and_then(|v| v.as_f32s::<3>()) {
+            lights.ambient_sky = sky;
+        }
+        if let Some(ground) = ambient.get("ground").and_then(|v| v.as_f32s::<3>()) {
+            lights.ambient_ground = ground;
+        }
+        if let Some(i) = ambient.get("intensity").and_then(|v| v.as_f64()) {
+            lights.ambient_intensity = i as f32;
+        }
+    }
+    if let Some(points) = l.get("points").and_then(|v| v.as_arr()) {
+        if points.len() > crate::light::MAX_POINT_SPOT {
+            return Err(format!("too many point lights ({})", points.len()));
+        }
+        lights.points = points
+            .iter()
+            .map(|p| PointLight {
+                position: p
+                    .get("pos")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([0.0; 3]),
+                color: p
+                    .get("color")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([1.0; 3]),
+                intensity: p.get("intensity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                range: p.get("range").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            })
+            .collect();
+    }
+    if let Some(spots) = l.get("spots").and_then(|v| v.as_arr()) {
+        if spots.len() > crate::light::MAX_POINT_SPOT {
+            return Err(format!("too many spot lights ({})", spots.len()));
+        }
+        lights.spots = spots
+            .iter()
+            .map(|p| SpotLight {
+                position: p
+                    .get("pos")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([0.0; 3]),
+                direction: p
+                    .get("dir")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([0.0, -1.0, 0.0]),
+                color: p
+                    .get("color")
+                    .and_then(|v| v.as_f32s::<3>())
+                    .unwrap_or([1.0; 3]),
+                intensity: p.get("intensity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                range: p.get("range").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                inner_cone_degrees: p.get("inner").and_then(|v| v.as_f64()).unwrap_or(15.0) as f32,
+                outer_cone_degrees: p.get("outer").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32,
+            })
+            .collect();
+    }
+    if let Some(center) = l.get("shadowCenter").and_then(|v| v.as_f32s::<3>()) {
+        lights.shadow_center = center;
+    }
+    if let Some(radius) = l.get("shadowRadius").and_then(|v| v.as_f64()) {
+        lights.shadow_radius = (radius as f32).clamp(1.0, 200.0);
+    }
+    if let Some(exposure) = l.get("exposure").and_then(|v| v.as_f64()) {
+        lights.exposure = (exposure as f32).clamp(0.05, 8.0);
+    }
+    Ok(Some(lights))
+}
+
+#[cfg(test)]
+mod lights_tests {
+    use super::*;
+
+    #[test]
+    fn parses_lights_anim_morph() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,9],"target":[0,1,-12],"fov":62},
+                "lights":{"sun":{"dir":[0.3,1,0.2],"intensity":3,"shadow":true},
+                          "points":[{"pos":[1,2,3],"color":[1,0,0],"intensity":6}],
+                          "spots":[{"pos":[0,4,0],"dir":[0,-1,0],"inner":10,"outer":25}],
+                          "shadowCenter":[0,0,-6],"shadowRadius":18},
+                "meshes":[{"model":"/var/lib/sevyn/apps/runner/assets/models/runner.glb",
+                           "pos":[0,0,0],"anim":{"clip":"run","time":1.25},
+                           "morph":[0.5],"castShadow":true}]}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let lights = frame.lights.expect("lights parsed");
+        assert_eq!(lights.points.len(), 1);
+        assert_eq!(lights.spots[0].outer_cone_degrees, 25.0);
+        assert_eq!(lights.shadow_radius, 18.0);
+        assert!(lights.shadows_enabled());
+        let anim = frame.meshes[0].anim.as_ref().expect("anim parsed");
+        assert_eq!(anim.clip, "run");
+        assert!((anim.time - 1.25).abs() < 1e-6);
+        assert_eq!(frame.meshes[0].morph, vec![0.5]);
+        // Legacy payload: no lights -> None (daemon defaults).
+        let legacy = parse_frame(r##"{"w":10,"h":10,"quads":[]}"##, &mut intern).unwrap();
+        assert!(legacy.lights.is_none());
     }
 }
