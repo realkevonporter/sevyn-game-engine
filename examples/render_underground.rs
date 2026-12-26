@@ -1,7 +1,10 @@
 //! Render one Sevyn Underground night-city frame to PPM —
 //! visual proof of the vehicle/city/paint/neon path through
 //! the wgpu backend (llvmpipe in CI/sandbox, honest skip when
-//! no adapter exists).
+//! no adapter exists). Realism pass: wet-road streaks, fog,
+//! bloom, headlight glow cones, traffic light, storefront,
+//! props, skyline backdrop and rain streaks in the same frame
+//! the game renders.
 //! Usage: cargo run --features wgpu --example render_underground -- [out.ppm]
 
 use sevyn_game_engine::city::{generate_city, road_line, CITY_SEED};
@@ -36,9 +39,7 @@ fn main() {
             )
         })
         .collect();
-    let get = |name: &str| -> &Model {
-        &models.iter().find(|(n, _)| n == name).unwrap().1
-    };
+    let get = |name: &str| -> &Model { &models.iter().find(|(n, _)| n == name).unwrap().1 };
     let city = generate_city(CITY_SEED);
     // Camera on the centre boulevard looking north (-z).
     let cam_x = road_line(3) + 4.0;
@@ -66,13 +67,53 @@ fn main() {
             })
         };
     }
-    push!(get("ground.glb"), [0.0, 0.0, 0.0], 0.0, [1.0, 1.0, 1.0], [1.0; 3], [0.0; 3], false);
+    push!(
+        get("ground.glb"),
+        [0.0, 0.0, 0.0],
+        0.0,
+        [1.0, 1.0, 1.0],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
     // Roads around the camera + intersections.
     for i in 1..7 {
-        push!(get("road.glb"), [road_line(i), 0.0, road_line(3) + 38.0], 0.0, [1.0; 3], [1.0; 3], [0.0; 3], false);
-        push!(get("road.glb"), [road_line(i), 0.0, road_line(4) + 38.0], 0.0, [1.0; 3], [1.0; 3], [0.0; 3], false);
-        push!(get("road.glb"), [road_line(3) + 38.0, 0.0, road_line(i)], std::f32::consts::FRAC_PI_2, [1.0; 3], [1.0; 3], [0.0; 3], false);
-        push!(get("intersection.glb"), [road_line(i), 0.01, road_line(4)], 0.0, [1.0; 3], [1.0; 3], [0.0; 3], false);
+        push!(
+            get("road.glb"),
+            [road_line(i), 0.0, road_line(3) + 38.0],
+            0.0,
+            [1.0; 3],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
+        push!(
+            get("road.glb"),
+            [road_line(i), 0.0, road_line(4) + 38.0],
+            0.0,
+            [1.0; 3],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
+        push!(
+            get("road.glb"),
+            [road_line(3) + 38.0, 0.0, road_line(i)],
+            std::f32::consts::FRAC_PI_2,
+            [1.0; 3],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
+        push!(
+            get("intersection.glb"),
+            [road_line(i), 0.01, road_line(4)],
+            0.0,
+            [1.0; 3],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
     }
     // Buildings within 240 m of the camera, signs included.
     for b in &city.buildings {
@@ -114,17 +155,203 @@ fn main() {
         if dx * dx + dz * dz > 150.0 * 150.0 {
             continue;
         }
-        push!(get("streetlight.glb"), [lamp.x, 0.0, lamp.z], lamp.heading, [1.0; 3], [1.0; 3], [0.0; 3], false);
+        push!(
+            get("streetlight.glb"),
+            [lamp.x, 0.0, lamp.z],
+            lamp.heading,
+            [1.0; 3],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
     }
     // Player car: red paint, cyan neon, wheels, GT wing.
     let car_pos = [cam_x, 0.42, cam_z];
-    push!(get("car-coupe.glb"), car_pos, std::f32::consts::PI, [1.0; 3], [0.85, 0.08, 0.12], [0.1, 0.9, 1.0], true);
-    push!(get("spoiler-0.glb"), [cam_x, 1.15, cam_z + 2.0], std::f32::consts::PI, [1.0; 3], [0.85, 0.08, 0.12], [0.0; 3], true);
-    for (dx, dz) in [(-0.82, -1.325), (0.82, -1.325), (-0.82, 1.325), (0.82, 1.325)] {
-        push!(get("wheel-0.glb"), [cam_x + dx, 0.34, cam_z + dz], 0.0, [1.0; 3], [0.9, 0.75, 0.2], [0.0; 3], true);
+    push!(
+        get("car-coupe.glb"),
+        car_pos,
+        std::f32::consts::PI,
+        [1.0; 3],
+        [0.85, 0.08, 0.12],
+        [0.1, 0.9, 1.0],
+        true
+    );
+    push!(
+        get("spoiler-0.glb"),
+        [cam_x, 1.15, cam_z + 2.0],
+        std::f32::consts::PI,
+        [1.0; 3],
+        [0.85, 0.08, 0.12],
+        [0.0; 3],
+        true
+    );
+    for (dx, dz) in [
+        (-0.82, -1.325),
+        (0.82, -1.325),
+        (-0.82, 1.325),
+        (0.82, 1.325),
+    ] {
+        push!(
+            get("wheel-0.glb"),
+            [cam_x + dx, 0.34, cam_z + dz],
+            0.0,
+            [1.0; 3],
+            [0.9, 0.75, 0.2],
+            [0.0; 3],
+            true
+        );
     }
     // Checkpoint arch ahead.
-    push!(get("arch.glb"), [road_line(3), 0.0, cam_z - 46.0], 0.0, [1.0; 3], [1.0; 3], [0.2, 1.0, 0.55], false);
+    push!(
+        get("arch.glb"),
+        [road_line(3), 0.0, cam_z - 46.0],
+        0.0,
+        [1.0; 3],
+        [1.0; 3],
+        [0.2, 1.0, 0.55],
+        false
+    );
+    // Realism props: traffic light + storefront + street props
+    // along the boulevard, skyline backdrop ring.
+    push!(
+        get("skyline.glb"),
+        [cam_x, 0.0, cam_z - 40.0],
+        0.0,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("traffic-light.glb"),
+        [road_line(3) + 8.6, 0.0, cam_z - 34.0],
+        std::f32::consts::PI,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("storefront.glb"),
+        [road_line(3) + 17.5, 0.0, cam_z - 22.0],
+        -std::f32::consts::FRAC_PI_2,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("storefront.glb"),
+        [road_line(3) - 17.5, 0.0, cam_z - 38.0],
+        std::f32::consts::FRAC_PI_2,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("bench.glb"),
+        [cam_x + 6.4, 0.15, cam_z - 14.0],
+        -std::f32::consts::FRAC_PI_2,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("planter.glb"),
+        [cam_x + 6.4, 0.15, cam_z - 19.0],
+        0.0,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("hydrant.glb"),
+        [cam_x - 6.2, 0.15, cam_z - 11.0],
+        0.0,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("bus-stop.glb"),
+        [cam_x - 7.2, 0.15, cam_z - 26.0],
+        std::f32::consts::FRAC_PI_2,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("dumpster.glb"),
+        [cam_x + 7.6, 0.0, cam_z - 30.0],
+        0.4,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    push!(
+        get("billboard.glb"),
+        [road_line(3) - 20.0, 0.0, cam_z - 58.0],
+        0.35,
+        [1.0; 3],
+        [1.0; 3],
+        [0.0; 3],
+        false
+    );
+    // Rival car ahead-left with headlight beams; player beams too.
+    let rival_pos = [cam_x - 3.4, 0.42, cam_z - 17.0];
+    push!(
+        get("car-sedan.glb"),
+        rival_pos,
+        std::f32::consts::PI,
+        [1.0; 3],
+        [0.10, 0.35, 0.95],
+        [1.0, 0.25, 0.85],
+        true
+    );
+    for (dx, dz) in [
+        (-0.82, -1.325),
+        (0.82, -1.325),
+        (-0.82, 1.325),
+        (0.82, 1.325),
+    ] {
+        push!(
+            get("wheel-1.glb"),
+            [rival_pos[0] + dx, 0.34, rival_pos[2] + dz],
+            0.0,
+            [1.0; 3],
+            [0.75, 0.78, 0.82],
+            [0.0; 3],
+            true
+        );
+    }
+    // Glow cones: mesh rotY is heading; cone opens +Z local, so
+    // heading PI points it -Z (direction of travel here).
+    for sx in [-0.58f32, 0.58] {
+        push!(
+            get("glow-cone.glb"),
+            [cam_x + sx, 0.68, cam_z - 2.25],
+            std::f32::consts::PI,
+            [1.0; 3],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
+        push!(
+            get("glow-cone.glb"),
+            [rival_pos[0] + sx, 0.68, rival_pos[2] - 2.25],
+            std::f32::consts::PI,
+            [0.8, 0.8, 0.8],
+            [1.0; 3],
+            [0.0; 3],
+            false
+        );
+    }
 
     let lights = SceneLights {
         directional: Some(DirectionalLight {
@@ -171,6 +398,11 @@ fn main() {
         shadow_center: [cam_x, 0.0, cam_z - 10.0],
         shadow_radius: 55.0,
         exposure: 1.15,
+        fog_color: [0.030, 0.045, 0.095],
+        fog_density: 0.0055,
+        wetness: 0.92,
+        bloom: 0.55,
+        time: 12.3,
     };
     // Night sky quad behind everything.
     let sky = Quad {
@@ -184,8 +416,31 @@ fn main() {
         material: sevyn_game_engine::render::Material::NightSky,
         phase: 0.0,
     };
+    // Rain streaks: thin screen-space quads (the game projects
+    // its 3D rain the same way), deterministic for the shot.
+    let mut quads = vec![sky];
+    let mut seed = 0x9a17u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 9) as f32 / 8388608.0
+    };
+    for _ in 0..260 {
+        let (x, y) = (next() * 960.0, next() * 540.0);
+        let len = 9.0 + next() * 16.0;
+        quads.push(Quad {
+            x,
+            y,
+            w: 1.1,
+            h: len,
+            color: "#a8c8e888",
+            radius: 0.5,
+            z: 900.0,
+            material: sevyn_game_engine::render::Material::Particle,
+            phase: 0.85,
+        });
+    }
     let rgba = renderer
-        .render_frame(&[sky], &draws, Some(camera), &lights, 960, 540)
+        .render_frame(&quads, &draws, Some(camera), &lights, 960, 540)
         .expect("frame renders");
     let lit_px = rgba
         .chunks_exact(4)
@@ -193,7 +448,9 @@ fn main() {
         .count();
     let red_px = rgba
         .chunks_exact(4)
-        .filter(|p| p[0] > 110 && (p[0] as u32) > p[1] as u32 * 2 && (p[0] as u32) > p[2] as u32 * 2)
+        .filter(|p| {
+            p[0] > 110 && (p[0] as u32) > p[1] as u32 * 2 && (p[0] as u32) > p[2] as u32 * 2
+        })
         .count();
     let cyan_px = rgba
         .chunks_exact(4)

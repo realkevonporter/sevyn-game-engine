@@ -497,7 +497,9 @@ mod frame_tests {
 //             "points":[{"pos":[x,y,z],"color":[r,g,b],"intensity":6,"range":0}],
 //             "spots":[{"pos":[...],"dir":[...],"color":[...],
 //                       "intensity":14,"range":0,"inner":18,"outer":32}],
-//             "shadowCenter":[x,y,z],"shadowRadius":26,"exposure":1}
+//             "shadowCenter":[x,y,z],"shadowRadius":26,"exposure":1,
+//             "fog":{"color":[r,g,b],"density":0.006},"wetness":0.9,
+//             "bloom":0.55,"time":12.3}
 //   meshes[i] may add "anim":{"clip":"run","time":1.25,"loop":true},
 //   "morph":[0.5], "castShadow":false.
 // No "lights" = the default Runner daytime rig (sun+shadows).
@@ -600,6 +602,24 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
     if let Some(exposure) = l.get("exposure").and_then(|v| v.as_f64()) {
         lights.exposure = (exposure as f32).clamp(0.05, 8.0);
     }
+    // Realism pass atmosphere (all optional, clamped).
+    if let Some(fog) = l.get("fog") {
+        if let Some(color) = fog.get("color").and_then(|v| v.as_f32s::<3>()) {
+            lights.fog_color = color;
+        }
+        if let Some(d) = fog.get("density").and_then(|v| v.as_f64()) {
+            lights.fog_density = (d as f32).clamp(0.0, 0.05);
+        }
+    }
+    if let Some(w) = l.get("wetness").and_then(|v| v.as_f64()) {
+        lights.wetness = (w as f32).clamp(0.0, 1.0);
+    }
+    if let Some(b) = l.get("bloom").and_then(|v| v.as_f64()) {
+        lights.bloom = (b as f32).clamp(0.0, 1.0);
+    }
+    if let Some(t) = l.get("time").and_then(|v| v.as_f64()) {
+        lights.time = t as f32;
+    }
     Ok(Some(lights))
 }
 
@@ -627,6 +647,9 @@ mod lights_tests {
         assert_eq!(lights.points.len(), 1);
         assert_eq!(lights.spots[0].outer_cone_degrees, 25.0);
         assert_eq!(lights.shadow_radius, 18.0);
+        assert_eq!(lights.fog_density, 0.0, "fog off unless asked");
+        assert_eq!(lights.wetness, 0.0);
+        assert_eq!(lights.bloom, 0.0);
         assert!(lights.shadows_enabled());
         let anim = frame.meshes[0].anim.as_ref().expect("anim parsed");
         assert_eq!(anim.clip, "run");

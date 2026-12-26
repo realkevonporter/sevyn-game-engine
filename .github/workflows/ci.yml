@@ -59,7 +59,11 @@ jobs:
       - name: Underground models + sounds (procedural, original)
         run: |
           cargo run --example gen_underground -- "$RUNNER_TEMP/underground-models"
-          ls "$RUNNER_TEMP/underground-models" | wc -l
+          test "$(ls "$RUNNER_TEMP/underground-models" | wc -l)" = "38"
+          # Realism frame: wet/fog/bloom night city (honest skip
+          # without an adapter, PPM + lit pixels with one).
+          cargo run --features wgpu --example render_underground -- "$RUNNER_TEMP/underground.ppm" | tee "$RUNNER_TEMP/underground-render.log"
+          grep -q "lit_px=" "$RUNNER_TEMP/underground-render.log" && ls -l "$RUNNER_TEMP/underground.ppm" || grep -q "honest skip" "$RUNNER_TEMP/underground-render.log"
           cargo run --features textures --bin sevyn-cook -- "$RUNNER_TEMP/underground-models/car-coupe.glb" --out "$RUNNER_TEMP/cooked-car"
           cargo run --example gen_sounds -- "$RUNNER_TEMP/underground-sounds" engine-high nitro night-loop
           ls -l "$RUNNER_TEMP/underground-sounds"

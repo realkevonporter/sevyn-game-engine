@@ -63,6 +63,21 @@ pub struct SceneLights {
     pub shadow_radius: f32,
     /// ACES tone-mapping exposure for the mesh path.
     pub exposure: f32,
+    /// Exponential-squared distance fog (realism pass): colour
+    /// the frame hazes toward + density per metre (0 = off, the
+    /// Runner daytime default).
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    /// Wet-surface strength 0..1: specular streak reflections
+    /// from point/spot lights on up-facing low-roughness areas
+    /// (puddle masks live in the MR texture), env reflection
+    /// boost. 0 = dry.
+    pub wetness: f32,
+    /// Bloom strength 0..1 (bright-pass + blur + additive
+    /// composite in the wgpu backend). 0 = off.
+    pub bloom: f32,
+    /// Scene time seconds (puddle shimmer / neon flicker phase).
+    pub time: f32,
 }
 
 impl Default for SceneLights {
@@ -84,11 +99,26 @@ impl Default for SceneLights {
             shadow_center: [0.0, 0.0, -8.0],
             shadow_radius: 26.0,
             exposure: 1.0,
+            fog_color: [0.04, 0.06, 0.12],
+            fog_density: 0.0,
+            wetness: 0.0,
+            bloom: 0.0,
+            time: 0.0,
         }
     }
 }
 
 impl SceneLights {
+    /// Fog factor 0 (clear) .. 1 (full fog colour) at a camera
+    /// distance — same exp2 curve the shader applies.
+    pub fn fog_factor(&self, distance: f32) -> f32 {
+        if self.fog_density <= 0.0 {
+            return 0.0;
+        }
+        let d = self.fog_density * distance.max(0.0);
+        (1.0 - (-d * d).exp()).clamp(0.0, 1.0)
+    }
+
     pub fn shadows_enabled(&self) -> bool {
         self.directional.map(|d| d.cast_shadow).unwrap_or(false)
     }

@@ -1626,6 +1626,13 @@ pub struct GlbMaterial {
     /// Emissive PNG (night windows / neon signs). The loader
     /// already read emissiveTexture; the writer now emits it.
     pub emissive_png_texture: Option<(String, Vec<u8>)>,
+    /// Tangent-space normal PNG (realism pass: asphalt aggregate,
+    /// facade recesses, tire tread). Loader already reads it.
+    pub normal_png_texture: Option<(String, Vec<u8>)>,
+    /// Metallic-roughness PNG (G=roughness, B=metallic per glTF):
+    /// puddle masks, worn paint, clearcoat variation.
+    pub mr_png_texture: Option<(String, Vec<u8>)>,
+    pub normal_scale: f32,
 }
 
 impl Default for GlbMaterial {
@@ -1640,6 +1647,9 @@ impl Default for GlbMaterial {
             double_sided: false,
             png_texture: None,
             emissive_png_texture: None,
+            normal_png_texture: None,
+            mr_png_texture: None,
+            normal_scale: 1.0,
         }
     }
 }
@@ -1721,13 +1731,37 @@ pub fn write_glb_scene(scene: &GlbScene) -> Vec<u8> {
             }
             None => String::new(),
         };
+        let mut push_tex = |tex: &Option<(String, Vec<u8>)>,
+                            bin: &mut Vec<u8>,
+                            views: &mut Vec<(usize, usize)>|
+         -> Option<usize> {
+            let (tex_name, png) = tex.as_ref()?;
+            let view = push_view(bin, views, png);
+            images_json.push(format!(
+                "{{\"name\":\"{}\",\"mimeType\":\"image/png\",\"bufferView\":{view}}}",
+                crate::json::escape(tex_name)
+            ));
+            textures_json.push(format!("{{\"source\":{}}}", images_json.len() - 1));
+            Some(textures_json.len() - 1)
+        };
+        let normal_tex = match push_tex(&mat.normal_png_texture, &mut bin, &mut views) {
+            Some(i) => format!(
+                ",\"normalTexture\":{{\"index\":{i},\"scale\":{}}}",
+                mat.normal_scale
+            ),
+            None => String::new(),
+        };
+        let mr_tex = match push_tex(&mat.mr_png_texture, &mut bin, &mut views) {
+            Some(i) => format!(",\"metallicRoughnessTexture\":{{\"index\":{i}}}"),
+            None => String::new(),
+        };
         let alpha = match mat.alpha_mode {
             AlphaMode::Opaque => String::new(),
             AlphaMode::Mask => ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5".to_string(),
             AlphaMode::Blend => ",\"alphaMode\":\"BLEND\"".to_string(),
         };
         materials_json.push(format!(
-            "{{\"name\":\"{}\",\"doubleSided\":{}{alpha},\"emissiveFactor\":[{},{},{}]{emissive_tex},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}]{base_tex},\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
+            "{{\"name\":\"{}\",\"doubleSided\":{}{alpha},\"emissiveFactor\":[{},{},{}]{emissive_tex}{normal_tex},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}]{base_tex},\"metallicFactor\":{},\"roughnessFactor\":{}{mr_tex}}}}}",
             crate::json::escape(&mat.name),
             mat.double_sided,
             mat.emissive[0], mat.emissive[1], mat.emissive[2],

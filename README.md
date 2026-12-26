@@ -198,3 +198,37 @@ original game, procedural everything, no borrowed IP/assets:
   labeled, because audiod plays files and cannot pitch-shift),
   nitro, skid, checkpoint, countdown, finish, horn, cash, and
   a 16 s original night-drive music loop.
+
+## Sevyn Underground realism pass (2026-12-26, v0.7.0)
+
+Kevon: "more realistic like nfsu2" — original assets only, no
+EA IP. What changed:
+
+- Renderer atmosphere (`SceneLights.fog/wetness/bloom/time`,
+  wire `lights.fog/wetness/bloom/time`, TS mirror): exp2
+  distance fog/haze, wet-road specular streak reflections from
+  point/spot lights on up-facing puddle-mask areas (rain-rippled
+  micro-normals), procedural night-environment reflection
+  (neon horizon band) on paint/glass/wet ground, clearcoat lobe
+  on the paint slot, vignette, and a bloom post chain
+  (soft-knee bright pass + separable blur + additive composite;
+  scene renders to an intermediate only when bloom is on, so
+  the Runner daytime path is unchanged). ACES was already in.
+- Textures: mipmapped uploads (CPU box-filter chain) +
+  anisotropic sampler; glTF writer now emits normal +
+  metallic-roughness textures; PNG encoder is real
+  fixed-Huffman deflate + row filters (was stored/uncompressed).
+- Models (`src/underground_models.rs`, 38 GLBs): lofted
+  smooth-shaded car bodies with wheel arches and fender flares,
+  interior behind tinted blend glass, detailed wheels (tread/
+  sidewall textures, twin-spoke/mesh/dish, drilled brake discs,
+  calipers), procedural albedo+normal+MR maps (wet asphalt
+  aggregate/cracks/oil/puddles/worn paint, concrete slabs,
+  facades with storefronts/awnings/AC units, paint flake,
+  carbon weave, headlight/taillight lens emissives), and new
+  props: traffic lights, storefront modules, benches, planters,
+  hydrants, dumpsters, bus stops, headlight glow cones, skyline
+  backdrop ring. Curbs/sidewalks/drains on road tiles.
+- Honest limits: reflections are streak/env approximations, not
+  planar/SSR; bloom is LDR post-tonemap; rain/spray are
+  app-side particles. GF65 fps/proof still owed.

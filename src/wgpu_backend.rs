@@ -250,6 +250,9 @@ struct Pipelines {
     mesh: wgpu::RenderPipeline,
     mesh_double: wgpu::RenderPipeline,
     wire: wgpu::RenderPipeline,
+    post_bright: wgpu::RenderPipeline,
+    post_blur: wgpu::RenderPipeline,
+    post_composite: wgpu::RenderPipeline,
 }
 
 pub struct WgpuRenderer {
@@ -267,6 +270,9 @@ pub struct WgpuRenderer {
     shadow_bind_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
+    post_shader: wgpu::ShaderModule,
+    post_bind_layout: wgpu::BindGroupLayout,
+    post_sampler: wgpu::Sampler,
     white_texture: wgpu::TextureView,
     flat_normal_texture: wgpu::TextureView,
     black_texture: wgpu::TextureView,
@@ -320,8 +326,12 @@ struct Lights {
   ambient_ground: vec4<f32>, // rgb, w exposure
   cam_pos: vec4<f32>,
   shadow_vp: mat4x4<f32>,
-  // x point count, y spot count
+  // x point count, y spot count, z/w viewport px
   counts: vec4<f32>,
+  // rgb fog colour (linear), w exp2 density per metre
+  fog: vec4<f32>,
+  // x wetness 0..1, y bloom strength, z time seconds
+  atmo: vec4<f32>,
   points: array<PointLight, 8>,
   spots: array<SpotLight, 8>,
 };
@@ -426,6 +436,49 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
   return sum / 9.0;
 }
 
+fn hash2(p: vec2<f32>) -> f32 {
+  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+// Procedural night environment: dark zenith, neon-lit horizon
+// band with azimuth striping (signs/windows across the street).
+// Reflected by paint, glass and wet asphalt — the cheap env
+// probe that makes clearcoat read at night.
+fn env_color(dir: vec3<f32>) -> vec3<f32> {
+  let horizon = 1.0 - smoothstep(0.0, 0.55, abs(dir.y));
+  let az = atan2(dir.z, dir.x);
+  let stripe = hash2(vec2<f32>(floor((az + 3.14159) * 9.0), 3.0));
+  var neon = vec3<f32>(0.10, 0.16, 0.30);
+  if (stripe > 0.72) { neon = vec3<f32>(0.55, 0.14, 0.34); }
+  else if (stripe > 0.45) { neon = vec3<f32>(0.08, 0.42, 0.52); }
+  else if (stripe > 0.25) { neon = vec3<f32>(0.50, 0.32, 0.10); }
+  let zenith = vec3<f32>(0.015, 0.025, 0.06);
+  let ground = vec3<f32>(0.02, 0.02, 0.03);
+  var col = mix(ground, zenith, smoothstep(-0.25, 0.6, dir.y));
+  col += neon * horizon * 0.85;
+  return col;
+}
+
+// Wet-road specular streak: elongated highlight toward the
+// viewer on up-facing, low-roughness (puddle-mask) areas.
+// radiance is the light's colour*intensity*attenuation.
+fn wet_streak(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
+              roughness: f32, world: vec3<f32>) -> vec3<f32> {
+  let wet = lights.atmo.x;
+  if (wet <= 0.01) { return vec3<f32>(0.0); }
+  let up = smoothstep(0.55, 0.92, n.y);
+  if (up <= 0.0) { return vec3<f32>(0.0); }
+  let puddle = smoothstep(0.55, 0.10, roughness);
+  // Rain-rippled micro-normal jitter breaks the streak up.
+  let jitter = hash2(floor(world.xz * 14.0) + floor(lights.atmo.z * 7.0));
+  let nn = normalize(n + vec3<f32>((jitter - 0.5) * 0.045, 0.0,
+                                   (hash2(floor(world.zx * 11.0)) - 0.5) * 0.045));
+  let r = reflect(-l, nn);
+  let spec = pow(max(dot(r, v), 0.0), 64.0);
+  let sheen = pow(max(dot(r, v), 0.0), 7.0) * 0.16;
+  return radiance * (spec * 1.9 + sheen) * wet * up * (0.25 + 0.75 * puddle);
+}
+
 @fragment
 fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
   if (u.flags.x > 0.5) {
@@ -486,6 +539,11 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     let radiance = light.color_intensity.rgb * light.color_intensity.w
       * attenuation(distance, light.pos_range.w);
     color += pbr_light(n, v, l, radiance, albedo, metallic, roughness);
+    color += wet_streak(n, v, l, radiance, roughness, in.world);
+    if (u.paint.w > 0.5 && u.paint.w < 1.5) {
+      // Clearcoat lobe over the paint slot.
+      color += pbr_light(n, v, l, radiance, vec3<f32>(0.04), 1.0, 0.07);
+    }
   }
   // Spot lights.
   let spot_count = i32(lights.counts.y + 0.5);
@@ -507,6 +565,10 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     let radiance = light.color_intensity.rgb * light.color_intensity.w
       * attenuation(distance, light.pos_range.w) * cone;
     color += pbr_light(n, v, l, radiance, albedo, metallic, roughness);
+    color += wet_streak(n, v, l, radiance, roughness, in.world);
+    if (u.paint.w > 0.5 && u.paint.w < 1.5) {
+      color += pbr_light(n, v, l, radiance, vec3<f32>(0.04), 1.0, 0.07);
+    }
   }
   // Hemisphere ambient (diffuse IBL approximation) + env spec.
   let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
@@ -523,7 +585,33 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     color += srgb_to_linear(emissive_texel) * u.emissive.xyz;
   }
 
+  // Environment reflection (paint/glass/wet ground): fresnel-
+  // weighted procedural night env, roughness-blurred by mixing
+  // toward the hemisphere average.
+  {
+    let refl = reflect(-v, n);
+    let env = env_color(refl);
+    let blur_mix = clamp(roughness * 1.15, 0.0, 1.0);
+    let env_blurred = mix(env, hemi * 0.7, blur_mix);
+    let wet_boost = 0.35 + 0.50 * lights.atmo.x * smoothstep(0.5, 0.92, n.y);
+    let env_strength = fresnel * (1.0 - roughness) * (1.0 - roughness)
+      * wet_boost * max(lights.ambient_sky.w, 0.35);
+    color += env_blurred * env_strength * 1.15;
+  }
+  // Distance fog / haze (exp2), pre-tonemap.
+  if (lights.fog.w > 0.0) {
+    let dist = length(lights.cam_pos.xyz - in.world);
+    let d = lights.fog.w * dist;
+    let f = clamp(1.0 - exp(-d * d), 0.0, 1.0);
+    color = mix(color, lights.fog.rgb, f);
+  }
   var mapped = aces(color * lights.ambient_ground.w);
+  // Vignette on atmosphere scenes (fog/bloom/wet night rigs).
+  if (lights.fog.w > 0.0 || lights.atmo.y > 0.01) {
+    let uv = in.pos.xy / max(lights.counts.zw, vec2<f32>(1.0));
+    let vd = distance(uv, vec2<f32>(0.5, 0.5));
+    mapped *= 1.0 - 0.34 * smoothstep(0.42, 0.95, vd);
+  }
   if (u.flags.y < 0.5) {
     mapped = linear_to_srgb(mapped);
   }
@@ -537,6 +625,56 @@ struct ShadowUniforms { light_mvp: mat4x4<f32> };
 @vertex
 fn vs_shadow(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
   return u.light_mvp * vec4<f32>(position, 1.0);
+}
+"#;
+
+const POST_SHADER: &str = r#"
+// Bloom post: soft-knee bright pass, separable gaussian blur,
+// additive composite. Params: xy texel size, z threshold or
+// strength, w unused.
+struct PostParams { texel: vec2<f32>, amount: f32, _pad: f32 };
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@group(0) @binding(2) var<uniform> params: PostParams;
+@group(0) @binding(3) var bloom_tex: texture_2d<f32>;
+
+struct PostOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs_post(@builtin(vertex_index) i: u32) -> PostOut {
+  var out: PostOut;
+  let x = f32(i32(i & 1u) * 4 - 1);
+  let y = f32(i32(i >> 1u) * 4 - 1);
+  out.pos = vec4<f32>(x, y, 0.0, 1.0);
+  out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+  return out;
+}
+@fragment
+fn fs_bright(in: PostOut) -> @location(0) vec4<f32> {
+  let c = textureSample(src_tex, src_samp, in.uv).rgb;
+  let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let knee = 0.18;
+  let soft = clamp((lum - params.amount + knee) / (2.0 * knee), 0.0, 1.0);
+  let weight = max(lum - params.amount, 0.0) + soft * soft * knee;
+  return vec4<f32>(c * (weight / max(lum, 0.0001)), 1.0);
+}
+@fragment
+fn fs_blur(in: PostOut) -> @location(0) vec4<f32> {
+  let dir = params.texel;
+  var sum = textureSample(src_tex, src_samp, in.uv).rgb * 0.227027;
+  sum += textureSample(src_tex, src_samp, in.uv + dir * 1.3846).rgb * 0.3162162;
+  sum += textureSample(src_tex, src_samp, in.uv - dir * 1.3846).rgb * 0.3162162;
+  sum += textureSample(src_tex, src_samp, in.uv + dir * 3.2308).rgb * 0.0702703;
+  sum += textureSample(src_tex, src_samp, in.uv - dir * 3.2308).rgb * 0.0702703;
+  return vec4<f32>(sum, 1.0);
+}
+@fragment
+fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
+  let scene = textureSample(src_tex, src_samp, in.uv).rgb;
+  let bloom = textureSample(bloom_tex, src_samp, in.uv).rgb;
+  return vec4<f32>(scene + bloom * params.amount, 1.0);
 }
 "#;
 
@@ -604,6 +742,51 @@ impl WgpuRenderer {
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sevyn-game-shadow"),
             source: wgpu::ShaderSource::Wgsl(SHADOW_SHADER.into()),
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sevyn-game-bloom-post"),
+            source: wgpu::ShaderSource::Wgsl(POST_SHADER.into()),
+        });
+        let post_tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let post_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post-bind"),
+            entries: &[
+                post_tex_entry(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                post_tex_entry(3),
+            ],
+        });
+        let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport"),
@@ -761,6 +944,8 @@ impl WgpuRenderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -826,6 +1011,9 @@ impl WgpuRenderer {
             shadow_bind_layout,
             sampler,
             shadow_sampler,
+            post_shader,
+            post_bind_layout,
+            post_sampler,
             pipelines: Mutex::new(HashMap::new()),
             gpu_models: Mutex::new(HashMap::new()),
             info,
@@ -960,7 +1148,42 @@ impl WgpuRenderer {
                     cache: None,
                 })
             };
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post-layout"),
+            bind_group_layouts: &[&self.post_bind_layout],
+            push_constant_ranges: &[],
+        });
+        let make_post = |label: &str, entry: &str, target: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&post_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.post_shader,
+                    entry_point: Some("vs_post"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.post_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
         let pipelines = Arc::new(Pipelines {
+            post_bright: make_post("post-bright", "fs_bright", wgpu::TextureFormat::Rgba8Unorm),
+            post_blur: make_post("post-blur", "fs_blur", wgpu::TextureFormat::Rgba8Unorm),
+            post_composite: make_post("post-composite", "fs_composite", format),
             quad,
             mesh: make_mesh(
                 "mesh-pbr",
@@ -1063,6 +1286,36 @@ impl WgpuRenderer {
     }
 
     fn upload_texture(&self, tex: &crate::mesh::TextureImage) -> wgpu::TextureView {
+        // Full CPU mip chain (box filter) so road/facade textures
+        // stay clean at grazing angles; sampler adds anisotropy.
+        let mut levels: Vec<(u32, u32, Vec<u8>)> = vec![(tex.width, tex.height, tex.rgba.clone())];
+        while levels
+            .last()
+            .map(|(w, h, _)| *w > 1 || *h > 1)
+            .unwrap_or(false)
+        {
+            let (w, h, data) = levels.last().unwrap();
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let mut sum = 0u32;
+                        let mut count = 0u32;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let sx = (x * 2 + dx).min(w - 1);
+                                let sy = (y * 2 + dy).min(h - 1);
+                                sum += data[((sy * w + sx) * 4) as usize + c] as u32;
+                                count += 1;
+                            }
+                        }
+                        next[((y * nw + x) * 4) as usize + c] = (sum / count) as u8;
+                    }
+                }
+            }
+            levels.push((nw, nh, next));
+        }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("mesh-texture"),
             size: wgpu::Extent3d {
@@ -1070,32 +1323,34 @@ impl WgpuRenderer {
                 height: tex.height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: levels.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &tex.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(tex.width * 4),
-                rows_per_image: Some(tex.height),
-            },
-            wgpu::Extent3d {
-                width: tex.width,
-                height: tex.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        for (level, (w, h, data)) in levels.iter().enumerate() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(*h),
+                },
+                wgpu::Extent3d {
+                    width: *w,
+                    height: *h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         texture.create_view(&Default::default())
     }
 
@@ -1196,6 +1451,8 @@ impl WgpuRenderer {
         lights: &SceneLights,
         camera: Option<Camera3d>,
         shadows_on: bool,
+        width: u32,
+        height: u32,
     ) -> Vec<u8> {
         let mut data: Vec<u8> = Vec::with_capacity(1024);
         fn push4_into(data: &mut Vec<u8>, v: [f32; 4]) {
@@ -1239,9 +1496,16 @@ impl WgpuRenderer {
         push4!([
             lights.points.len().min(MAX_POINT_SPOT) as f32,
             lights.spots.len().min(MAX_POINT_SPOT) as f32,
-            0.0,
-            0.0,
+            width as f32,
+            height as f32,
         ]);
+        push4!([
+            lights.fog_color[0],
+            lights.fog_color[1],
+            lights.fog_color[2],
+            lights.fog_density,
+        ]);
+        push4!([lights.wetness, lights.bloom, lights.time, 0.0]);
         for i in 0..MAX_POINT_SPOT {
             match lights.points.get(i) {
                 Some(p) => {
@@ -1333,6 +1597,36 @@ impl WgpuRenderer {
             Some((view, _)) => view,
             None => owned_view.as_ref().unwrap(),
         };
+        // Bloom: scene renders to an intermediate, bright/blur/
+        // composite writes the real target. Off = direct (the
+        // Runner daytime path is byte-identical).
+        let bloom_on = lights.bloom > 0.01 && !draws.is_empty();
+        let scene_texture = if bloom_on {
+            Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sevyn-game-scene"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }))
+        } else {
+            None
+        };
+        let scene_owned_view = scene_texture
+            .as_ref()
+            .map(|t| t.create_view(&Default::default()));
+        let scene_view: &wgpu::TextureView = match &scene_owned_view {
+            Some(v) => v,
+            None => view,
+        };
         let depth_view = if draws.is_empty() {
             None
         } else {
@@ -1395,7 +1689,7 @@ impl WgpuRenderer {
         let shadow_view = shadow_texture.create_view(&Default::default());
 
         // Lights bind group (group 1).
-        let lights_data = self.lights_uniform_data(lights, camera, shadows_on);
+        let lights_data = self.lights_uniform_data(lights, camera, shadows_on, width, height);
         let lights_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lights-uniform"),
             size: lights_data.len() as u64,
@@ -1662,7 +1956,7 @@ impl WgpuRenderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sevyn-game-quads"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
+                        view: scene_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: if cleared {
@@ -1689,7 +1983,7 @@ impl WgpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sevyn-game-mesh"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: scene_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: if cleared {
@@ -1744,7 +2038,7 @@ impl WgpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sevyn-game-quads"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: scene_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: if cleared {
@@ -1765,6 +2059,135 @@ impl WgpuRenderer {
                 pass.set_vertex_buffer(0, instance_buf.slice(..));
                 pass.draw(0..6, quad_at as u32..instances.len() as u32);
             }
+        }
+        if bloom_on {
+            let (bw, bh) = ((width / 2).max(1), (height / 2).max(1));
+            let make_bloom_tex = |label: &str| {
+                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: bw,
+                        height: bh,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let v = tex.create_view(&Default::default());
+                (tex, v)
+            };
+            let (_tex_a, view_a) = make_bloom_tex("bloom-a");
+            let (_tex_b, view_b) = make_bloom_tex("bloom-b");
+            let mut post_uniforms: Vec<wgpu::Buffer> = Vec::new();
+            let post_pass = |encoder: &mut wgpu::CommandEncoder,
+                             pipeline: &wgpu::RenderPipeline,
+                             src: &wgpu::TextureView,
+                             bloom_src: &wgpu::TextureView,
+                             dst: &wgpu::TextureView,
+                             texel: [f32; 2],
+                             amount: f32,
+                             uniforms: &mut Vec<wgpu::Buffer>| {
+                let mut data: Vec<u8> = Vec::with_capacity(16);
+                for f in [texel[0], texel[1], amount, 0.0] {
+                    data.extend_from_slice(&f.to_le_bytes());
+                }
+                let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("post-uniform"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.queue.write_buffer(&uniform, 0, &data);
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("post-bind"),
+                    layout: &self.post_bind_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(bloom_src),
+                        },
+                    ],
+                });
+                uniforms.push(uniform);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sevyn-game-bloom"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.draw(0..3, 0..1);
+            };
+            let tx = 1.0 / bw as f32;
+            let ty = 1.0 / bh as f32;
+            post_pass(
+                &mut encoder,
+                &pipelines.post_bright,
+                scene_view,
+                &self.white_texture,
+                &view_a,
+                [tx, ty],
+                0.55,
+                &mut post_uniforms,
+            );
+            for spread in [1.0f32, 2.2] {
+                post_pass(
+                    &mut encoder,
+                    &pipelines.post_blur,
+                    &view_a,
+                    &self.white_texture,
+                    &view_b,
+                    [tx * spread, 0.0],
+                    0.0,
+                    &mut post_uniforms,
+                );
+                post_pass(
+                    &mut encoder,
+                    &pipelines.post_blur,
+                    &view_b,
+                    &self.white_texture,
+                    &view_a,
+                    [0.0, ty * spread],
+                    0.0,
+                    &mut post_uniforms,
+                );
+            }
+            post_pass(
+                &mut encoder,
+                &pipelines.post_composite,
+                scene_view,
+                &view_a,
+                view,
+                [tx, ty],
+                lights.bloom * 1.15,
+                &mut post_uniforms,
+            );
         }
         if let (Some(texture), Some(readback)) = (&owned_texture, &readback) {
             encoder.copy_texture_to_buffer(
@@ -2185,5 +2608,133 @@ mod tests {
             .filter(|(x, y)| x[0].abs_diff(y[0]) > 12 || x[2].abs_diff(y[2]) > 12)
             .count();
         assert!(diff > 200, "run pose changes pixels between phases: {diff}");
+    }
+
+    #[test]
+    fn bloom_wet_fog_change_the_night_frame() {
+        // Realism pass: same road+car+sign scene rendered dry/
+        // no-bloom vs wet+fog+bloom. Bloom must add bright halo
+        // pixels around emissives; fog must lift distant pixels
+        // toward the fog colour; wet streaks brighten the road.
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let models: Vec<(String, crate::mesh::Model)> =
+            crate::underground_models::underground_models()
+                .into_iter()
+                .filter(|(n, _)| ["road.glb", "car-coupe.glb", "sign-1.glb"].contains(n))
+                .map(|(n, bytes)| {
+                    (
+                        n.to_string(),
+                        crate::gltf::load_model_embedded(n, &bytes).unwrap(),
+                    )
+                })
+                .collect();
+        let get = |name: &str| &models.iter().find(|(n, _)| n == name).unwrap().1;
+        let camera = Camera3d {
+            eye: [2.5, 2.6, 9.0],
+            target: [0.0, 1.2, -14.0],
+            fov_degrees: 62.0,
+            near: 0.1,
+            far: 200.0,
+        };
+        let draws = vec![
+            MeshDraw {
+                model: get("road.glb"),
+                cache_key: 0,
+                transform: crate::mesh::mat_instance([0.0, 0.0, -20.0], 0.0, 0.0, 1.0),
+                wireframe: false,
+                tint: [1.0; 4],
+                sort_z: -20.0,
+                cast_shadow: false,
+                paint: [1.0; 3],
+                neon: [0.0; 3],
+            },
+            MeshDraw {
+                model: get("car-coupe.glb"),
+                cache_key: 0,
+                transform: crate::mesh::mat_instance(
+                    [0.0, 0.0, 0.0],
+                    std::f32::consts::PI,
+                    0.0,
+                    1.0,
+                ),
+                wireframe: false,
+                tint: [1.0; 4],
+                sort_z: 0.0,
+                cast_shadow: true,
+                paint: [0.85, 0.08, 0.12],
+                neon: [0.1, 0.9, 1.0],
+            },
+            MeshDraw {
+                model: get("sign-1.glb"),
+                cache_key: 0,
+                transform: crate::mesh::mat_instance([-6.0, 5.0, -18.0], 0.3, 0.0, 1.0),
+                wireframe: false,
+                tint: [1.0; 4],
+                sort_z: -18.0,
+                cast_shadow: false,
+                paint: [1.0; 3],
+                neon: [0.0; 3],
+            },
+        ];
+        let base = SceneLights {
+            directional: None,
+            ambient_sky: [0.10, 0.13, 0.24],
+            ambient_ground: [0.05, 0.05, 0.08],
+            ambient_intensity: 0.85,
+            points: vec![PointLight {
+                position: [4.0, 6.3, -8.0],
+                color: [1.0, 0.72, 0.42],
+                intensity: 60.0,
+                range: 44.0,
+            }],
+            spots: vec![SpotLight {
+                position: [0.0, 0.8, -2.1],
+                direction: [0.0, -0.12, -1.0],
+                color: [1.0, 0.95, 0.85],
+                intensity: 150.0,
+                range: 75.0,
+                inner_cone_degrees: 17.0,
+                outer_cone_degrees: 32.0,
+            }],
+            exposure: 1.15,
+            ..SceneLights::default()
+        };
+        let dry = renderer
+            .render_frame(&[], &draws, Some(camera), &base, 480, 300)
+            .expect("dry render");
+        let mut wet = base.clone();
+        wet.fog_color = [0.030, 0.045, 0.095];
+        wet.fog_density = 0.006;
+        wet.wetness = 0.92;
+        wet.bloom = 0.6;
+        wet.time = 3.0;
+        let wet_img = renderer
+            .render_frame(&[], &draws, Some(camera), &wet, 480, 300)
+            .expect("wet render");
+        let bright = |img: &[u8]| {
+            img.chunks_exact(4)
+                .filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 420)
+                .count()
+        };
+        let mean = |img: &[u8]| -> f64 {
+            img.chunks_exact(4)
+                .map(|p| (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0)
+                .sum::<f64>()
+                / (img.len() / 4) as f64
+        };
+        assert!(
+            bright(&wet_img) > bright(&dry),
+            "bloom adds bright pixels: wet {} vs dry {}",
+            bright(&wet_img),
+            bright(&dry)
+        );
+        assert!(
+            (mean(&wet_img) - mean(&dry)).abs() > 1.0,
+            "atmosphere changes the frame: wet {:.1} dry {:.1}",
+            mean(&wet_img),
+            mean(&dry)
+        );
     }
 }
