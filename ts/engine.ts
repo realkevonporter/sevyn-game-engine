@@ -63,6 +63,7 @@ export const Material = {
   Player: 11,
   Particle: 12,
   Shadow: 13,
+  NightSky: 14,
 } as const;
 export type MaterialId = (typeof Material)[keyof typeof Material];
 
@@ -938,7 +939,20 @@ export type SoundName =
   | "crash"
   | "ui"
   | "start"
-  | "loop";
+  | "loop"
+  | "engine-idle"
+  | "engine-low"
+  | "engine-mid"
+  | "engine-high"
+  | "nitro"
+  | "skid"
+  | "checkpoint"
+  | "countdown"
+  | "countdown-go"
+  | "finish"
+  | "horn"
+  | "cash"
+  | "night-loop";
 
 export const SOUND_DURATIONS: Record<SoundName, number> = {
   coin: 0.28,
@@ -949,6 +963,19 @@ export const SOUND_DURATIONS: Record<SoundName, number> = {
   ui: 0.09,
   start: 0.45,
   loop: 8.0,
+  "engine-idle": 1.2,
+  "engine-low": 1.0,
+  "engine-mid": 1.0,
+  "engine-high": 1.0,
+  nitro: 0.9,
+  skid: 0.7,
+  checkpoint: 0.35,
+  countdown: 0.18,
+  "countdown-go": 0.5,
+  finish: 1.2,
+  horn: 0.5,
+  cash: 0.4,
+  "night-loop": 16.0,
 };
 
 export const SOUND_FILES: Record<SoundName, string> = {
@@ -960,6 +987,19 @@ export const SOUND_FILES: Record<SoundName, string> = {
   ui: "ui.wav",
   start: "start.wav",
   loop: "loop.wav",
+  "engine-idle": "engine-idle.wav",
+  "engine-low": "engine-low.wav",
+  "engine-mid": "engine-mid.wav",
+  "engine-high": "engine-high.wav",
+  nitro: "nitro.wav",
+  skid: "skid.wav",
+  checkpoint: "checkpoint.wav",
+  countdown: "countdown.wav",
+  "countdown-go": "countdown-go.wav",
+  finish: "finish.wav",
+  horn: "horn.wav",
+  cash: "cash.wav",
+  "night-loop": "night-loop.wav",
 };
 
 /** Bundled-asset path inside an installed .sevyn package
@@ -1005,6 +1045,53 @@ function loopSample(
   const hat =
     eighth % 2 === 1 && bt < 0.045 ? (n - lp.v) * decay(bt, 0.045) * 0.16 : 0;
   return bass + arpV + hat;
+}
+
+function engineSample(t: number, fundamental: number, load: number): number {
+  const phase = fundamental * t;
+  const pulse = 0.72 + 0.28 * square(phase * 2);
+  const body =
+    sine(phase) * 0.52 +
+    sine(phase * 2) * (0.2 + 0.18 * load) +
+    sine(phase * 3) * 0.12 * load +
+    sine(phase * 4) * 0.07 * load +
+    square(phase) * 0.06 * load;
+  return body * pulse * 0.82;
+}
+
+function nightLoopSample(
+  t: number,
+  noise: { v: number },
+  lp: { v: number },
+): number {
+  const chords: [number, number[], number][] = [
+    [73.42, [293.66, 349.23, 440.0], 587.33],
+    [58.27, [233.08, 293.66, 349.23], 466.16],
+    [87.31, [349.23, 440.0, 523.25], 698.46],
+    [65.41, [261.63, 329.63, 392.0], 523.25],
+  ];
+  const chord = Math.min(3, Math.floor(t / 4));
+  const [root, pad, top] = chords[chord];
+  const ct = t - chord * 4;
+  const eighth = Math.floor(ct / 0.25);
+  const bt = ct - eighth * 0.25;
+  const bassF = eighth % 8 === 6 ? root * 1.5 : eighth % 4 === 3 ? root * 2 : root;
+  const bass = (triangle(bassF * bt) * 0.5 + square(bassF * bt) * 0.12) * decay(bt, 0.23);
+  const padEnv = Math.min(1, ct / 0.6) * Math.max(0, Math.min(1, (4 - ct) / 0.6));
+  const padV = pad.reduce((sum, f) => sum + sine(f * t), 0) * 0.055 * padEnv;
+  const sixteenth = Math.floor(ct / 0.125);
+  const at = ct - sixteenth * 0.125;
+  const arpNotes = [pad[0] * 2, pad[1] * 2, pad[2] * 2, top * 2];
+  const arp = square(arpNotes[sixteenth % 4] * at) * decay(at, 0.1) * 0.05;
+  const quarterT = ct % 0.5;
+  const kick =
+    sine((120 - 70 * Math.min(1, quarterT / 0.12)) * quarterT) *
+    decay(quarterT, 0.13) *
+    0.5;
+  const n = synthNoise(noise);
+  lp.v += 0.7 * (n - lp.v);
+  const hat = eighth % 2 === 1 && bt < 0.04 ? (n - lp.v) * decay(bt, 0.04) * 0.13 : 0;
+  return bass + padV + arp + kick + hat;
 }
 
 /** Render one sound to mono PCM in [-1, 1]. Deterministic;
@@ -1065,6 +1152,82 @@ export function synthPcm(sound: SoundName, volume = 1): Float32Array {
       case "loop": {
         const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
         v = loopSample(t, noise, lp) * fade;
+        break;
+      }
+      case "engine-idle":
+      case "engine-low":
+      case "engine-mid":
+      case "engine-high": {
+        const bands: Record<string, [number, number]> = {
+          "engine-idle": [55, 0.35],
+          "engine-low": [90, 0.5],
+          "engine-mid": [140, 0.68],
+          "engine-high": [210, 0.85],
+        };
+        const [f, load] = bands[sound];
+        const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
+        v = engineSample(t, f, load) * fade;
+        break;
+      }
+      case "nitro": {
+        const n = synthNoise(noise);
+        const alpha = 0.08 + 0.5 * (t / duration);
+        lp.v += alpha * (n - lp.v);
+        v =
+          (lp.v * 0.95 + sine(48 * t) * decay(t, duration) * 0.5) *
+          Math.sin((t / duration) * Math.PI);
+        break;
+      }
+      case "skid": {
+        const n = synthNoise(noise);
+        lp.v += 0.22 * (n - lp.v);
+        const wobble = 880 + 140 * sine(6 * t);
+        v =
+          ((n - lp.v) * 0.55 + sine(wobble * t) * 0.16) *
+          Math.sin((t / duration) * Math.PI);
+        break;
+      }
+      case "checkpoint":
+        v =
+          t < 0.12
+            ? sine(1318.51 * t) * decay(t, 0.12) * 0.5
+            : sine(1760 * (t - 0.12)) * decay(t - 0.12, duration - 0.12) * 0.5;
+        break;
+      case "countdown":
+        v = square(440 * t) * decay(t, duration) * 0.32;
+        break;
+      case "countdown-go":
+        v = (square(880 * t) * 0.3 + sine(880 * t) * 0.35) * decay(t, duration);
+        break;
+      case "finish": {
+        const notes = [587.33, 739.99, 880.0, 1174.66];
+        const step = duration / 4;
+        const idx = Math.min(3, Math.floor(t / step));
+        const t2 = t - idx * step;
+        v =
+          (triangle(notes[idx] * t2) * 0.5 + sine(notes[idx] * 2 * t2) * 0.18) *
+          decay(t2, step * 1.8);
+        break;
+      }
+      case "horn": {
+        const env =
+          t < duration * 0.7
+            ? Math.min(1, t / 0.02)
+            : decay(t - duration * 0.7, duration * 0.3);
+        v = (square(370 * t) * 0.2 + square(466.16 * t) * 0.2) * env;
+        break;
+      }
+      case "cash": {
+        const notes = [1567.98, 1975.53, 2349.32, 3135.96];
+        const step = duration / 4;
+        const idx = Math.min(3, Math.floor(t / step));
+        const t2 = t - idx * step;
+        v = sine(notes[idx] * t2) * decay(t2, step * 1.7) * 0.48;
+        break;
+      }
+      case "night-loop": {
+        const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
+        v = nightLoopSample(t, noise, lp) * fade;
         break;
       }
     }
@@ -1153,7 +1316,14 @@ export interface MeshInstance {
   pos: [number, number, number];
   rotY?: number;
   rotX?: number;
+  /** Local roll (suspension attitude). */
+  rotZ?: number;
   scale?: number;
+  /** Non-uniform scale override [sx, sy, sz]. */
+  scale3?: [number, number, number];
+  /** Instance colours for "paint"/"neon" material slots. */
+  paint?: [number, number, number];
+  neon?: [number, number, number];
   wireframe?: boolean;
   tint?: [number, number, number, number];
   /** Skeletal/morph animation clip to pose in the daemon. */
@@ -1252,6 +1422,11 @@ export function withoutCoinQuads(quads: Quad[]): Quad[] {
 /** Serialize a full frame: quads + optional mesh instances and
  * camera3d (protocol.rs parse_frame). drawListJson remains the
  * quads-only form older daemons accept. */
+export interface StaticSceneUpload {
+  id: string;
+  meshes: MeshInstance[];
+}
+
 export function frameJson(
   quads: Quad[],
   width: number,
@@ -1259,6 +1434,8 @@ export function frameJson(
   meshes: MeshInstance[] = [],
   camera?: Camera3d,
   lights?: SceneLights,
+  staticScene?: StaticSceneUpload,
+  useStatic?: string,
 ): string {
   const r1 = (v: number): number => Math.round(v * 10) / 10;
   const r2 = (v: number): number => Math.round(v * 100) / 100;
@@ -1278,29 +1455,41 @@ export function frameJson(
       r2(q.phase),
     ]),
   };
-  if (meshes.length > 0) {
+  const meshEntry = (m: MeshInstance): Record<string, unknown> => {
+    const entry: Record<string, unknown> = {
+      model: m.model,
+      pos: m.pos.map(r3),
+      rotY: r3(m.rotY ?? 0),
+      rotX: r3(m.rotX ?? 0),
+      scale: r3(m.scale ?? 1),
+    };
+    if (m.rotZ) entry.rotZ = r3(m.rotZ);
+    if (m.scale3) entry.scale3 = m.scale3.map(r3);
+    if (m.paint) entry.paint = m.paint.map(r3);
+    if (m.neon) entry.neon = m.neon.map(r3);
+    if (m.wireframe) entry.wireframe = true;
+    if (m.tint) entry.tint = m.tint.map(r3);
+    if (m.anim)
+      entry.anim = { clip: m.anim.clip, time: r3(m.anim.time), loop: m.anim.loop ?? true };
+    if (m.morph && m.morph.length > 0) entry.morph = m.morph.map(r3);
+    if (m.castShadow === false) entry.castShadow = false;
+    return entry;
+  };
+  if (meshes.length > 0 || staticScene || useStatic) {
     if (!camera) throw new Error("frameJson: meshes require a camera3d");
     payload.camera3d = {
       eye: camera.eye.map(r3),
       target: camera.target.map(r3),
       fov: r1(camera.fov),
     };
-    payload.meshes = meshes.map((m) => {
-      const entry: Record<string, unknown> = {
-        model: m.model,
-        pos: m.pos.map(r3),
-        rotY: r3(m.rotY ?? 0),
-        rotX: r3(m.rotX ?? 0),
-        scale: r3(m.scale ?? 1),
+    payload.meshes = meshes.map(meshEntry);
+    if (staticScene) {
+      payload.staticScene = {
+        id: staticScene.id,
+        meshes: staticScene.meshes.map(meshEntry),
       };
-      if (m.wireframe) entry.wireframe = true;
-      if (m.tint) entry.tint = m.tint.map(r3);
-      if (m.anim)
-        entry.anim = { clip: m.anim.clip, time: r3(m.anim.time), loop: m.anim.loop ?? true };
-      if (m.morph && m.morph.length > 0) entry.morph = m.morph.map(r3);
-      if (m.castShadow === false) entry.castShadow = false;
-      return entry;
-    });
+    }
+    if (useStatic) payload.useStatic = useStatic;
   }
   if (lights) payload.lights = lights;
   return JSON.stringify(payload);
@@ -1829,3 +2018,773 @@ export function ghostMeshInstance(
     castShadow: false,
   };
 }
+
+// ------------------------------------------------------------------
+// Vehicle physics + procedural night city (Sevyn Underground,
+// 2026-12-26) — mirror of src/vehicle.rs and src/city.rs with
+// identical constants. Heading theta: forward = (sin, cos) in
+// xz, cars authored nose +Z. pitch nose-up positive (renderer
+// rotX = -pitch), roll right-down positive (rotZ = -roll).
+// ------------------------------------------------------------------
+
+export const VEHICLE_FIXED_DT = 1 / 60;
+export const VEHICLE_GRAVITY = 22;
+export const GEAR_TOP_SPEEDS = [11, 15, 23, 33, 45, 59, 75];
+export const IDLE_RPM = 900;
+export const REDLINE_RPM = 7600;
+export const DRIFT_SLIP_RAD = 0.21;
+export const DRIFT_MIN_SPEED = 11;
+export const REST_HEIGHT = 0.42;
+export const WHEEL_RADIUS = 0.34;
+
+export interface VehicleSpec {
+  engineAccel: number;
+  grip: number;
+  topSpeedScale: number;
+  brakeAccel: number;
+  nitroAccel: number;
+  nitroCapacity: number;
+  wheelbase: number;
+  footprintOffset: number;
+  footprintRadius: number;
+  mass: number;
+}
+
+export const STOCK_VEHICLE_SPEC: VehicleSpec = {
+  engineAccel: 16.5,
+  grip: 7.5,
+  topSpeedScale: 1.0,
+  brakeAccel: 24,
+  nitroAccel: 9,
+  nitroCapacity: 5,
+  wheelbase: 2.65,
+  footprintOffset: 1.25,
+  footprintRadius: 0.98,
+  mass: 1.0,
+};
+
+export interface VehicleInput {
+  steer: number;
+  throttle: number;
+  brake: number;
+  handbrake: boolean;
+  nitro: boolean;
+  shiftUp: boolean;
+  shiftDown: boolean;
+}
+
+export const NO_VEHICLE_INPUT: VehicleInput = {
+  steer: 0,
+  throttle: 0,
+  brake: 0,
+  handbrake: false,
+  nitro: false,
+  shiftUp: false,
+  shiftDown: false,
+};
+
+export interface Vehicle {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  heading: number;
+  steerAngle: number;
+  gear: number;
+  rpm: number;
+  manualShift: boolean;
+  nitro: number;
+  nitroActive: boolean;
+  pitch: number;
+  pitchVel: number;
+  roll: number;
+  rollVel: number;
+  heave: number;
+  heaveVel: number;
+  grounded: boolean;
+  wheelSpin: number;
+  slipAngle: number;
+  drifting: boolean;
+  shifted: boolean;
+  landed: boolean;
+  airtime: number;
+  prevGroundY: number;
+}
+
+export function newVehicle(
+  x: number,
+  z: number,
+  heading: number,
+  spec: VehicleSpec = STOCK_VEHICLE_SPEC,
+): Vehicle {
+  return {
+    x,
+    y: REST_HEIGHT,
+    z,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    heading,
+    steerAngle: 0,
+    gear: 1,
+    rpm: IDLE_RPM,
+    manualShift: false,
+    nitro: spec.nitroCapacity * 0.5,
+    nitroActive: false,
+    pitch: 0,
+    pitchVel: 0,
+    roll: 0,
+    rollVel: 0,
+    heave: 0,
+    heaveVel: 0,
+    grounded: true,
+    wheelSpin: 0,
+    slipAngle: 0,
+    drifting: false,
+    shifted: false,
+    landed: false,
+    airtime: 0,
+    prevGroundY: 0,
+  };
+}
+
+export function vehicleForward(v: Vehicle): [number, number] {
+  return [Math.sin(v.heading), Math.cos(v.heading)];
+}
+export function vehicleRight(v: Vehicle): [number, number] {
+  return [Math.cos(v.heading), -Math.sin(v.heading)];
+}
+export function vehicleLocalVelocity(v: Vehicle): [number, number] {
+  const [fx, fz] = vehicleForward(v);
+  const [rx, rz] = vehicleRight(v);
+  return [v.vx * fx + v.vz * fz, v.vx * rx + v.vz * rz];
+}
+export function vehicleSpeed(v: Vehicle): number {
+  return Math.hypot(v.vx, v.vz);
+}
+
+const clampN = (v: number, lo: number, hi: number): number =>
+  Math.max(lo, Math.min(hi, v));
+
+export function torqueCurve(rpmFrac: number): number {
+  const t = clampN(rpmFrac, 0, 1);
+  return t < 0.72 ? 0.55 + 0.45 * (t / 0.72) : 1.0 - 0.22 * ((t - 0.72) / 0.28);
+}
+
+export function rpmForSpeed(
+  spec: VehicleSpec,
+  gear: number,
+  forwardSpeed: number,
+): number {
+  const top = GEAR_TOP_SPEEDS[Math.min(6, gear)] * spec.topSpeedScale;
+  const floorSpeed =
+    gear <= 1 ? 0 : GEAR_TOP_SPEEDS[gear - 1] * spec.topSpeedScale * 0.62;
+  const frac =
+    top > floorSpeed
+      ? clampN((Math.abs(forwardSpeed) - floorSpeed) / (top - floorSpeed), 0, 1)
+      : 1;
+  return IDLE_RPM + frac * (REDLINE_RPM - IDLE_RPM);
+}
+
+/** Advance one fixed step (mirror of vehicle.rs step_vehicle). */
+export function stepVehicle(
+  v: Vehicle,
+  spec: VehicleSpec,
+  input: VehicleInput,
+  groundHeight: (x: number, z: number) => number,
+  dt: number,
+): void {
+  v.shifted = false;
+  v.landed = false;
+  let [vf, vl] = vehicleLocalVelocity(v);
+  const speed = vehicleSpeed(v);
+
+  const lock = 0.62 - 0.46 * clampN(speed / 70, 0, 1);
+  const targetSteer = clampN(input.steer, -1, 1) * lock;
+  const steerRate = Math.abs(targetSteer) > Math.abs(v.steerAngle) ? 5.2 : 7.5;
+  v.steerAngle += clampN(targetSteer - v.steerAngle, -steerRate * dt, steerRate * dt);
+
+  const topHere = GEAR_TOP_SPEEDS[Math.min(6, v.gear)] * spec.topSpeedScale;
+  if (v.manualShift) {
+    if (input.shiftUp && v.gear < 6) {
+      v.gear += 1;
+      v.shifted = true;
+    }
+    if (input.shiftDown && v.gear > 1) {
+      v.gear -= 1;
+      v.shifted = true;
+    }
+  } else if (v.gear >= 1) {
+    if (v.gear < 6 && vf > topHere * 0.985) {
+      v.gear += 1;
+      v.shifted = true;
+    } else if (v.gear > 1) {
+      const floorSpeed = GEAR_TOP_SPEEDS[v.gear - 1] * spec.topSpeedScale * 0.55;
+      if (vf < floorSpeed) {
+        v.gear -= 1;
+        v.shifted = true;
+      }
+    }
+  }
+  if (v.gear >= 1 && Math.abs(vf) < 0.6 && input.brake > 0.1 && input.throttle < 0.1) {
+    v.gear = 0;
+  } else if (v.gear === 0 && input.throttle > 0.1 && vf > -0.6) {
+    v.gear = 1;
+  }
+  v.rpm = rpmForSpeed(spec, v.gear, vf);
+  if (speed < 1 && input.throttle > 0.1 && v.gear >= 1) {
+    v.rpm = Math.max(
+      v.rpm,
+      IDLE_RPM + input.throttle * (REDLINE_RPM - IDLE_RPM) * 0.85,
+    );
+  }
+
+  let accel = 0;
+  const throttle = clampN(input.throttle, 0, 1);
+  const brake = clampN(input.brake, 0, 1);
+  if (v.grounded) {
+    if (v.gear >= 1) {
+      const leverage = Math.pow(GEAR_TOP_SPEEDS[1] / GEAR_TOP_SPEEDS[v.gear], 0.55);
+      const rpmFrac = (v.rpm - IDLE_RPM) / (REDLINE_RPM - IDLE_RPM);
+      const atLimiter = vf >= topHere && !v.nitroActive;
+      if (throttle > 0 && !atLimiter) {
+        accel += spec.engineAccel * leverage * torqueCurve(rpmFrac) * throttle;
+      }
+    } else if (brake > 0 && vf > -GEAR_TOP_SPEEDS[0]) {
+      accel -= spec.engineAccel * 0.55 * brake;
+    }
+    if (v.gear === 0 && throttle > 0 && vf < 0) {
+      accel += spec.brakeAccel * 0.75 * throttle;
+    }
+    if (brake > 0 && vf > 0.4) accel -= spec.brakeAccel * brake;
+    if (input.handbrake) {
+      accel -= Math.sign(vf) * 7 * clampN(Math.abs(vf) / 8, 0, 1);
+    }
+  }
+  v.nitroActive = input.nitro && v.nitro > 0 && v.gear >= 1 && throttle > 0.05;
+  if (v.nitroActive) {
+    v.nitro = Math.max(0, v.nitro - dt);
+    accel += spec.nitroAccel;
+  }
+  accel -= vf * Math.abs(vf) * 0.0006;
+  if (v.grounded) accel -= vf * 0.03;
+
+  const [fx0, fz0] = vehicleForward(v);
+  const [rx0, rz0] = vehicleRight(v);
+  const prevVf = vf;
+  vf += accel * dt;
+  const cap =
+    v.gear === 0
+      ? GEAR_TOP_SPEEDS[0]
+      : GEAR_TOP_SPEEDS[6] * spec.topSpeedScale + (v.nitroActive ? 9 : 0);
+  vf = v.gear >= 1 ? Math.min(vf, cap) : Math.max(vf, -cap);
+  if (brake > 0 && prevVf > 0 && vf < 0 && v.gear >= 1) vf = 0;
+
+  const slipBefore = Math.atan2(vl, Math.max(0.001, Math.abs(vf)));
+  let gripRate = spec.grip;
+  if (input.handbrake) gripRate *= 0.15;
+  else if (Math.abs(slipBefore) > DRIFT_SLIP_RAD && throttle > 0.25) gripRate *= 0.32;
+  if (!v.grounded) gripRate = 0;
+  const vlAfter = vl * Math.exp(-gripRate * dt);
+  if (Math.abs(slipBefore) > DRIFT_SLIP_RAD) {
+    vf -= vf * 0.5 * Math.abs(slipBefore) * dt;
+  }
+  if (throttle === 0 && brake === 0 && Math.abs(vf) < 0.25 && Math.abs(vlAfter) < 0.25) {
+    vf = 0;
+  }
+  v.vx = fx0 * vf + rx0 * vlAfter;
+  v.vz = fz0 * vf + rz0 * vlAfter;
+
+  if (v.grounded && Math.abs(vf) > 0.05) {
+    let yawRate = (vf / spec.wheelbase) * Math.tan(v.steerAngle);
+    const yawCap = 2.6 - 1.5 * clampN(speed / 70, 0, 1);
+    if (input.handbrake || Math.abs(slipBefore) > DRIFT_SLIP_RAD) yawRate *= 1.5;
+    yawRate = clampN(yawRate, -yawCap, yawCap);
+    v.heading += yawRate * dt;
+    while (v.heading > Math.PI) v.heading -= Math.PI * 2;
+    while (v.heading <= -Math.PI) v.heading += Math.PI * 2;
+  }
+  const [vfNow, vlNow] = vehicleLocalVelocity(v);
+  v.slipAngle =
+    Math.atan2(vlNow, Math.max(0.001, Math.abs(vfNow))) * (vfNow < 0 ? -1 : 1);
+  v.drifting =
+    v.grounded && vfNow > DRIFT_MIN_SPEED && Math.abs(v.slipAngle) > DRIFT_SLIP_RAD;
+  if (v.drifting) {
+    v.nitro = Math.min(
+      spec.nitroCapacity,
+      v.nitro + dt * 0.55 * clampN(Math.abs(v.slipAngle) / 0.6, 0.3, 1.6),
+    );
+  }
+  const [fx, fz] = vehicleForward(v);
+  const [rx, rz] = vehicleRight(v);
+
+  const halfWb = spec.wheelbase / 2;
+  const halfTrack = 0.82;
+  const corner = (along: number, side: number): number =>
+    groundHeight(v.x + fx * along + rx * side, v.z + fz * along + rz * side);
+  const gFl = corner(halfWb, -halfTrack);
+  const gFr = corner(halfWb, halfTrack);
+  const gRl = corner(-halfWb, -halfTrack);
+  const gRr = corner(-halfWb, halfTrack);
+  const groundAvg = (gFl + gFr + gRl + gRr) / 4;
+  const groundPitch = Math.atan2((gFl + gFr) / 2 - (gRl + gRr) / 2, spec.wheelbase);
+  const groundRoll = Math.atan2((gFr + gRr) / 2 - (gFl + gRl) / 2, halfTrack * 2);
+  const restY = groundAvg + REST_HEIGHT;
+  if (v.grounded) {
+    const groundDrop = v.prevGroundY - groundAvg;
+    if (groundDrop > 0.22 && vf > 7 && v.pitch > 0.03) {
+      v.grounded = false;
+      v.vy = Math.max(2.2, Math.sin(v.pitch) * vf * 0.92);
+      v.airtime = 0;
+    } else {
+      v.y = restY + v.heave;
+      v.vy = 0;
+    }
+  }
+  v.prevGroundY = groundAvg;
+  if (!v.grounded) {
+    v.airtime += dt;
+    v.vy -= VEHICLE_GRAVITY * dt;
+    v.y += v.vy * dt;
+    if (v.y <= restY && v.vy <= 0) {
+      v.y = restY;
+      v.grounded = true;
+      v.landed = true;
+      v.heaveVel = v.vy * 0.35;
+      v.vy = 0;
+      if (v.airtime > 0.45) v.nitro = Math.min(spec.nitroCapacity, v.nitro + 0.8);
+    }
+  }
+  const latAccel = vf * ((vf / spec.wheelbase) * Math.tan(v.steerAngle));
+  const pitchTarget = v.grounded
+    ? groundPitch + clampN(accel, -24, 16) * 0.0035
+    : v.pitch * 0.98;
+  const rollTarget = v.grounded
+    ? -groundRoll - clampN(latAccel, -18, 18) * 0.0042
+    : v.roll * 0.98;
+  const spring = (
+    pos: number,
+    vel: number,
+    target: number,
+    omega: number,
+  ): [number, number] => {
+    const a = omega * omega * (target - pos) - 2 * 0.72 * omega * vel;
+    const vel2 = vel + a * dt;
+    return [pos + vel2 * dt, vel2];
+  };
+  [v.pitch, v.pitchVel] = spring(v.pitch, v.pitchVel, pitchTarget, 7);
+  v.pitch = clampN(v.pitch, -0.5, 0.5);
+  [v.roll, v.rollVel] = spring(v.roll, v.rollVel, rollTarget, 8);
+  v.roll = clampN(v.roll, -0.5, 0.5);
+  [v.heave, v.heaveVel] = spring(v.heave, v.heaveVel, 0, 9);
+  v.heave = clampN(v.heave, -0.22, 0.22);
+  if (v.grounded) v.y = restY + v.heave;
+
+  v.x += v.vx * dt;
+  v.z += v.vz * dt;
+  v.wheelSpin += (vf / WHEEL_RADIUS) * dt;
+  if (Math.abs(v.wheelSpin) > Math.PI * 2 * 64) v.wheelSpin %= Math.PI * 2;
+}
+
+export interface Impact {
+  strength: number;
+  normal: [number, number];
+}
+
+/** Two-circle footprint vs AABBs [minX, minZ, maxX, maxZ]. */
+export function collideVehicleAabbs(
+  v: Vehicle,
+  spec: VehicleSpec,
+  boxes: [number, number, number, number][],
+): Impact {
+  let strongest: Impact = { strength: 0, normal: [0, 0] };
+  const [fx, fz] = vehicleForward(v);
+  for (const [minX, minZ, maxX, maxZ] of boxes) {
+    for (const side of [-1, 1]) {
+      const cx = v.x + fx * spec.footprintOffset * side;
+      const cz = v.z + fz * spec.footprintOffset * side;
+      const nearX = clampN(cx, minX, maxX);
+      const nearZ = clampN(cz, minZ, maxZ);
+      const dx = cx - nearX;
+      const dz = cz - nearZ;
+      const distSq = dx * dx + dz * dz;
+      const radius = spec.footprintRadius;
+      if (distSq >= radius * radius) continue;
+      let nx: number;
+      let nz: number;
+      let penetration: number;
+      if (distSq > 1e-8) {
+        const dist = Math.sqrt(distSq);
+        nx = dx / dist;
+        nz = dz / dist;
+        penetration = radius - dist;
+      } else {
+        const left = cx - minX;
+        const right = maxX - cx;
+        const top = cz - minZ;
+        const bottom = maxZ - cz;
+        const m = Math.min(left, right, top, bottom);
+        if (m === left) [nx, nz, penetration] = [-1, 0, left + radius];
+        else if (m === right) [nx, nz, penetration] = [1, 0, right + radius];
+        else if (m === top) [nx, nz, penetration] = [0, -1, top + radius];
+        else [nx, nz, penetration] = [0, 1, bottom + radius];
+      }
+      v.x += nx * penetration;
+      v.z += nz * penetration;
+      const into = -(v.vx * nx + v.vz * nz);
+      if (into > 0) {
+        const tx = -nz;
+        const tz = nx;
+        const tangent = v.vx * tx + v.vz * tz;
+        const normalAfter = into * 0.22;
+        const tangentAfter = tangent * (1 - 0.45 * clampN(into / 14, 0, 1));
+        v.vx = nx * normalAfter + tx * tangentAfter;
+        v.vz = nz * normalAfter + tz * tangentAfter;
+        if (into > strongest.strength) strongest = { strength: into, normal: [nx, nz] };
+        if (into > 6) v.heaveVel -= Math.min(0.5, into * 0.012);
+      }
+    }
+  }
+  return strongest;
+}
+
+export function collideVehicles(
+  a: Vehicle,
+  specA: VehicleSpec,
+  b: Vehicle,
+  specB: VehicleSpec,
+): Impact {
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  const reach = specA.footprintRadius + specB.footprintRadius + 0.9;
+  const distSq = dx * dx + dz * dz;
+  if (distSq >= reach * reach || distSq < 1e-8) return { strength: 0, normal: [0, 0] };
+  const dist = Math.sqrt(distSq);
+  const nx = dx / dist;
+  const nz = dz / dist;
+  const penetration = reach - dist;
+  const totalMass = specA.mass + specB.mass;
+  a.x -= nx * penetration * (specB.mass / totalMass);
+  a.z -= nz * penetration * (specB.mass / totalMass);
+  b.x += nx * penetration * (specA.mass / totalMass);
+  b.z += nz * penetration * (specA.mass / totalMass);
+  const rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz;
+  if (rel >= 0) return { strength: 0, normal: [0, 0] };
+  const impulse = -rel * 0.72;
+  a.vx -= nx * impulse * (specB.mass / totalMass);
+  a.vz -= nz * impulse * (specB.mass / totalMass);
+  b.vx += nx * impulse * (specA.mass / totalMass);
+  b.vz += nz * impulse * (specA.mass / totalMass);
+  return { strength: -rel, normal: [-nx, -nz] };
+}
+
+export function isNearMiss(
+  player: Vehicle,
+  otherX: number,
+  otherZ: number,
+  otherVx: number,
+  otherVz: number,
+): boolean {
+  const dx = otherX - player.x;
+  const dz = otherZ - player.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 2.6 || dist > 5.2) return false;
+  const relSpeed = Math.hypot(player.vx - otherVx, player.vz - otherVz);
+  if (relSpeed < 14) return false;
+  const [fx, fz] = vehicleForward(player);
+  return dx * fx + dz * fz > -1;
+}
+
+// --- City (mirror of src/city.rs) ---
+
+export const CITY_BLOCKS = 7;
+export const CITY_PITCH = 76;
+export const CITY_ROAD_WIDTH = 16;
+export const CITY_BLOCK_SIZE = 60;
+export const CITY_HALF = 274;
+export const CITY_FIRST_LINE = -266;
+export const CITY_SEED = 0x5eed2601;
+export const LANE_OFFSET = 4;
+
+export function roadLine(i: number): number {
+  return CITY_FIRST_LINE + i * CITY_PITCH;
+}
+export function nearestLine(v: number): number {
+  return Math.max(
+    0,
+    Math.min(CITY_BLOCKS, Math.round((v - CITY_FIRST_LINE) / CITY_PITCH)),
+  );
+}
+
+export interface CityBuilding {
+  x: number;
+  z: number;
+  w: number;
+  d: number;
+  height: number;
+  variant: number;
+  sign: number;
+  signWall: number;
+}
+export interface CityStreetlight {
+  x: number;
+  z: number;
+  heading: number;
+}
+export interface CityRamp {
+  x: number;
+  z: number;
+  heading: number;
+  length: number;
+  width: number;
+  height: number;
+}
+export interface Checkpoint {
+  x: number;
+  z: number;
+  heading: number;
+}
+export interface City {
+  buildings: CityBuilding[];
+  streetlights: CityStreetlight[];
+  ramps: CityRamp[];
+  shards: [number, number][];
+  plaza: [number, number];
+  garage: [number, number];
+}
+
+function cityRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff;
+    return state / 0x7fffffff;
+  };
+}
+
+export function generateCity(seed: number = CITY_SEED): City {
+  const rng = cityRng(seed);
+  const buildings: CityBuilding[] = [];
+  const plazaBlock: [number, number] = [5, 2];
+  const blockCentre = (bx: number, bz: number): [number, number] => [
+    roadLine(bx) + CITY_PITCH / 2,
+    roadLine(bz) + CITY_PITCH / 2,
+  ];
+  const plaza = blockCentre(plazaBlock[0], plazaBlock[1]);
+  for (let bz = 0; bz < CITY_BLOCKS; bz++) {
+    for (let bx = 0; bx < CITY_BLOCKS; bx++) {
+      if (bx === plazaBlock[0] && bz === plazaBlock[1]) continue;
+      const [cx, cz] = blockCentre(bx, bz);
+      const centreDist = Math.hypot(bx - 3, bz - 3);
+      for (let lotZ = 0; lotZ < 2; lotZ++) {
+        for (let lotX = 0; lotX < 2; lotX++) {
+          const lx = cx - 15 + lotX * 30;
+          const lz = cz - 15 + lotZ * 30;
+          const w = 19 + rng() * 7;
+          const d = 19 + rng() * 7;
+          const base = 46 - centreDist * 7;
+          const height = clampN(base * (0.55 + rng() * 0.9), 11, 68);
+          const variant = Math.floor(rng() * 4) % 4;
+          const signRoll = rng();
+          const sign = signRoll < 0.34 ? Math.floor(rng() * 4) % 4 : -1;
+          let signWall: number;
+          if (lotX === 0 && rng() < 0.5) signWall = 2;
+          else if (lotX === 1 && rng() < 0.5) signWall = 3;
+          else if (lotZ === 0) signWall = 0;
+          else signWall = 1;
+          buildings.push({ x: lx, z: lz, w, d, height, variant, sign, signWall });
+        }
+      }
+    }
+  }
+  const streetlights: CityStreetlight[] = [];
+  for (let i = 0; i <= CITY_BLOCKS; i++) {
+    const line = roadLine(i);
+    let k = 0;
+    for (let v = -CITY_HALF + 19; v < CITY_HALF - 10; v += 38) {
+      const side = k % 2 === 0 ? 1 : -1;
+      const off = CITY_ROAD_WIDTH / 2 + 1.2;
+      streetlights.push({
+        x: line + side * off,
+        z: v,
+        heading: side > 0 ? -Math.PI / 2 : Math.PI / 2,
+      });
+      streetlights.push({
+        x: v,
+        z: line + side * off,
+        heading: side > 0 ? Math.PI : 0,
+      });
+      k++;
+    }
+  }
+  const ramps: CityRamp[] = [
+    { x: plaza[0] - 14, z: plaza[1], heading: Math.PI / 2, length: 13, width: 7, height: 2.4 },
+    { x: plaza[0] + 14, z: plaza[1], heading: -Math.PI / 2, length: 13, width: 7, height: 2.4 },
+    { x: plaza[0], z: plaza[1] - 14, heading: 0, length: 13, width: 7, height: 2.4 },
+    { x: plaza[0], z: plaza[1] + 14, heading: Math.PI, length: 13, width: 7, height: 2.4 },
+  ];
+  const shards: [number, number][] = [];
+  for (const [dx, dz] of [
+    [-24, -24],
+    [24, -24],
+    [-24, 24],
+    [24, 24],
+    [0, 0],
+  ] as [number, number][]) {
+    shards.push([plaza[0] + dx, plaza[1] + dz]);
+  }
+  for (let i = 0; i < 15; i++) {
+    const bx = Math.floor(rng() * CITY_BLOCKS) % CITY_BLOCKS;
+    const bz = Math.floor(rng() * CITY_BLOCKS) % CITY_BLOCKS;
+    const [cx, cz] = blockCentre(bx, bz);
+    shards.push([cx + (rng() - 0.5) * 3, cz + (rng() - 0.5) * 3]);
+  }
+  const garage: [number, number] = [roadLine(1) + LANE_OFFSET, roadLine(6) - 20];
+  return { buildings, streetlights, ramps, shards, plaza, garage };
+}
+
+export function cityCollisionBoxes(
+  city: City,
+): [number, number, number, number][] {
+  const boxes: [number, number, number, number][] = city.buildings.map((b) => [
+    b.x - b.w / 2,
+    b.z - b.d / 2,
+    b.x + b.w / 2,
+    b.z + b.d / 2,
+  ]);
+  const h = CITY_HALF;
+  const t = 6;
+  boxes.push([-h - t, -h - t, h + t, -h]);
+  boxes.push([-h - t, h, h + t, h + t]);
+  boxes.push([-h - t, -h, -h, h]);
+  boxes.push([h, -h, h + t, h]);
+  return boxes;
+}
+
+export function cityGroundHeight(city: City, x: number, z: number): number {
+  let best = 0;
+  for (const ramp of city.ramps) {
+    const fx = Math.sin(ramp.heading);
+    const fz = Math.cos(ramp.heading);
+    const rx = Math.cos(ramp.heading);
+    const rz = -Math.sin(ramp.heading);
+    const dx = x - ramp.x;
+    const dz = z - ramp.z;
+    const along = dx * fx + dz * fz;
+    const side = dx * rx + dz * rz;
+    if (
+      along < -ramp.length / 2 ||
+      along > ramp.length / 2 ||
+      Math.abs(side) > ramp.width / 2
+    ) {
+      continue;
+    }
+    const t = (along + ramp.length / 2) / ramp.length;
+    best = Math.max(best, t * ramp.height);
+  }
+  return best;
+}
+
+export function cityOnRoad(x: number, z: number): boolean {
+  const near = (v: number): boolean =>
+    Math.abs(v - roadLine(nearestLine(v))) <= CITY_ROAD_WIDTH / 2;
+  return near(x) || near(z);
+}
+
+const gate = (x: number, z: number, heading: number): Checkpoint => ({
+  x,
+  z,
+  heading,
+});
+
+export function circuitRoute(): Checkpoint[] {
+  const w = roadLine(2);
+  const e = roadLine(5);
+  const n = roadLine(2);
+  const s = roadLine(5);
+  return [
+    gate(w, n, Math.PI / 2),
+    gate(roadLine(3), n, Math.PI / 2),
+    gate(roadLine(4), n, Math.PI / 2),
+    gate(e, n, 0),
+    gate(e, roadLine(3), 0),
+    gate(e, roadLine(4), 0),
+    gate(e, s, -Math.PI / 2),
+    gate(roadLine(4), s, -Math.PI / 2),
+    gate(roadLine(3), s, -Math.PI / 2),
+    gate(w, s, Math.PI),
+    gate(w, roadLine(4), Math.PI),
+    gate(w, roadLine(3), Math.PI),
+  ];
+}
+
+export function sprintRoute(): Checkpoint[] {
+  return [
+    gate(roadLine(1), roadLine(6), Math.PI),
+    gate(roadLine(1), roadLine(5), Math.PI),
+    gate(roadLine(1), roadLine(4), Math.PI / 2),
+    gate(roadLine(2), roadLine(4), Math.PI / 2),
+    gate(roadLine(3), roadLine(4), Math.PI),
+    gate(roadLine(3), roadLine(3), Math.PI / 2),
+    gate(roadLine(4), roadLine(3), Math.PI),
+    gate(roadLine(4), roadLine(2), Math.PI / 2),
+    gate(roadLine(5), roadLine(2), Math.PI),
+    gate(roadLine(5), roadLine(1), Math.PI / 2),
+    gate(roadLine(6), roadLine(1), Math.PI),
+    gate(roadLine(6), roadLine(0), Math.PI),
+  ];
+}
+
+export function driftRoute(): Checkpoint[] {
+  const px = roadLine(5) + 38;
+  const pz = roadLine(2) + 38;
+  return [
+    gate(px - 38, pz - 38, Math.PI / 2),
+    gate(px + 38, pz - 38, 0),
+    gate(px + 38, pz + 38, -Math.PI / 2),
+    gate(px - 38, pz + 38, Math.PI),
+  ];
+}
+
+export function dragRoute(): Checkpoint[] {
+  const z = roadLine(7) - LANE_OFFSET;
+  return [
+    gate(roadLine(1) + 10, z, Math.PI / 2),
+    gate(roadLine(1) + 210, z, Math.PI / 2),
+    gate(roadLine(1) + 410, z, Math.PI / 2),
+  ];
+}
+
+/** Underground model file names shipped in the app bundle. */
+export const UNDERGROUND_MODELS = [
+  "car-hatch.glb",
+  "car-coupe.glb",
+  "car-sedan.glb",
+  "wheel-0.glb",
+  "wheel-1.glb",
+  "wheel-2.glb",
+  "spoiler-0.glb",
+  "spoiler-1.glb",
+  "building-0.glb",
+  "building-1.glb",
+  "building-2.glb",
+  "building-3.glb",
+  "road.glb",
+  "intersection.glb",
+  "block-base.glb",
+  "plaza.glb",
+  "ground.glb",
+  "streetlight.glb",
+  "sign-0.glb",
+  "sign-1.glb",
+  "sign-2.glb",
+  "sign-3.glb",
+  "billboard.glb",
+  "arch.glb",
+  "cone.glb",
+  "barrier.glb",
+  "ramp.glb",
+  "shard.glb",
+  "wall.glb",
+] as const;

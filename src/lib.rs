@@ -16,6 +16,7 @@
 
 pub mod anim;
 pub mod audio;
+pub mod city;
 pub mod cook;
 pub mod gltf;
 pub mod instance;
@@ -33,6 +34,8 @@ pub mod runner;
 pub mod sha256;
 pub mod showcase;
 pub mod texture;
+pub mod underground_models;
+pub mod vehicle;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 

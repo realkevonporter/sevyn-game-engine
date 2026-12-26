@@ -56,3 +56,10 @@ jobs:
           else exit "$code"; fi
           # Daemon selftest: draw-list + glTF coin through wgpu.
           ./target/release/sevyn-gamed --selftest | tee "$RUNNER_TEMP/selftest.log" || grep -q "no adapter" "$RUNNER_TEMP/selftest.log"
+      - name: Underground models + sounds (procedural, original)
+        run: |
+          cargo run --example gen_underground -- "$RUNNER_TEMP/underground-models"
+          ls "$RUNNER_TEMP/underground-models" | wc -l
+          cargo run --features textures --bin sevyn-cook -- "$RUNNER_TEMP/underground-models/car-coupe.glb" --out "$RUNNER_TEMP/cooked-car"
+          cargo run --example gen_sounds -- "$RUNNER_TEMP/underground-sounds" engine-high nitro night-loop
+          ls -l "$RUNNER_TEMP/underground-sounds"

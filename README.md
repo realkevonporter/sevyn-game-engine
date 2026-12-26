@@ -164,3 +164,37 @@ GPL-3.0-or-later. See `LICENSE`.
   `NET <json>` (host/join/start/snapshot/poll/leave),
   `PRESENT <json>` (start/stop/status), `STATUS` (adapter +
   present mode + pid, honest labels).
+
+## Sevyn Underground slice (2026-12-26, v0.6.0)
+
+The street-racer foundation Sevyn Underground ships on —
+original game, procedural everything, no borrowed IP/assets:
+
+- `src/vehicle.rs` — vehicle physics: bicycle-geometry heading
+  over world-space velocity, tire-grip rate with handbrake
+  drift (measurable slip angle, counter-steer recovery),
+  6-speed gearbox + torque curve + rev limiter (auto/manual),
+  nitro with drift refill, four-corner suspension springs
+  (pitch/roll/heave, ramp launches + landing), two-circle
+  footprint collision vs AABBs and other cars, near-miss
+  predicate. Mirrored in ts/engine.ts.
+- `src/city.rs` — deterministic procedural night district
+  (7x7 blocks, 548 m): building lots with neon signs,
+  streetlights, drift plaza with launch ramps, collectible
+  shards, circuit/sprint/drift/drag checkpoint routes.
+  Mirrored in ts/engine.ts (same seed/RNG order).
+- `src/underground_models.rs` — procedurally authored glTF:
+  three original cars (nose +Z), wheels, spoilers, buildings
+  with emissive lit-window textures, road/intersection/plaza
+  tiles, streetlights, original neon signage, checkpoint arch,
+  barriers, ramps, shards, perimeter wall. `paint`/`neon`
+  material names are per-instance colour slots.
+- Renderer/protocol: per-instance paint/neon colours, rotZ
+  (local roll), scale3 (non-uniform), emissive textures in the
+  GLB writer, and a daemon static-scene cache (`staticScene`
+  upload + `useStatic` reference) so a streamed city is not
+  resent every frame.
+- Audio: engine RPM-band loops (idle/low/mid/high — bands,
+  labeled, because audiod plays files and cannot pitch-shift),
+  nitro, skid, checkpoint, countdown, finish, horn, cash, and
+  a 16 s original night-drive music loop.

@@ -109,6 +109,8 @@ fn main() {
             tint: [1.0; 4],
             sort_z: 0.0,
             cast_shadow: true,
+            paint: [1.0, 1.0, 1.0],
+            neon: [0.0, 0.0, 0.0],
         };
         present.request_frame_callback();
         renderer

@@ -113,6 +113,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_d = distance(in.screen * vec2<f32>(1.6, 1.0), vec2<f32>(1.25, 0.16));
     rgb += vec3<f32>(1.0, 0.92, 0.66) * pow(clamp(1.0 - sun_d, 0.0, 1.0), 3.0) * 0.55;
     light = 1.0;
+  } else if (mat == 14) {
+    // Night sky: deep gradient, hash stars, moon glow.
+    let top = vec3<f32>(0.015, 0.025, 0.075);
+    let horizon = vec3<f32>(0.10, 0.13, 0.26);
+    rgb = mix(top, horizon, clamp(in.screen.y / 0.62, 0.0, 1.0));
+    let star_cell = floor(in.screen * vec2<f32>(420.0, 260.0));
+    let star = step(0.997, hash(star_cell));
+    rgb += vec3<f32>(0.9, 0.95, 1.0) * star * (1.0 - clamp(in.screen.y, 0.0, 1.0));
+    let moon_d = distance(in.screen * vec2<f32>(1.6, 1.0), vec2<f32>(1.22, 0.14));
+    rgb += vec3<f32>(0.85, 0.90, 1.0) * pow(clamp(1.0 - moon_d, 0.0, 1.0), 6.0) * 0.8;
+    rgb += vec3<f32>(0.95, 0.97, 1.0) * smoothstep(0.045, 0.038, moon_d);
+    light = 1.0;
   } else if (mat == 1) {
     let n = grain(vec2<f32>(in.local.x * 0.32, in.local.y * 0.32 + in.phase * 7.0));
     let speckle = hash(floor(vec2<f32>(in.local.x * 0.9, in.local.y * 0.9 + in.phase * 19.0)));
@@ -199,6 +211,11 @@ pub struct MeshDraw<'a> {
     /// (smaller = farther, same convention as Quad.z).
     pub sort_z: f32,
     pub cast_shadow: bool,
+    /// Per-instance colours for paint/neon material slots
+    /// (sRGB 0..1). Paint replaces albedo on "paint" materials;
+    /// neon is the emissive on "neon" materials.
+    pub paint: [f32; 3],
+    pub neon: [f32; 3],
 }
 
 struct GpuSubMesh {
@@ -213,6 +230,7 @@ struct GpuSubMesh {
     roughness: f32,
     normal_scale: f32,
     emissive: [f32; 3],
+    paint_slot: u8,
     alpha_mode: AlphaMode,
     alpha_cutoff: f32,
     texture_view: Option<wgpu::TextureView>,
@@ -272,6 +290,10 @@ struct DrawUniforms {
   emissive: vec4<f32>,
   // x wireframe, y output_is_srgb_target, z shadow_bias, w unused
   flags: vec4<f32>,
+  // rgb instance paint colour, w slot (0 none, 1 paint, 2 neon)
+  paint: vec4<f32>,
+  // rgb instance neon colour
+  neon: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
 @group(0) @binding(1) var base_tex: texture_2d<f32>;
@@ -414,7 +436,12 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
   if (u.emissive.w > 0.5 && u.emissive.w < 1.5 && alpha < u.material.w) {
     discard; // alpha MASK
   }
-  let albedo = srgb_to_linear(base.rgb * u.base_color.rgb * u.tint.rgb);
+  var albedo = srgb_to_linear(base.rgb * u.base_color.rgb * u.tint.rgb);
+  if (u.paint.w > 0.5 && u.paint.w < 1.5) {
+    // Paint slot: instance colour is the albedo (texture still
+    // modulates for panel detail authored into the base map).
+    albedo = srgb_to_linear(base.rgb * u.paint.rgb);
+  }
   let mr = textureSample(mr_tex, samp, in.uv);
   let roughness = clamp(u.material.y * mr.g, 0.04, 1.0);
   let metallic = clamp(u.material.x * mr.b, 0.0, 1.0);
@@ -489,7 +516,12 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
   color += hemi * fresnel * (1.0 - roughness) * lights.ambient_sky.w * 0.6;
   // Emissive.
   let emissive_texel = textureSample(emissive_tex, samp, in.uv).rgb;
-  color += srgb_to_linear(emissive_texel) * u.emissive.xyz;
+  if (u.paint.w > 1.5) {
+    // Neon slot: instance colour glows (texture modulates).
+    color += srgb_to_linear(emissive_texel) * u.neon.rgb * 2.2;
+  } else {
+    color += srgb_to_linear(emissive_texel) * u.emissive.xyz;
+  }
 
   var mapped = aces(color * lights.ambient_ground.w);
   if (u.flags.y < 0.5) {
@@ -1119,6 +1151,7 @@ impl WgpuRenderer {
             roughness: mesh.roughness,
             normal_scale: mesh.normal_scale,
             emissive: mesh.emissive,
+            paint_slot: mesh.paint_slot,
             alpha_mode: mesh.alpha_mode,
             alpha_cutoff: mesh.alpha_cutoff,
             texture_view: mesh.texture.as_ref().map(|t| self.upload_texture(t)),
@@ -1451,6 +1484,17 @@ impl WgpuRenderer {
                     0.0,
                     0.0,
                 ] {
+                    data.extend_from_slice(&f.to_le_bytes());
+                }
+                for f in [
+                    draw.paint[0],
+                    draw.paint[1],
+                    draw.paint[2],
+                    sub.paint_slot as f32,
+                ] {
+                    data.extend_from_slice(&f.to_le_bytes());
+                }
+                for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
                     data.extend_from_slice(&f.to_le_bytes());
                 }
                 let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1836,6 +1880,8 @@ mod tests {
             tint: [1.0, 1.0, 1.0, 1.0],
             sort_z: 0.0,
             cast_shadow: true,
+            paint: [1.0, 1.0, 1.0],
+            neon: [0.0, 0.0, 0.0],
         }
     }
 
@@ -1970,6 +2016,8 @@ mod tests {
                     tint: [1.0; 4],
                     sort_z: -1.0,
                     cast_shadow: false,
+                    paint: [1.0, 1.0, 1.0],
+                    neon: [0.0, 0.0, 0.0],
                 },
                 MeshDraw {
                     model: coin,
@@ -1979,6 +2027,8 @@ mod tests {
                     tint: [1.0; 4],
                     sort_z: 0.0,
                     cast_shadow: true,
+                    paint: [1.0, 1.0, 1.0],
+                    neon: [0.0, 0.0, 0.0],
                 },
             ]
         };
@@ -2114,6 +2164,8 @@ mod tests {
                 tint: [1.0; 4],
                 sort_z: 0.0,
                 cast_shadow: true,
+                paint: [1.0, 1.0, 1.0],
+                neon: [0.0, 0.0, 0.0],
             };
             renderer
                 .render_frame(&[], &[draw], Some(camera), &lights, 320, 240)

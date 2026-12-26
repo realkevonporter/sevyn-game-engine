@@ -83,6 +83,11 @@ pub struct DrawMesh {
     pub normal_scale: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<TextureImage>,
+    /// Per-instance colour slot (Underground slice): 0 = none,
+    /// 1 = "paint" material (instance paint colour replaces
+    /// albedo), 2 = "neon" material (instance neon colour is
+    /// the emissive). Set by the glTF loader from material name.
+    pub paint_slot: u8,
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     // --- Skinning / morphs ---
@@ -426,9 +431,47 @@ pub fn mat_scale(s: f32) -> Mat4 {
 /// Instance transform from the wire protocol / TS API:
 /// translate * rotY * rotX * uniform scale.
 pub fn mat_instance(pos: [f32; 3], rot_y: f32, rot_x: f32, scale: f32) -> Mat4 {
+    mat_instance_full(pos, rot_y, rot_x, 0.0, scale)
+}
+
+/// Full instance transform with roll: translate * rotY (heading)
+/// * rotX (pitch) * rotZ (roll, local) * uniform scale. A car
+/// authored nose +Z pitches/rolls in its own frame under any
+/// heading — suspension attitude rides this.
+pub fn mat_instance_full(pos: [f32; 3], rot_y: f32, rot_x: f32, rot_z: f32, scale: f32) -> Mat4 {
     let m = mat_mul(&mat_translation(pos), &mat_rotation_y(rot_y));
     let m = mat_mul(&m, &mat_rotation_x(rot_x));
+    let m = mat_mul(&m, &mat_rotation_z(rot_z));
     mat_mul(&m, &mat_scale(scale))
+}
+
+/// Instance transform with non-uniform scale (city buildings,
+/// road tiles): translate * rotY * rotX * rotZ * scale3.
+/// Normals skew slightly under non-uniform scale (documented
+/// limit in mat_transform_dir).
+pub fn mat_instance_scale3(
+    pos: [f32; 3],
+    rot_y: f32,
+    rot_x: f32,
+    rot_z: f32,
+    scale: [f32; 3],
+) -> Mat4 {
+    let m = mat_mul(&mat_translation(pos), &mat_rotation_y(rot_y));
+    let m = mat_mul(&m, &mat_rotation_x(rot_x));
+    let m = mat_mul(&m, &mat_rotation_z(rot_z));
+    mat_mul(
+        &m,
+        &mat_from_trs([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], scale),
+    )
+}
+
+pub fn mat_rotation_z(radians: f32) -> Mat4 {
+    let half = radians / 2.0;
+    mat_from_trs(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, half.sin(), half.cos()],
+        [1.0, 1.0, 1.0],
+    )
 }
 
 /// Right-handed look-at view matrix.

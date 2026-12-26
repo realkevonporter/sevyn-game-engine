@@ -31,6 +31,26 @@ pub enum Sound {
     /// 8-second chiptune loop, seamless by construction (every
     /// note envelope ends inside the loop grid).
     Loop,
+    // --- Sevyn Underground (2026-12-26): vehicle + race audio.
+    // Engine bands are seamless loops (integer fundamental cycles
+    // per file) the game crossfades by RPM band because audiod
+    // plays files and cannot pitch-shift; labeled as bands, not
+    // a continuous pitch model.
+    EngineIdle,
+    EngineLow,
+    EngineMid,
+    EngineHigh,
+    Nitro,
+    Skid,
+    Checkpoint,
+    Countdown,
+    CountdownGo,
+    Finish,
+    Horn,
+    Cash,
+    /// 16-second original night-drive music loop (synth bass,
+    /// pad, arp, kick/hat) — composed here, no borrowed melody.
+    NightLoop,
 }
 
 impl Sound {
@@ -44,6 +64,19 @@ impl Sound {
             Sound::Ui => "ui",
             Sound::Start => "start",
             Sound::Loop => "loop",
+            Sound::EngineIdle => "engine-idle",
+            Sound::EngineLow => "engine-low",
+            Sound::EngineMid => "engine-mid",
+            Sound::EngineHigh => "engine-high",
+            Sound::Nitro => "nitro",
+            Sound::Skid => "skid",
+            Sound::Checkpoint => "checkpoint",
+            Sound::Countdown => "countdown",
+            Sound::CountdownGo => "countdown-go",
+            Sound::Finish => "finish",
+            Sound::Horn => "horn",
+            Sound::Cash => "cash",
+            Sound::NightLoop => "night-loop",
         }
     }
 
@@ -57,6 +90,19 @@ impl Sound {
             Sound::Ui => "ui.wav",
             Sound::Start => "start.wav",
             Sound::Loop => "loop.wav",
+            Sound::EngineIdle => "engine-idle.wav",
+            Sound::EngineLow => "engine-low.wav",
+            Sound::EngineMid => "engine-mid.wav",
+            Sound::EngineHigh => "engine-high.wav",
+            Sound::Nitro => "nitro.wav",
+            Sound::Skid => "skid.wav",
+            Sound::Checkpoint => "checkpoint.wav",
+            Sound::Countdown => "countdown.wav",
+            Sound::CountdownGo => "countdown-go.wav",
+            Sound::Finish => "finish.wav",
+            Sound::Horn => "horn.wav",
+            Sound::Cash => "cash.wav",
+            Sound::NightLoop => "night-loop.wav",
         }
     }
 
@@ -70,10 +116,23 @@ impl Sound {
             Sound::Ui => 0.09,
             Sound::Start => 0.45,
             Sound::Loop => 8.0,
+            Sound::EngineIdle => 1.2,
+            Sound::EngineLow => 1.0,
+            Sound::EngineMid => 1.0,
+            Sound::EngineHigh => 1.0,
+            Sound::Nitro => 0.9,
+            Sound::Skid => 0.7,
+            Sound::Checkpoint => 0.35,
+            Sound::Countdown => 0.18,
+            Sound::CountdownGo => 0.5,
+            Sound::Finish => 1.2,
+            Sound::Horn => 0.5,
+            Sound::Cash => 0.4,
+            Sound::NightLoop => 16.0,
         }
     }
 
-    pub fn all() -> [Sound; 8] {
+    pub fn all() -> [Sound; 21] {
         [
             Sound::Coin,
             Sound::Jump,
@@ -83,7 +142,33 @@ impl Sound {
             Sound::Ui,
             Sound::Start,
             Sound::Loop,
+            Sound::EngineIdle,
+            Sound::EngineLow,
+            Sound::EngineMid,
+            Sound::EngineHigh,
+            Sound::Nitro,
+            Sound::Skid,
+            Sound::Checkpoint,
+            Sound::Countdown,
+            Sound::CountdownGo,
+            Sound::Finish,
+            Sound::Horn,
+            Sound::Cash,
+            Sound::NightLoop,
         ]
+    }
+
+    /// Seamless-loop sounds (wrap click-free with the 5 ms fade).
+    pub fn is_loop(&self) -> bool {
+        matches!(
+            self,
+            Sound::Loop
+                | Sound::EngineIdle
+                | Sound::EngineLow
+                | Sound::EngineMid
+                | Sound::EngineHigh
+                | Sound::NightLoop
+        )
     }
 }
 
@@ -175,10 +260,71 @@ pub fn render_pcm(sound: Sound, volume: f32) -> Vec<f32> {
                 triangle(notes[idx] * t2) * decay(t2, step * 1.6) * 0.55
             }
             Sound::Loop => loop_sample(t, &mut noise, &mut lp),
+            Sound::EngineIdle => engine_sample(t, 55.0, 0.35),
+            Sound::EngineLow => engine_sample(t, 90.0, 0.5),
+            Sound::EngineMid => engine_sample(t, 140.0, 0.68),
+            Sound::EngineHigh => engine_sample(t, 210.0, 0.85),
+            Sound::Nitro => {
+                // Rising filtered-noise whoosh + sub thump.
+                let n = noise.next();
+                let alpha = 0.08 + 0.5 * (t / duration);
+                lp += alpha * (n - lp);
+                let env = (t / duration * std::f32::consts::PI).sin();
+                (lp * 0.95 + sine(48.0 * t) * decay(t, duration) * 0.5) * env
+            }
+            Sound::Skid => {
+                // Band-ish tire squeal: highpassed noise + a
+                // wavering 900 Hz partial.
+                let n = noise.next();
+                lp += 0.22 * (n - lp);
+                let hp = n - lp;
+                let wobble = 880.0 + 140.0 * sine(6.0 * t);
+                (hp * 0.55 + sine(wobble * t) * 0.16) * (t / duration * std::f32::consts::PI).sin()
+            }
+            Sound::Checkpoint => {
+                // Bright two-tone confirm (E6 -> A6).
+                if t < 0.12 {
+                    sine(1318.51 * t) * decay(t, 0.12) * 0.5
+                } else {
+                    let t2 = t - 0.12;
+                    sine(1760.0 * t2) * decay(t2, duration - 0.12) * 0.5
+                }
+            }
+            Sound::Countdown => square(440.0 * t) * decay(t, duration) * 0.32,
+            Sound::CountdownGo => {
+                (square(880.0 * t) * 0.3 + sine(880.0 * t) * 0.35) * decay(t, duration)
+            }
+            Sound::Finish => {
+                // Original four-note fanfare (D5 F#5 A5 D6).
+                let notes = [587.33f32, 739.99, 880.0, 1174.66];
+                let step = duration / 4.0;
+                let idx = ((t / step) as usize).min(3);
+                let t2 = t - idx as f32 * step;
+                (triangle(notes[idx] * t2) * 0.5 + sine(notes[idx] * 2.0 * t2) * 0.18)
+                    * decay(t2, step * 1.8)
+            }
+            Sound::Horn => {
+                // Dual-tone horn (370 + 466 Hz), steady then decay.
+                let env = if t < duration * 0.7 {
+                    (t / 0.02).min(1.0)
+                } else {
+                    decay(t - duration * 0.7, duration * 0.3)
+                };
+                (square(370.0 * t) * 0.2 + square(466.16 * t) * 0.2) * env
+            }
+            Sound::Cash => {
+                // Coin-stack arpeggio (G6 B6 D7 G7), very short.
+                let notes = [1567.98f32, 1975.53, 2349.32, 3135.96];
+                let step = duration / 4.0;
+                let idx = ((t / step) as usize).min(3);
+                let t2 = t - idx as f32 * step;
+                sine(notes[idx] * t2) * decay(t2, step * 1.7) * 0.48
+            }
+            Sound::NightLoop => night_loop_sample(t, &mut noise, &mut lp),
         };
         // The loop fades 5 ms at both ends so the wrap is
         // click-free even where a note envelope is mid-decay.
-        let v = if sound == Sound::Loop {
+        let v = if sound.is_loop() {
             let fade = (t / 0.005).min((duration - t) / 0.005).clamp(0.0, 1.0);
             v * fade
         } else {
@@ -189,6 +335,71 @@ pub fn render_pcm(sound: Sound, volume: f32) -> Vec<f32> {
     out
 }
 
+/// Engine band loop: harmonic stack over a firing-pulse
+/// amplitude modulation. Fundamental cycles per file are whole
+/// numbers (55x1.2, 90/140/210x1.0) so the wrap is seamless.
+/// `load` 0..1 brightens harmonics (throttle feel per band).
+fn engine_sample(t: f32, fundamental: f32, load: f32) -> f32 {
+    let phase = fundamental * t;
+    let pulse = 0.72 + 0.28 * square(phase * 2.0);
+    let body = sine(phase) * 0.52
+        + sine(phase * 2.0) * (0.2 + 0.18 * load)
+        + sine(phase * 3.0) * 0.12 * load
+        + sine(phase * 4.0) * 0.07 * load
+        + square(phase) * 0.06 * load;
+    body * pulse * 0.82
+}
+
+/// The night-drive loop (Sevyn Underground menu/garage music):
+/// Dm - Bb - F - C, four seconds per chord at a driving eighth
+/// pulse. Saw-ish bass, soft pad chord, sparse arp, kick on
+/// quarters, hats on offbeats. Original progression/melody
+/// written for this engine; envelopes end inside the grid.
+fn night_loop_sample(t: f32, noise: &mut Noise, lp: &mut f32) -> f32 {
+    // (bass root, pad triad, arp top) per chord.
+    const CHORDS: [(f32, [f32; 3], f32); 4] = [
+        (73.42, [293.66, 349.23, 440.0], 587.33),  // Dm
+        (58.27, [233.08, 293.66, 349.23], 466.16), // Bb
+        (87.31, [349.23, 440.0, 523.25], 698.46),  // F
+        (65.41, [261.63, 329.63, 392.0], 523.25),  // C
+    ];
+    let chord = ((t / 4.0) as usize).min(3);
+    let (root, pad, top) = CHORDS[chord];
+    let ct = t - chord as f32 * 4.0;
+    // Driving eighth-note bass (0.25 s), octave pops.
+    let eighth = (ct / 0.25) as usize;
+    let bt = ct - eighth as f32 * 0.25;
+    let bass_f = if eighth % 8 == 6 {
+        root * 1.5
+    } else if eighth % 4 == 3 {
+        root * 2.0
+    } else {
+        root
+    };
+    let bass = (triangle(bass_f * bt) * 0.5 + square(bass_f * bt) * 0.12) * decay(bt, 0.23);
+    // Pad: slow attack triad, whole chord.
+    let pad_env = (ct / 0.6).min(1.0) * ((4.0 - ct) / 0.6).min(1.0).max(0.0);
+    let pad_v: f32 = pad.iter().map(|f| sine(f * t)).sum::<f32>() * 0.055 * pad_env;
+    // Arp: sixteenths, chord tones + top, quiet.
+    let sixteenth = (ct / 0.125) as usize;
+    let at = ct - sixteenth as f32 * 0.125;
+    let arp_notes = [pad[0] * 2.0, pad[1] * 2.0, pad[2] * 2.0, top * 2.0];
+    let arp = square(arp_notes[sixteenth % 4] * at) * decay(at, 0.1) * 0.05;
+    // Kick on quarters, hat on offbeat eighths.
+    let quarter_t = ct % 0.5;
+    let kick = sine((120.0 - 70.0 * (quarter_t / 0.12).min(1.0)) * quarter_t)
+        * decay(quarter_t, 0.13)
+        * 0.5;
+    let n = noise.next();
+    *lp += 0.7 * (n - *lp);
+    let hat = if eighth % 2 == 1 && bt < 0.04 {
+        (n - *lp) * decay(bt, 0.04) * 0.13
+    } else {
+        0.0
+    };
+    bass + pad_v + arp + kick + hat
+}
+
 /// The music loop: Am - F - C - G, two seconds per chord.
 /// Triangle bass on eighth notes, square arpeggio on sixteenths,
 /// noise hat ticks. Every envelope decays inside its step, so
@@ -196,10 +407,10 @@ pub fn render_pcm(sound: Sound, volume: f32) -> Vec<f32> {
 fn loop_sample(t: f32, noise: &mut Noise, lp: &mut f32) -> f32 {
     // (bass root, arp notes) per chord.
     const CHORDS: [(f32, [f32; 4]); 4] = [
-        (110.0, [440.0, 523.25, 659.25, 880.0]), // Am
-        (87.31, [349.23, 440.0, 523.25, 698.46]), // F
+        (110.0, [440.0, 523.25, 659.25, 880.0]),    // Am
+        (87.31, [349.23, 440.0, 523.25, 698.46]),   // F
         (130.81, [523.25, 659.25, 783.99, 1046.5]), // C
-        (98.0, [392.0, 493.88, 587.33, 783.99]), // G
+        (98.0, [392.0, 493.88, 587.33, 783.99]),    // G
     ];
     let chord = ((t / 2.0) as usize).min(3);
     let (root, arp) = CHORDS[chord];
@@ -315,7 +526,12 @@ mod tests {
             let expected = (sound.duration_seconds() * SAMPLE_RATE as f32).round() as usize;
             assert_eq!(pcm.len(), expected, "{} length", sound.name());
             assert!(peak(&pcm) <= 1.0, "{} clips", sound.name());
-            assert!(peak(&pcm) > 0.25, "{} too quiet: {}", sound.name(), peak(&pcm));
+            assert!(
+                peak(&pcm) > 0.25,
+                "{} too quiet: {}",
+                sound.name(),
+                peak(&pcm)
+            );
             assert!(rms(&pcm) > 0.03, "{} near-silent", sound.name());
             // Volume scales, zero volume is silence.
             assert!(peak(&render_pcm(sound, 0.5)) <= peak(&pcm) * 0.51 + 1e-6);
@@ -326,7 +542,12 @@ mod tests {
     #[test]
     fn synthesis_is_deterministic() {
         for sound in Sound::all() {
-            assert_eq!(wav_bytes(sound, 0.8), wav_bytes(sound, 0.8), "{}", sound.name());
+            assert_eq!(
+                wav_bytes(sound, 0.8),
+                wav_bytes(sound, 0.8),
+                "{}",
+                sound.name()
+            );
         }
     }
 
