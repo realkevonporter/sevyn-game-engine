@@ -2859,3 +2859,597 @@ export function buildingAuthoredHeight(tier: number): number {
 export function buildingModelName(style: number, tier: number): string {
   return `building-${style % BUILDING_STYLES}-${Math.min(3, tier)}.glb`;
 }
+
+// ------------------------------------------------------------------
+// Rigid-body physics + world streaming (2026-12-26, engine 0.9.0).
+//
+// Physics simulation itself is native (src/rigid.rs in
+// sevyn-gamed): these are the developer-facing types that
+// describe bodies/colliders/joints/raycasts on the wire and in
+// scene JSON, mirroring the Rust API 1:1. Streaming policy is
+// pure math, so StreamingWorld below is a real implementation
+// of the same policy as src/streaming.rs (budget, priority,
+// hysteresis, prefetch) for RN-side scene management; the
+// native side runs the identical rules for daemon scenes.
+
+export type BodyKind = "static" | "dynamic" | "kinematic";
+
+export type ColliderShape =
+  | { kind: "sphere"; radius: number }
+  | { kind: "box"; halfExtents: Vec3 }
+  | { kind: "capsule"; radius: number; halfHeight: number }
+  | {
+      kind: "compound";
+      children: { shape: Exclude<ColliderShape, { kind: "compound" }>; offset: Vec3 }[];
+    };
+
+export interface Collider {
+  shape: ColliderShape;
+  friction: number;
+  restitution: number;
+  isTrigger?: boolean;
+  /** Collision filtering bitmasks (default all). */
+  groups?: number;
+  mask?: number;
+}
+
+export interface RigidBody {
+  id: number;
+  kind: BodyKind;
+  position: Vec3;
+  /** Quaternion [x, y, z, w]. */
+  orientation: [number, number, number, number];
+  velocity: Vec3;
+  angularVelocity: Vec3;
+  mass: number;
+  collider: Collider;
+  linearDamping?: number;
+  angularDamping?: number;
+  gravityScale?: number;
+  /** Swept-AABB continuous collision for fast bodies. */
+  ccd?: boolean;
+  canSleep?: boolean;
+  sleeping?: boolean;
+  userData?: number;
+}
+
+export type Joint =
+  | {
+      kind: "distance";
+      a: number;
+      b: number;
+      anchorA: Vec3;
+      anchorB: Vec3;
+      rest: number;
+      min?: number;
+      max?: number;
+    }
+  | { kind: "ball"; a: number; b: number; anchorA: Vec3; anchorB: Vec3 }
+  | {
+      kind: "hinge";
+      a: number;
+      b: number;
+      anchorA: Vec3;
+      anchorB: Vec3;
+      axisA: Vec3;
+      axisB: Vec3;
+      minAngle?: number;
+      maxAngle?: number;
+      motorSpeed?: number;
+      motorMaxImpulse?: number;
+    };
+
+export interface PhysicsEvent {
+  kind: "contactBegin" | "contactEnd" | "triggerBegin" | "triggerEnd";
+  a: number;
+  b: number;
+  point: Vec3;
+  normal: Vec3;
+  impulse: number;
+}
+
+export interface RaycastHit {
+  body: number;
+  distance: number;
+  point: Vec3;
+  normal: Vec3;
+}
+
+export const PHYSICS_FIXED_DT = 1 / 60;
+export const PHYSICS_SUBSTEPS = 4;
+export const PHYSICS_GRAVITY: Vec3 = { x: 0, y: -9.81, z: 0 };
+
+/** Analytic ray vs sphere (mirrors rigid.rs prim_raycast). */
+export function raycastSphere(
+  origin: Vec3,
+  dir: Vec3,
+  center: Vec3,
+  radius: number,
+  maxDist: number,
+): { distance: number; normal: Vec3 } | null {
+  const len = Math.hypot(dir.x, dir.y, dir.z);
+  if (len < 1e-9) return null;
+  const d = { x: dir.x / len, y: dir.y / len, z: dir.z / len };
+  const oc = { x: origin.x - center.x, y: origin.y - center.y, z: origin.z - center.z };
+  const b = oc.x * d.x + oc.y * d.y + oc.z * d.z;
+  const c = oc.x * oc.x + oc.y * oc.y + oc.z * oc.z - radius * radius;
+  const disc = b * b - c;
+  if (disc < 0) return null;
+  let t = -b - Math.sqrt(disc);
+  if (t < 0) t = -b + Math.sqrt(disc);
+  if (t < 0 || t > maxDist) return null;
+  const p = { x: origin.x + d.x * t, y: origin.y + d.y * t, z: origin.z + d.z * t };
+  const n = { x: p.x - center.x, y: p.y - center.y, z: p.z - center.z };
+  const nl = Math.hypot(n.x, n.y, n.z) || 1;
+  return { distance: t, normal: { x: n.x / nl, y: n.y / nl, z: n.z / nl } };
+}
+
+/** Analytic ray vs axis-aligned box (slab method). */
+export function raycastBox(
+  origin: Vec3,
+  dir: Vec3,
+  center: Vec3,
+  halfExtents: Vec3,
+  maxDist: number,
+): { distance: number; normal: Vec3 } | null {
+  const len = Math.hypot(dir.x, dir.y, dir.z);
+  if (len < 1e-9) return null;
+  const d = [dir.x / len, dir.y / len, dir.z / len];
+  const o = [origin.x - center.x, origin.y - center.y, origin.z - center.z];
+  const half = [halfExtents.x, halfExtents.y, halfExtents.z];
+  let tEnter = 0;
+  let tExit = maxDist;
+  let axis = 0;
+  let sign = -1;
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(d[i]) < 1e-12) {
+      if (Math.abs(o[i]) > half[i]) return null;
+      continue;
+    }
+    let t1 = (-half[i] - o[i]) / d[i];
+    let t2 = (half[i] - o[i]) / d[i];
+    let s = -1;
+    if (t1 > t2) {
+      [t1, t2] = [t2, t1];
+      s = 1;
+    }
+    if (t1 > tEnter) {
+      tEnter = t1;
+      axis = i;
+      sign = s;
+    }
+    tExit = Math.min(tExit, t2);
+    if (tEnter > tExit) return null;
+  }
+  if (tEnter > maxDist) return null;
+  const normal = { x: 0, y: 0, z: 0 };
+  if (axis === 0) normal.x = sign;
+  else if (axis === 1) normal.y = sign;
+  else normal.z = sign;
+  return { distance: tEnter, normal };
+}
+
+// ---- Streaming ----
+
+export interface CellCoord {
+  x: number;
+  z: number;
+}
+export type CellState = "unloaded" | "queued" | "loading" | "resident" | "unloading";
+
+export interface StreamingCell {
+  coord: CellCoord;
+  bytes: number;
+  lodBytes?: number[];
+  itemCount?: number;
+  pinned?: boolean;
+  state: CellState;
+  lod: number;
+  priority: number;
+}
+
+export interface StreamingConfig {
+  cellSize: number;
+  budgetBytes: number;
+  maxResidentCells: number;
+  loadRadius: number;
+  unloadRadius: number;
+  prefetchTime: number;
+  prefetchRadius: number;
+  maxConcurrentLoads: number;
+  maxLoadsPerUpdate: number;
+  maxUnloadsPerUpdate: number;
+  autoComplete: boolean;
+  lodDistances: number[];
+  lodHysteresis: number;
+}
+
+export const DEFAULT_STREAMING_CONFIG: StreamingConfig = {
+  cellSize: 64,
+  budgetBytes: 256 * 1024 * 1024,
+  maxResidentCells: 128,
+  loadRadius: 256,
+  unloadRadius: 320,
+  prefetchTime: 2,
+  prefetchRadius: 128,
+  maxConcurrentLoads: 4,
+  maxLoadsPerUpdate: 4,
+  maxUnloadsPerUpdate: 8,
+  autoComplete: false,
+  lodDistances: [80, 160, 320],
+  lodHysteresis: 0.1,
+};
+
+export interface StreamingUpdate {
+  toLoad: CellCoord[];
+  toUnload: CellCoord[];
+  resident: CellCoord[];
+  queued: CellCoord[];
+  residentBytes: number;
+  budgetDeferred: number;
+  overBudget: boolean;
+}
+
+export interface StreamingStats {
+  registeredCells: number;
+  residentCells: number;
+  residentBytes: number;
+  loadingCells: number;
+  queuedCells: number;
+  loadsStarted: number;
+  loadsCompleted: number;
+  unloadsStarted: number;
+  evictions: number;
+  thrashReloads: number;
+  updates: number;
+}
+
+export function selectLod(lodDistances: number[], distance: number): number {
+  for (let i = 0; i < lodDistances.length; i++) {
+    if (distance < lodDistances[i]) return i;
+  }
+  return lodDistances.length;
+}
+
+export function selectLodWithHysteresis(
+  lodDistances: number[],
+  current: number,
+  distance: number,
+  hysteresis: number,
+): number {
+  const raw = selectLod(lodDistances, distance);
+  if (raw === current) return current;
+  if (raw > current) {
+    if (current < lodDistances.length && distance < lodDistances[current] * (1 + hysteresis)) {
+      return current;
+    }
+  } else if (raw < lodDistances.length && distance > lodDistances[raw] * (1 - hysteresis)) {
+    return current;
+  }
+  return raw;
+}
+
+/** Six-plane frustum; plane [nx, ny, nz, d], inside n·p+d >= 0. */
+export interface Frustum {
+  planes: [number, number, number, number][];
+}
+
+export function frustumFromCamera(
+  position: Vec3,
+  forward: Vec3,
+  up: Vec3,
+  fovY: number,
+  aspect: number,
+  near: number,
+  far: number,
+): Frustum {
+  const norm = (v: Vec3): Vec3 => {
+    const l = Math.hypot(v.x, v.y, v.z) || 1;
+    return { x: v.x / l, y: v.y / l, z: v.z / l };
+  };
+  const cross = (a: Vec3, b: Vec3): Vec3 => ({
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  });
+  const add = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+  const scale = (a: Vec3, s: number): Vec3 => ({ x: a.x * s, y: a.y * s, z: a.z * s });
+  const f = norm(forward);
+  const right = norm(cross(f, up));
+  const trueUp = cross(right, f);
+  const tanY = Math.tan(fovY / 2);
+  const tanX = tanY * aspect;
+  const plane = (normal: Vec3, point: Vec3): [number, number, number, number] => {
+    const n = norm(normal);
+    return [n.x, n.y, n.z, -(n.x * point.x + n.y * point.y + n.z * point.z)];
+  };
+  return {
+    planes: [
+      plane(f, add(position, scale(f, near))),
+      plane(scale(f, -1), add(position, scale(f, far))),
+      plane(add(right, scale(f, tanX)), position),
+      plane(add(scale(right, -1), scale(f, tanX)), position),
+      plane(add(trueUp, scale(f, tanY)), position),
+      plane(add(scale(trueUp, -1), scale(f, tanY)), position),
+    ],
+  };
+}
+
+export function frustumIntersectsSphere(
+  frustum: Frustum,
+  center: Vec3,
+  radius: number,
+): boolean {
+  return frustum.planes.every(
+    (pl) => pl[0] * center.x + pl[1] * center.y + pl[2] * center.z + pl[3] >= -radius,
+  );
+}
+
+export interface InstancedProp {
+  model: number;
+  lod: number;
+  position: Vec3;
+  rotationY: number;
+  scale: number;
+}
+export interface InstanceBatch {
+  model: number;
+  lod: number;
+  /** [x, y, z, rotationY, scale] per instance. */
+  transforms: [number, number, number, number, number][];
+}
+
+export function batchInstances(props: InstancedProp[]): InstanceBatch[] {
+  const groups = new Map<string, InstanceBatch>();
+  for (const prop of props) {
+    const key = `${prop.model}:${prop.lod}`;
+    let batch = groups.get(key);
+    if (!batch) {
+      batch = { model: prop.model, lod: prop.lod, transforms: [] };
+      groups.set(key, batch);
+    }
+    batch.transforms.push([
+      prop.position.x,
+      prop.position.y,
+      prop.position.z,
+      prop.rotationY,
+      prop.scale,
+    ]);
+  }
+  return [...groups.values()].sort((a, b) => a.model - b.model || a.lod - b.lod);
+}
+
+/**
+ * Streaming policy mirror of src/streaming.rs: same wanted /
+ * retained / priority / budget / eviction rules. The caller
+ * does the real asset work for toLoad/toUnload and reports
+ * completion with markLoaded/markUnloaded (or autoComplete).
+ */
+export class StreamingWorld {
+  readonly config: StreamingConfig;
+  private cells = new Map<string, StreamingCell & { lastUnloadedTick: number | null }>();
+  private tick = 0;
+  private loadsStarted = 0;
+  private loadsCompleted = 0;
+  private unloadsStarted = 0;
+  private evictions = 0;
+  private thrashReloads = 0;
+
+  constructor(config: Partial<StreamingConfig> = {}) {
+    this.config = { ...DEFAULT_STREAMING_CONFIG, ...config };
+    if (this.config.unloadRadius <= this.config.loadRadius) {
+      this.config.unloadRadius = this.config.loadRadius * 1.25;
+    }
+  }
+
+  private key(coord: CellCoord): string {
+    return `${coord.x},${coord.z}`;
+  }
+  register(cell: Omit<StreamingCell, "state" | "lod" | "priority">): void {
+    this.cells.set(this.key(cell.coord), {
+      ...cell,
+      state: "unloaded",
+      lod: 0,
+      priority: Infinity,
+      lastUnloadedTick: null,
+    });
+  }
+  cell(coord: CellCoord): StreamingCell | undefined {
+    return this.cells.get(this.key(coord));
+  }
+  coordForPosition(pos: Vec3): CellCoord {
+    return {
+      x: Math.floor(pos.x / this.config.cellSize),
+      z: Math.floor(pos.z / this.config.cellSize),
+    };
+  }
+  markLoaded(coord: CellCoord): void {
+    const cell = this.cells.get(this.key(coord));
+    if (cell && cell.state === "loading") {
+      cell.state = "resident";
+      this.loadsCompleted++;
+    }
+  }
+  markUnloaded(coord: CellCoord): void {
+    const cell = this.cells.get(this.key(coord));
+    if (cell && cell.state === "unloading") {
+      cell.state = "unloaded";
+      cell.lastUnloadedTick = this.tick;
+    }
+  }
+  private distanceToCell(pos: Vec3, coord: CellCoord): number {
+    const s = this.config.cellSize;
+    const minX = coord.x * s;
+    const minZ = coord.z * s;
+    const dx = Math.max(minX - pos.x, pos.x - (minX + s), 0);
+    const dz = Math.max(minZ - pos.z, pos.z - (minZ + s), 0);
+    return Math.hypot(dx, dz);
+  }
+  private cost(cell: StreamingCell): number {
+    if (!cell.lodBytes || cell.lodBytes.length === 0) return cell.bytes;
+    return cell.lodBytes[Math.min(cell.lod, cell.lodBytes.length - 1)];
+  }
+  private residentBytes(): number {
+    let total = 0;
+    for (const cell of this.cells.values()) {
+      if (cell.state === "resident" || cell.state === "loading") total += this.cost(cell);
+    }
+    return total;
+  }
+  private residentCount(): number {
+    let total = 0;
+    for (const cell of this.cells.values()) {
+      if (cell.state === "resident" || cell.state === "loading") total++;
+    }
+    return total;
+  }
+
+  update(viewer: Vec3, viewerVelocity: Vec3, frustum?: Frustum): StreamingUpdate {
+    this.tick++;
+    if (this.config.autoComplete) {
+      for (const cell of this.cells.values()) {
+        this.markLoaded(cell.coord);
+        this.markUnloaded(cell.coord);
+      }
+    }
+    const lookahead: Vec3 = {
+      x: viewer.x + viewerVelocity.x * this.config.prefetchTime,
+      y: viewer.y,
+      z: viewer.z + viewerVelocity.z * this.config.prefetchTime,
+    };
+    interface Scored {
+      cell: StreamingCell & { lastUnloadedTick: number | null };
+      priority: number;
+      distance: number;
+      wanted: boolean;
+      retained: boolean;
+    }
+    const scored: Scored[] = [];
+    for (const cell of this.cells.values()) {
+      const dist = this.distanceToCell(viewer, cell.coord);
+      const distLook = this.distanceToCell(lookahead, cell.coord);
+      const center: Vec3 = {
+        x: (cell.coord.x + 0.5) * this.config.cellSize,
+        y: 0,
+        z: (cell.coord.z + 0.5) * this.config.cellSize,
+      };
+      const inFrustum = !frustum || frustumIntersectsSphere(frustum, center, this.config.cellSize);
+      const wanted =
+        !!cell.pinned || dist <= this.config.loadRadius || distLook <= this.config.prefetchRadius;
+      const retained = !!cell.pinned || dist <= this.config.unloadRadius || wanted;
+      let priority = Math.min(dist, distLook + this.config.cellSize * 0.5);
+      if (!inFrustum) priority += this.config.cellSize;
+      if (cell.pinned) priority -= 1e6;
+      cell.priority = priority;
+      cell.lod = selectLodWithHysteresis(
+        this.config.lodDistances,
+        cell.lod,
+        dist,
+        this.config.lodHysteresis,
+      );
+      scored.push({ cell, priority, distance: dist, wanted, retained });
+    }
+    const result: StreamingUpdate = {
+      toLoad: [],
+      toUnload: [],
+      resident: [],
+      queued: [],
+      residentBytes: 0,
+      budgetDeferred: 0,
+      overBudget: false,
+    };
+    const byCoord = (a: Scored, b: Scored) =>
+      a.cell.coord.x - b.cell.coord.x || a.cell.coord.z - b.cell.coord.z;
+    const unloadCandidates = scored
+      .filter((s) => !s.retained && (s.cell.state === "resident" || s.cell.state === "loading"))
+      .sort((a, b) => b.distance - a.distance || byCoord(a, b));
+    for (const s of unloadCandidates.slice(0, this.config.maxUnloadsPerUpdate)) {
+      s.cell.state = "unloading";
+      this.unloadsStarted++;
+      result.toUnload.push(s.cell.coord);
+    }
+    const loadCandidates = scored
+      .filter((s) => s.wanted && (s.cell.state === "unloaded" || s.cell.state === "queued"))
+      .sort((a, b) => a.priority - b.priority || byCoord(a, b));
+    let loadingNow = [...this.cells.values()].filter((c) => c.state === "loading").length;
+    for (const s of loadCandidates) {
+      const cost = this.cost(s.cell);
+      const fits =
+        this.residentBytes() + cost <= this.config.budgetBytes &&
+        this.residentCount() + 1 <= this.config.maxResidentCells;
+      if (!fits && !s.cell.pinned) {
+        const evictable = scored
+          .filter((e) => !e.wanted && !e.cell.pinned && e.cell.state === "resident")
+          .sort((a, b) => b.distance - a.distance || byCoord(a, b));
+        let freed = false;
+        for (const e of evictable) {
+          if (result.toUnload.length >= this.config.maxUnloadsPerUpdate) break;
+          e.cell.state = "unloading";
+          this.unloadsStarted++;
+          this.evictions++;
+          result.toUnload.push(e.cell.coord);
+          if (
+            this.residentBytes() + cost <= this.config.budgetBytes &&
+            this.residentCount() + 1 <= this.config.maxResidentCells
+          ) {
+            freed = true;
+            break;
+          }
+        }
+        if (!freed) {
+          s.cell.state = "queued";
+          result.budgetDeferred++;
+          continue;
+        }
+      }
+      if (
+        loadingNow >= this.config.maxConcurrentLoads ||
+        result.toLoad.length >= this.config.maxLoadsPerUpdate
+      ) {
+        s.cell.state = "queued";
+        continue;
+      }
+      if (s.cell.lastUnloadedTick !== null && this.tick - s.cell.lastUnloadedTick <= 120) {
+        this.thrashReloads++;
+      }
+      s.cell.state = "loading";
+      loadingNow++;
+      this.loadsStarted++;
+      result.toLoad.push(s.cell.coord);
+    }
+    for (const s of scored) {
+      if (!s.wanted && s.cell.state === "queued") s.cell.state = "unloaded";
+    }
+    for (const cell of this.cells.values()) {
+      if (cell.state === "resident") result.resident.push(cell.coord);
+      if (cell.state === "queued") result.queued.push(cell.coord);
+    }
+    result.residentBytes = this.residentBytes();
+    result.overBudget = result.residentBytes > this.config.budgetBytes;
+    return result;
+  }
+
+  stats(): StreamingStats {
+    const stats: StreamingStats = {
+      registeredCells: this.cells.size,
+      residentCells: 0,
+      residentBytes: 0,
+      loadingCells: 0,
+      queuedCells: 0,
+      loadsStarted: this.loadsStarted,
+      loadsCompleted: this.loadsCompleted,
+      unloadsStarted: this.unloadsStarted,
+      evictions: this.evictions,
+      thrashReloads: this.thrashReloads,
+      updates: this.tick,
+    };
+    for (const cell of this.cells.values()) {
+      if (cell.state === "resident") {
+        stats.residentCells++;
+        stats.residentBytes += this.cost(cell);
+      } else if (cell.state === "loading") stats.loadingCells++;
+      else if (cell.state === "queued") stats.queuedCells++;
+    }
+    return stats;
+  }
+}
