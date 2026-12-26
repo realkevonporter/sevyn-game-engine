@@ -47,7 +47,7 @@ pub struct Building {
     pub w: f32,
     pub d: f32,
     pub height: f32,
-    /// Model variant 0..4 (facade/window pattern).
+    /// Facade style 0..6 (see underground_models::BUILDING_STYLES).
     pub variant: u8,
     /// Neon sign variant on a road-facing wall, -1 = none.
     pub sign: i8,
@@ -187,7 +187,7 @@ pub fn generate_city(seed: u32) -> City {
                     let d = 19.0 + rng.next_f32() * 7.0;
                     let base = 46.0 - centre_dist * 7.0;
                     let height = (base * (0.55 + rng.next_f32() * 0.9)).clamp(11.0, 68.0);
-                    let variant = (rng.next_f32() * 4.0) as u8 % 4;
+                    let variant = (rng.next_f32() * 6.0) as u8 % 6;
                     let sign_roll = rng.next_f32();
                     let sign = if sign_roll < 0.34 {
                         (rng.next_f32() * 4.0) as i8 % 4
@@ -420,6 +420,13 @@ mod tests {
                 "building on road at {},{}",
                 building.x,
                 building.z
+            );
+        }
+        // All six facade styles appear across the district.
+        for style in 0..6u8 {
+            assert!(
+                a.buildings.iter().any(|b| b.variant == style),
+                "facade style {style} placed"
             );
         }
         let signed = a.buildings.iter().filter(|b| b.sign >= 0).count();

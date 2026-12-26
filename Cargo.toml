@@ -1,6 +1,6 @@
 [package]
 name = "sevyn-game-engine"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite, procedural audio synth, glTF 2.0 pipeline (skinning/morph animation, PBR materials, punctual lights), wgpu PBR renderer with shadow maps + point/spot lights, UDP/TCP multiplayer with entity replication, direct Wayland swapchain present (sevyn-gamed surface host), vehicle physics + procedural night city + paint/neon slots + static-scene cache + realism pass: wet-road streaks, fog, bloom, PBR texture maps, detailed lofted cars/props (Sevyn Underground)"
 license = "GPL-3.0-or-later"

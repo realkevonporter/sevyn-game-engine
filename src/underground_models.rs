@@ -9,7 +9,11 @@
 //! "paint" and "neon" material names are the per-instance
 //! colour slots (mesh.rs paint_slot).
 //!
-//! Realism pass: lofted smooth-shaded car bodies with wheel
+//! Building realism pass: 6 facade styles x 4 height tiers
+//! (brick/concrete/glass/stone/metal/painted-brick PBR with
+//! per-window states, storefronts, depth geometry — see
+//! BUILDING_STYLES). Realism pass: lofted smooth-shaded car
+//! bodies with wheel
 //! arches, interior behind tinted glass, detailed wheels with
 //! brake discs/calipers, 256px procedural albedo + normal +
 //! metallic-roughness maps (wet asphalt aggregate + puddle
@@ -681,13 +685,17 @@ fn emissive_mat(name: &str, base: [f32; 4], emissive: [f32; 3]) -> GlbMaterial {
 // B=metal) triples for the hero surfaces.
 // ---------------------------------------------------------------------
 
-fn png(name: &str, w: u32, h: u32, mut rgba: Vec<u8>) -> (String, Vec<u8>) {
-    // Quantize RGB to steps of 4: procedural noise otherwise
+fn png(name: &str, w: u32, h: u32, rgba: Vec<u8>) -> (String, Vec<u8>) {
+    png_step(name, w, h, rgba, 4)
+}
+
+fn png_step(name: &str, w: u32, h: u32, mut rgba: Vec<u8>, step: u8) -> (String, Vec<u8>) {
+    // Quantize RGB to steps: procedural noise otherwise
     // defeats deflate; the step is invisible on night surfaces
     // and cuts GLB size several-fold.
     for px in rgba.chunks_exact_mut(4) {
         for c in px.iter_mut().take(3) {
-            *c = (*c / 4) * 4;
+            *c = (*c / step) * step;
         }
     }
     (
@@ -946,7 +954,7 @@ fn concrete_maps_uncached(name: &str, seed: u32) -> SurfaceMaps {
     });
     let mr = tex(w, h, |x, y| [0, rough[(y * w + x) as usize], 0, 255]);
     SurfaceMaps {
-        base: png(&format!("{name}.png"), w, h, base),
+        base: png_step(&format!("{name}.png"), w, h, base, 8),
         normal: normal_from_height(&format!("{name}-normal.png"), w, h, &height, 1.2),
         mr: png(&format!("{name}-mr.png"), w, h, mr),
     }
@@ -994,178 +1002,841 @@ fn plaza_maps() -> SurfaceMaps {
     }
 }
 
-/// Building facade: base + emissive lit windows + MR + normal.
-/// 8 window columns x 13 floors over a storefront ground floor
-/// with awning stripes and warm shop glass. Variant = palette,
-/// lit pattern, vertical neon strip colour.
-fn building_maps(variant: u8) -> (SurfaceMaps, (String, Vec<u8>)) {
-    let (w, h) = (192u32, 384u32);
-    let palettes: [([u8; 3], [u8; 3], [u8; 3]); 4] = [
-        ([46, 48, 60], [255, 196, 110], [255, 92, 168]),
-        ([36, 42, 56], [150, 220, 255], [92, 225, 255]),
-        ([54, 44, 52], [255, 170, 190], [167, 139, 250]),
-        ([38, 52, 50], [170, 255, 205], [52, 255, 170]),
+/// Building realism pass (2026-12-26, Kevon: "the buildings
+/// still look fake"). Diagnosis of the realism-pass frame: one
+/// 24x36 m facade texture was instance-stretched to heights of
+/// 11..68 m (windows smeared 0.3x..1.9x), every lit window on a
+/// building shared one colour, walls were near-black slabs with
+/// no material identity, and the ground floor was blocky
+/// emissive camo. The fix is architectural, not a re-tint:
+///
+/// - 6 facade styles (brick, concrete panel, glass curtain
+///   wall, stone ashlar, metal panel, painted brick) x 4 height
+///   tiers authored at real floor heights, so instance Y-scale
+///   stays within ~0.74..1.28 and windows keep their shape.
+/// - Procedural PBR maps per style/tier (albedo + normal +
+///   metallic-roughness + emissive): brick courses / panel
+///   seams / ashlar blocks, grime streaks under sills, floor
+///   banding, baked AO (cornice, reveals, base, under awnings)
+///   and baked light spill (lit-window halos, shop glow).
+/// - Per-window seeded states: dark reflective glass with sky
+///   streak, warm/cool/neutral lit with varied intensity,
+///   blinds, curtains, dim, TV-blue, boarded, louver vent.
+/// - Ground-floor storefronts in texture AND geometry:
+///   display windows with soft interior (shelves, lamps,
+///   counter), recessed entry with glass doors, shuttered bay,
+///   columns, striped awnings, protruding sign boxes with
+///   original neon text, sidewalk light-spill quads.
+/// - Depth geometry: cornices/parapets, floor-band ledges,
+///   pilasters/fins, balconies, fire escapes, AC units aligned
+///   to the window grid, corner pipes, setback upper floors
+///   with terrace, rooftop water towers/HVAC/vents/antennas.
+/// All original procedural assets; no external IP.
+pub const BUILDING_STYLES: u8 = 6;
+/// (floors above the shop, authored height in metres).
+/// Shop floor 4.2 m + 3.2 m floors + 1.0 m cornice band.
+pub const BUILDING_TIERS: [(u8, f32); 4] = [(3, 14.8), (6, 24.4), (10, 37.2), (15, 53.2)];
+
+pub fn building_tier_for_height(height: f32) -> usize {
+    if height < 19.0 {
+        0
+    } else if height < 30.0 {
+        1
+    } else if height < 44.5 {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn building_authored_height(tier: usize) -> f32 {
+    BUILDING_TIERS[tier.min(3)].1
+}
+
+pub fn building_model_name(style: u8, tier: usize) -> String {
+    format!("building-{}-{}.glb", style % BUILDING_STYLES, tier.min(3))
+}
+
+struct FacadeStyle {
+    wall: [u8; 3],
+    wall_alt: [u8; 3],
+    trim: [u8; 3],
+    frame: [u8; 3],
+    cols: usize,
+    /// Window width as a fraction of the bay.
+    win_frac: f32,
+    /// Window height in metres.
+    win_h: f32,
+    lit_ratio: f32,
+    neon: [u8; 3],
+    sign_text: &'static str,
+    /// Shop interior warmth: 0 cool white, 1 warm amber.
+    shop_warm: f32,
+}
+
+fn facade_style(style: u8) -> FacadeStyle {
+    match style % BUILDING_STYLES {
+        // 0: red-brown brick, stone trim, punched windows.
+        0 => FacadeStyle {
+            wall: [146, 98, 76],
+            wall_alt: [118, 74, 60],
+            trim: [168, 156, 138],
+            frame: [38, 34, 32],
+            cols: 6,
+            win_frac: 0.46,
+            win_h: 1.7,
+            lit_ratio: 0.40,
+            neon: [255, 92, 168],
+            sign_text: "NOODLE BAR",
+            shop_warm: 0.9,
+        },
+        // 1: light concrete panel, ribbon windows, spandrels.
+        1 => FacadeStyle {
+            wall: [148, 150, 156],
+            wall_alt: [128, 132, 140],
+            trim: [104, 108, 118],
+            frame: [44, 48, 56],
+            cols: 8,
+            win_frac: 0.72,
+            win_h: 1.5,
+            lit_ratio: 0.36,
+            neon: [92, 225, 255],
+            sign_text: "HOTEL SEVYN",
+            shop_warm: 0.45,
+        },
+        // 2: glass curtain wall, teal reflective panes + fins.
+        2 => FacadeStyle {
+            wall: [52, 78, 92],
+            wall_alt: [38, 62, 78],
+            trim: [70, 84, 96],
+            frame: [26, 34, 42],
+            cols: 10,
+            win_frac: 0.86,
+            win_h: 2.3,
+            lit_ratio: 0.30,
+            neon: [52, 255, 190],
+            sign_text: "SEVYN TOWER",
+            shop_warm: 0.25,
+        },
+        // 3: stone ashlar, tall windows, heavy cornice.
+        3 => FacadeStyle {
+            wall: [156, 144, 124],
+            wall_alt: [136, 124, 106],
+            trim: [178, 168, 148],
+            frame: [52, 46, 40],
+            cols: 6,
+            win_frac: 0.50,
+            win_h: 1.95,
+            lit_ratio: 0.38,
+            neon: [255, 196, 64],
+            sign_text: "RAMEN 24H",
+            shop_warm: 0.85,
+        },
+        // 4: dark metal panel, vertical seams, sheen variation.
+        4 => FacadeStyle {
+            wall: [84, 92, 106],
+            wall_alt: [66, 74, 88],
+            trim: [118, 128, 144],
+            frame: [30, 34, 42],
+            cols: 8,
+            win_frac: 0.58,
+            win_h: 1.8,
+            lit_ratio: 0.34,
+            neon: [167, 139, 250],
+            sign_text: "CLUB NOVA",
+            shop_warm: 0.35,
+        },
+        // 5: painted brick (cream), balconies, teal shopfront.
+        _ => FacadeStyle {
+            wall: [172, 158, 132],
+            wall_alt: [150, 136, 112],
+            trim: [92, 128, 124],
+            frame: [46, 58, 56],
+            cols: 6,
+            win_frac: 0.52,
+            win_h: 1.85,
+            lit_ratio: 0.44,
+            neon: [255, 150, 90],
+            sign_text: "NIGHT CAFE",
+            shop_warm: 0.95,
+        },
+    }
+}
+
+/// Per-window seeded state. kind: 0 dark reflective, 1 lit,
+/// 2 dim, 3 TV-blue, 4 boarded, 5 louver vent.
+#[derive(Clone, Copy)]
+struct WindowState {
+    kind: u8,
+    temp: [u8; 3],
+    intensity: f32,
+    blind: f32,
+    curtain: f32,
+    seed: u32,
+}
+
+fn window_states(style: u8, tier: usize, cols: usize, floors: usize) -> Vec<WindowState> {
+    let st = facade_style(style);
+    let mut rng = Rng(0xb011_d000
+        ^ (style as u32).wrapping_mul(0x9e37_79b1)
+        ^ (tier as u32).wrapping_mul(7919));
+    let temps: [[u8; 3]; 5] = [
+        [255, 178, 102], // warm tungsten
+        [255, 205, 140], // warm white
+        [255, 232, 196], // neutral
+        [196, 224, 255], // cool white
+        [160, 200, 255], // daylight LED
     ];
-    let (wall, lit, neon) = palettes[variant as usize % 4];
-    let mut rng = Rng(0xb011_d000 + variant as u32 * 7919);
-    let (cols, floors) = (8usize, 13usize);
-    let mut lit_map = [[0.0f32; 8]; 13];
-    let mut blind_map = [[0.0f32; 8]; 13];
-    for row in lit_map.iter_mut() {
-        for cell in row.iter_mut() {
-            *cell = if rng.next_f32() < 0.52 {
-                0.45 + rng.next_f32() * 0.55
+    let mut out = Vec::with_capacity(cols * floors);
+    for _ in 0..cols * floors {
+        let roll = rng.next_f32();
+        let kind = if roll < st.lit_ratio {
+            1
+        } else if roll < st.lit_ratio + 0.07 {
+            2
+        } else if roll < st.lit_ratio + 0.10 {
+            3
+        } else if roll < st.lit_ratio + 0.115 && style != 2 {
+            4
+        } else if roll < st.lit_ratio + 0.145 && style == 4 {
+            5
+        } else {
+            0
+        };
+        // Warm temps dominate homes (brick/stone/painted),
+        // cool temps dominate offices (glass/concrete/metal).
+        let warm_bias = matches!(style % BUILDING_STYLES, 0 | 3 | 5);
+        let ti = if warm_bias {
+            (rng.next_f32() * 3.2) as usize
+        } else {
+            1 + (rng.next_f32() * 4.0) as usize
+        }
+        .min(4);
+        out.push(WindowState {
+            kind,
+            temp: temps[ti],
+            intensity: 0.32 + rng.next_f32() * 0.72,
+            blind: if rng.next_f32() < 0.45 {
+                0.25 + rng.next_f32() * 0.75
             } else {
                 0.0
-            };
+            },
+            curtain: if rng.next_f32() < 0.35 {
+                0.15 + rng.next_f32() * 0.4
+            } else {
+                0.0
+            },
+            seed: (rng.next_f32() * 1_000_000.0) as u32,
+        });
+    }
+    out
+}
+
+/// Facade PBR maps for one style/tier, cached: generation is
+/// the expensive part and tests/examples ask repeatedly.
+fn building_maps(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<u8>)) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u8, usize), (SurfaceMaps, (String, Vec<u8>))>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&(style, tier)) {
+        return hit.clone();
+    }
+    let made = building_maps_uncached(style, tier);
+    cache.lock().unwrap().insert((style, tier), made.clone());
+    made
+}
+
+fn scale_col(c: [u8; 3], k: f32) -> [u8; 3] {
+    [
+        (c[0] as f32 * k).clamp(0.0, 255.0) as u8,
+        (c[1] as f32 * k).clamp(0.0, 255.0) as u8,
+        (c[2] as f32 * k).clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<u8>)) {
+    let st = facade_style(style);
+    let style = style % BUILDING_STYLES;
+    let (floors, authored_h) = BUILDING_TIERS[tier.min(3)];
+    let floors = floors as usize;
+    // 16 px per metre on both axes: 24 m wide, authored height.
+    let w = 384u32;
+    let h = (authored_h * 16.0).round() as u32;
+    let shop_h = 67u32; // 4.2 m
+    let cornice_h = 16u32; // 1.0 m
+    let floor_h = (h - shop_h - cornice_h) as f32 / floors as f32;
+    let bay_w = w as f32 / st.cols as f32;
+    let win_w = bay_w * st.win_frac;
+    let win_h = st.win_h * 16.0;
+    let states = window_states(style, tier, st.cols, floors);
+    // Shop bays: 4 across; one entry, sometimes one shuttered.
+    let door_bay = (style as usize + tier) % 4;
+    let shutter_bay = if (style as usize * 3 + tier) % 3 == 0 {
+        Some((door_bay + 2) % 4)
+    } else {
+        None
+    };
+    let seed = 0xfac0u32 ^ (style as u32) * 131 ^ (tier as u32) * 17;
+
+    // Window rect (px) for a cell: row 0 = top floor.
+    let win_rect = |col: usize, row: usize| -> (f32, f32, f32, f32) {
+        let cx = (col as f32 + 0.5) * bay_w;
+        let floor_top = cornice_h as f32 + row as f32 * floor_h;
+        // Sill 0.75 m above the floor line (glass: 0.35 m).
+        let sill_above = if style == 2 { 0.35 } else { 0.75 } * 16.0;
+        let y1 = floor_top + floor_h - sill_above;
+        (cx - win_w / 2.0, y1 - win_h, cx + win_w / 2.0, y1)
+    };
+
+    let mut base = vec![0u8; (w * h * 4) as usize];
+    let mut emissive = vec![0u8; (w * h * 4) as usize];
+    let mut height = vec![0.0f32; (w * h) as usize];
+    let mut rough = vec![210u8; (w * h) as usize];
+    let mut metal = vec![0u8; (w * h) as usize];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let fx = x as f32;
+            let fy = y as f32;
+            let grain = hash2i(x as i32 / 2, y as i32 / 2, seed ^ 0x6a1);
+            let blotch = vnoise(fx * 0.045, fy * 0.045, seed ^ 0xb10);
+            let mut col = blend(st.wall_alt, st.wall, 0.35 + blotch * 0.65);
+            col = scale_col(col, 0.955 + grain * 0.09);
+            let mut emi = [0u8; 3];
+            let mut ht = 0.55f32;
+            let mut rgh = 212u8;
+            let mut met = 0u8;
+
+            if y < cornice_h {
+                // Cornice band: trim stone/metal, dentil shadow
+                // line, AO under the cap.
+                let dentil = (x / 8) % 2 == 0 && (10..14).contains(&y);
+                col = scale_col(st.trim, if dentil { 0.62 } else { 0.94 });
+                if y < 3 {
+                    col = scale_col(col, 1.12);
+                }
+                if y >= cornice_h - 2 {
+                    col = scale_col(col, 0.45);
+                }
+                ht = 0.85;
+                rgh = 180;
+            } else if y >= h - shop_h {
+                // ---- ground-floor storefront ----
+                let ly = y - (h - shop_h); // 0 at shop top
+                let bay = ((x / 96) as usize).min(3);
+                let lx = x % 96;
+                if ly < 15 {
+                    // Fascia / sign band: dark panel, neon edge
+                    // line, AO gradient under it.
+                    col = [30, 32, 40];
+                    if ly >= 13 {
+                        col = scale_col(st.neon, 0.55);
+                        emi = scale_col(st.neon, 0.75);
+                    }
+                    ht = 0.7;
+                    rgh = 120;
+                } else if lx < 7 || lx >= 89 {
+                    // Shop column / pier with capital shadow.
+                    col = scale_col(st.trim, if ly < 20 { 0.7 } else { 0.92 });
+                    col = scale_col(col, 0.94 + grain * 0.1);
+                    ht = 0.8;
+                    rgh = 185;
+                } else if ly >= shop_h - 9 {
+                    // Stone plinth, scuffed, AO at the pavement.
+                    col = scale_col([74, 72, 78], 0.8 + grain * 0.35);
+                    if ly >= shop_h - 3 {
+                        col = scale_col(col, 0.55);
+                    }
+                    ht = 0.65;
+                    rgh = 200;
+                } else if Some(bay) == shutter_bay {
+                    // Closed roller shutter: slats, centre rail,
+                    // faded poster rectangles.
+                    let slat = (ly % 4) < 2;
+                    col = scale_col([96, 100, 108], if slat { 1.0 } else { 0.72 });
+                    col = scale_col(col, 0.9 + blotch * 0.2);
+                    if (18..44).contains(&lx) && (24..48).contains(&ly) {
+                        col = blend(col, [168, 120, 92], 0.75);
+                    }
+                    ht = 0.4 + if slat { 0.15 } else { 0.0 };
+                    rgh = 95;
+                    met = 160;
+                } else if bay == door_bay && (30..66).contains(&lx) {
+                    // Recessed entry: dark reveal, glass double
+                    // doors with push bars, warm transom glow.
+                    let door_l = lx < 48;
+                    let edge = lx == 30 || lx == 65 || lx == 47 || lx == 48;
+                    if ly < 24 {
+                        col = scale_col(st.neon, 0.35);
+                        emi = scale_col(st.neon, 0.4);
+                    } else if edge || ly >= shop_h - 12 {
+                        col = st.frame;
+                    } else if (38..41).contains(&ly) {
+                        col = [150, 154, 160]; // push bar
+                        met = 200;
+                        rgh = 60;
+                    } else {
+                        let warm = blend([70, 96, 120], [150, 104, 58], st.shop_warm);
+                        col = scale_col(warm, if door_l { 0.85 } else { 0.7 });
+                        emi = scale_col(warm, 0.38);
+                        rgh = 24;
+                    }
+                    ht = 0.12;
+                } else {
+                    // Display window: soft interior — back wall
+                    // gradient, hanging lamps, shelf boards with
+                    // muted product blocks, counter. Large shapes
+                    // only; the old camo came from tiny hash cells.
+                    let u = lx as f32 / 96.0;
+                    let v = (ly - 15) as f32 / (shop_h - 24) as f32;
+                    let back = blend([196, 214, 228], [238, 196, 138], st.shop_warm);
+                    let mut interior = scale_col(back, 1.02 - v * 0.38);
+                    // Shelf boards + product blocks.
+                    let shelf_row = ((v * 3.0) as i32).clamp(0, 2);
+                    let shelf_v = v * 3.0 - shelf_row as f32;
+                    if v > 0.30 && v < 0.88 {
+                        if shelf_v > 0.88 {
+                            interior = scale_col([92, 70, 48], 0.9);
+                        } else {
+                            let cell =
+                                hash2i((lx / 13) as i32, shelf_row * 7 + bay as i32, seed ^ 0x5409);
+                            if cell > 0.30 {
+                                let palette = [
+                                    [172, 108, 96],
+                                    [104, 148, 168],
+                                    [184, 156, 100],
+                                    [120, 164, 128],
+                                    [156, 124, 168],
+                                    [196, 176, 150],
+                                ];
+                                let c = palette[(cell * 23.0) as usize % palette.len()];
+                                interior = blend(interior, c, 0.52);
+                            }
+                        }
+                    }
+                    if v >= 0.88 {
+                        interior = scale_col([96, 72, 50], 0.95 - u * 0.15); // counter
+                    }
+                    // Hanging lamps: bright cores near the top.
+                    let mut lamp = 0.0f32;
+                    for cx in [24.0f32, 48.0, 72.0] {
+                        let dx = lx as f32 - cx;
+                        let dy = ly as f32 - 23.0;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < 120.0 {
+                            lamp = lamp.max(1.0 - d2 / 120.0);
+                        }
+                    }
+                    interior = blend(interior, [255, 240, 205], lamp * 0.9);
+                    // Mullions + glass reflection streak.
+                    if lx % 24 < 2 || ly == 15 {
+                        col = st.frame;
+                        ht = 0.45;
+                        rgh = 90;
+                        met = 120;
+                    } else {
+                        let streak = ((fx + fy * 0.6) % 90.0) < 7.0;
+                        col = scale_col(interior, 0.42);
+                        if streak {
+                            col = blend(col, [190, 215, 235], 0.30);
+                        }
+                        emi = scale_col(interior, 0.54 + lamp * 0.45);
+                        ht = 0.15;
+                        rgh = 22;
+                    }
+                }
+                // AO under the fascia.
+                if (15..22).contains(&ly) {
+                    col = scale_col(col, 0.72 + (ly - 15) as f32 * 0.04);
+                }
+            } else {
+                // ---- upper floors ----
+                // Wall material pattern per style.
+                match style {
+                    0 | 5 => {
+                        // Brick courses: 3 px course, 11 px brick,
+                        // staggered, per-brick hue, mortar lines.
+                        let course = (y / 3) as i32;
+                        let offset = if course % 2 == 0 { 0 } else { 6 };
+                        let brick = ((x as i32 + offset) / 11) as i32;
+                        let bh = hash2i(brick, course, seed ^ 0xb21c);
+                        if y % 3 == 2 || (x as i32 + offset) % 11 == 10 {
+                            col = scale_col(st.trim, 0.52);
+                            ht = 0.42;
+                        } else {
+                            col = blend(st.wall_alt, st.wall, bh);
+                            if bh > 0.93 {
+                                col = scale_col(col, 0.62); // dark header
+                            }
+                            if style == 5 {
+                                // Painted brick: peeling patches
+                                // reveal the brick beneath.
+                                let peel = vnoise(fx * 0.03, fy * 0.03, seed ^ 0x9ee1);
+                                if peel > 0.72 {
+                                    col = blend(col, [128, 84, 66], (peel - 0.72) * 2.6);
+                                }
+                            }
+                            col = scale_col(col, 0.93 + grain * 0.14);
+                            ht = 0.58;
+                        }
+                        rgh = 218;
+                    }
+                    1 => {
+                        // Concrete panels: floor-height panels,
+                        // seams, form-tie holes, patch stains.
+                        let seam = x % 64 < 2 || ((fy - cornice_h as f32) % floor_h) < 2.0;
+                        if seam {
+                            col = scale_col(col, 0.55);
+                            ht = 0.40;
+                        }
+                        if x % 64 == 32
+                            && ((fy - cornice_h as f32) % floor_h - floor_h / 2.0).abs() < 1.5
+                        {
+                            col = scale_col(col, 0.6);
+                        }
+                        let patch = vnoise(fx * 0.02 + 7.0, fy * 0.02, seed ^ 0x9a7c);
+                        if patch > 0.74 {
+                            col = scale_col(col, 0.88);
+                        }
+                        rgh = 205;
+                    }
+                    2 => {
+                        // Curtain wall: spandrel panel below each
+                        // window band, dark teal, subtle sheen.
+                        let in_floor = (fy - cornice_h as f32) % floor_h;
+                        col = blend(st.wall_alt, st.wall, 0.4 + blotch * 0.6);
+                        if in_floor > floor_h - 9.0 {
+                            col = scale_col(col, 0.72);
+                        }
+                        col = scale_col(col, 0.95 + grain * 0.1);
+                        rgh = 60;
+                        met = 90;
+                        ht = 0.5;
+                    }
+                    3 => {
+                        // Stone ashlar: 48x17 blocks, bevel light
+                        // top / shadow bottom, staggered joints.
+                        let row = (y / 17) as i32;
+                        let offset = if row % 2 == 0 { 0 } else { 24 };
+                        let block = ((x as i32 + offset) / 48) as i32;
+                        let bh = hash2i(block, row, seed ^ 0x570e);
+                        col = blend(st.wall_alt, st.wall, 0.3 + bh * 0.7);
+                        col = scale_col(col, 0.94 + grain * 0.12);
+                        if y % 17 == 0 {
+                            col = scale_col(col, 1.14);
+                        } else if y % 17 == 16 {
+                            col = scale_col(col, 0.58);
+                            ht = 0.40;
+                        } else if (x as i32 + offset) % 48 == 47 {
+                            col = scale_col(col, 0.66);
+                            ht = 0.42;
+                        }
+                        rgh = 210;
+                    }
+                    _ => {
+                        // Metal panel: vertical seams every 32 px,
+                        // per-panel tone + sheen, rivet dots.
+                        let panel = (x / 32) as i32;
+                        let ph = hash2i(panel, tier as i32, seed ^ 0x9e7a);
+                        col = blend(st.wall_alt, st.wall, ph);
+                        let sheen = 1.0 - ((x % 32) as f32 / 32.0 - 0.5).abs() * 0.22;
+                        col = scale_col(col, sheen * (0.96 + grain * 0.08));
+                        if x % 32 < 2 {
+                            col = scale_col(col, 0.5);
+                            ht = 0.38;
+                        }
+                        if x % 32 == 4 && y % 26 == 4 {
+                            col = scale_col(col, 1.25);
+                        }
+                        rgh = 88;
+                        met = 185;
+                    }
+                }
+                // Floor band shadow line + grime streaks.
+                let in_floor = (fy - cornice_h as f32) % floor_h;
+                if in_floor < 2.0 {
+                    col = scale_col(col, 0.62);
+                } else if in_floor < 6.0 {
+                    col = scale_col(col, 0.86);
+                }
+                let streak = vnoise(fx * 0.35, 3.0, seed ^ 0x5717);
+                if streak > 0.70 {
+                    col = scale_col(col, 1.0 - (streak - 0.70) * 0.9);
+                }
+                // Corner AO.
+                let edge = fx.min(w as f32 - fx);
+                if edge < 10.0 {
+                    col = scale_col(col, 0.78 + edge * 0.022);
+                }
+
+                // Window cell?
+                let col_i = ((fx / bay_w) as usize).min(st.cols - 1);
+                let row_i = (((fy - cornice_h as f32) / floor_h) as usize).min(floors - 1);
+                let (wx0, wy0, wx1, wy1) = win_rect(col_i, row_i);
+                // Lintel (brick/stone) + sill shadow painted on
+                // the wall around the opening.
+                if matches!(style, 0 | 3 | 5)
+                    && fx >= wx0 - 3.0
+                    && fx < wx1 + 3.0
+                    && fy >= wy0 - 5.0
+                    && fy < wy0 - 1.0
+                {
+                    col = scale_col(st.trim, 0.96);
+                    ht = 0.72;
+                }
+                if fx >= wx0 - 2.0 && fx < wx1 + 2.0 && fy >= wy1 && fy < wy1 + 3.0 {
+                    col = scale_col(st.trim, if fy < wy1 + 1.0 { 1.05 } else { 0.55 });
+                    ht = 0.78;
+                }
+                if fx >= wx0 && fx < wx1 && fy >= wy0 && fy < wy1 {
+                    let ws = states[row_i * st.cols + col_i];
+                    let u = (fx - wx0) / (wx1 - wx0);
+                    let v = (fy - wy0) / (wy1 - wy0);
+                    let frame_px = if style == 2 { 2.0 } else { 3.0 };
+                    let in_frame = fx < wx0 + frame_px
+                        || fx >= wx1 - frame_px
+                        || fy < wy0 + frame_px
+                        || fy >= wy1 - frame_px;
+                    // Mullions: centre vertical (+ transom for
+                    // tall windows, sash bars for warehouse feel
+                    // on brick).
+                    let mullion = (u - 0.5).abs() * (wx1 - wx0) < 1.2
+                        || (st.win_h > 1.8 && (v - 0.32).abs() * (wy1 - wy0) < 1.2);
+                    if in_frame || mullion {
+                        col = scale_col(st.frame, 0.9 + grain * 0.2);
+                        // Reveal shading: top reveal darkest.
+                        if fy < wy0 + frame_px {
+                            col = scale_col(col, 0.55);
+                        }
+                        ht = 0.30;
+                        rgh = 95;
+                        met = 130;
+                    } else {
+                        // Glass / interior.
+                        ht = 0.08;
+                        let blinded = ws.blind > 0.0 && v < ws.blind;
+                        let curtained = ws.curtain > 0.0
+                            && (u < ws.curtain * 0.5 || u > 1.0 - ws.curtain * 0.5);
+                        match ws.kind {
+                            4 => {
+                                // Boarded: plywood planks + nails.
+                                let plank = ((v * 4.0) as i32) % 2 == 0;
+                                col = scale_col([138, 110, 78], if plank { 1.0 } else { 0.82 });
+                                col = scale_col(col, 0.9 + grain * 0.2);
+                                if (v * 4.0).fract() < 0.06 {
+                                    col = scale_col(col, 0.55);
+                                }
+                                ht = 0.35;
+                                rgh = 200;
+                            }
+                            5 => {
+                                // Louver vent slats.
+                                col = scale_col(
+                                    [70, 78, 88],
+                                    if (fy as i32 % 4) < 2 { 1.05 } else { 0.6 },
+                                );
+                                ht = 0.3;
+                                rgh = 110;
+                                met = 150;
+                            }
+                            1 | 2 | 3 => {
+                                let (temp, k) = if ws.kind == 3 {
+                                    ([140, 180, 255], 0.55)
+                                } else if ws.kind == 2 {
+                                    (ws.temp, ws.intensity * 0.30)
+                                } else {
+                                    (ws.temp, ws.intensity)
+                                };
+                                // Interior: ceiling-bright top,
+                                // darker floor, lamp glow, furniture
+                                // / plant silhouettes at the sill.
+                                let mut interior = scale_col(temp, (1.05 - v * 0.45) * k.max(0.12));
+                                let lamp_x = 0.25 + hash2i(ws.seed as i32, 3, 0x1a99) * 0.5;
+                                let dx = (u - lamp_x) * (wx1 - wx0);
+                                let dy = (v - 0.30) * (wy1 - wy0);
+                                let glow = (1.0 - (dx * dx + dy * dy) / 260.0).clamp(0.0, 1.0);
+                                interior = blend(interior, [255, 244, 214], glow * 0.55);
+                                let sil = hash2i(ws.seed as i32, 7, 0x5117);
+                                if v > 0.78 && u > sil * 0.6 && u < sil * 0.6 + 0.34 {
+                                    interior = scale_col(interior, 0.38);
+                                }
+                                if hash2i(ws.seed as i32, 11, 0x9a17) > 0.6
+                                    && v > 0.55
+                                    && v < 0.8
+                                    && u > 0.62
+                                    && u < 0.9
+                                {
+                                    interior = scale_col(interior, 0.55); // picture / shelf
+                                }
+                                if blinded {
+                                    let slat = if (fy as i32 % 3) == 0 { 0.62 } else { 0.92 };
+                                    interior = blend(interior, scale_col(temp, 0.62), 0.65);
+                                    interior = scale_col(interior, slat);
+                                }
+                                if curtained {
+                                    interior = blend(interior, scale_col(temp, 0.5), 0.7);
+                                    interior =
+                                        scale_col(interior, 0.85 + ((fx as i32 % 4) as f32) * 0.05);
+                                }
+                                col = scale_col(interior, 0.55);
+                                emi = interior;
+                                rgh = 38;
+                            }
+                            _ => {
+                                // Dark reflective glass: sky gradient
+                                // + diagonal neon streak + faint
+                                // curtain / interior shadow.
+                                let sky = blend([26, 38, 58], [58, 84, 116], 1.0 - v);
+                                col = sky;
+                                let streak = ((fx * 0.7 + fy) % 64.0) < 5.0;
+                                if streak {
+                                    col = blend(col, scale_col(st.neon, 0.8), 0.28);
+                                }
+                                if curtained {
+                                    col = blend(col, [88, 84, 80], 0.55);
+                                } else if blinded {
+                                    col = blend(col, [96, 100, 106], 0.5);
+                                    if (fy as i32 % 3) == 0 {
+                                        col = scale_col(col, 0.7);
+                                    }
+                                }
+                                col = scale_col(col, 0.955 + grain * 0.09);
+                                rgh = 16;
+                            }
+                        }
+                    }
+                }
+            }
+
+            base[idx * 4] = col[0];
+            base[idx * 4 + 1] = col[1];
+            base[idx * 4 + 2] = col[2];
+            base[idx * 4 + 3] = 255;
+            emissive[idx * 4] = emi[0];
+            emissive[idx * 4 + 1] = emi[1];
+            emissive[idx * 4 + 2] = emi[2];
+            emissive[idx * 4 + 3] = 255;
+            height[idx] = ht;
+            rough[idx] = rgh;
+            metal[idx] = met;
         }
     }
-    for row in blind_map.iter_mut() {
-        for cell in row.iter_mut() {
-            *cell = rng.next_f32();
-        }
-    }
-    // Layout: storefront bottom 64px, parapet top 16px.
-    let shop_h = 48u32;
-    let win_area_h = h - shop_h - 16;
-    let cell_w = w / cols as u32;
-    let cell_h = win_area_h / floors as u32;
-    let window_at = |x: u32, y: u32| -> Option<(usize, usize, u32, u32)> {
-        if y < 16 || y >= 16 + win_area_h {
-            return None;
-        }
-        let col = (x / cell_w) as usize;
-        let row = ((y - 16) / cell_h) as usize;
-        if col >= cols || row >= floors {
-            return None;
-        }
-        let (lx, ly) = (x % cell_w, (y - 16) % cell_h);
-        if (6..cell_w - 6).contains(&lx) && (5..cell_h - 7).contains(&ly) {
-            Some((col, row, lx, ly))
-        } else {
-            None
+
+    // Baked light spill: soft halos below lit windows and a
+    // warm wash above the shop fascia, painted into emissive.
+    let mut add_spill = |x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], peak: f32| {
+        for yy in y0.max(0)..y1.min(h as i32) {
+            let tv = (yy - y0) as f32 / (y1 - y0).max(1) as f32;
+            for xx in x0.max(0)..x1.min(w as i32) {
+                let tu = (xx - x0) as f32 / (x1 - x0).max(1) as f32;
+                let fall = (1.0 - tv) * (1.0 - (tu - 0.5).abs() * 2.0).max(0.0);
+                let k = peak * fall;
+                if k <= 0.01 {
+                    continue;
+                }
+                let idx = (yy as u32 * w + xx as u32) as usize;
+                for c in 0..3 {
+                    let add = (color[c] as f32 * k) as u32;
+                    emissive[idx * 4 + c] = (emissive[idx * 4 + c] as u32 + add).min(255) as u8;
+                }
+            }
         }
     };
-    let mut height = vec![0.0f32; (w * h) as usize];
-    let mut rough = vec![205u8; (w * h) as usize];
-    let base = tex(w, h, |x, y| {
-        let grain = fbm(x as f32 * 0.3, y as f32 * 0.3, 0xfac0 + variant as u32);
-        let mut col = [
-            (wall[0] as f32 + grain * 18.0) as u8,
-            (wall[1] as f32 + grain * 18.0) as u8,
-            (wall[2] as f32 + grain * 20.0) as u8,
-        ];
-        // Floor slab lines + grime streaks under windows.
-        if y >= 16 && (y - 16) % cell_h < 2 {
-            col = blend(col, [18, 19, 26], 0.7);
-        }
-        let streak = fbm(x as f32 * 0.9, 3.0, 0x5717);
-        if streak > 0.68 {
-            col = blend(col, [20, 21, 27], (streak - 0.68) * 1.4);
-        }
-        let idx = (y * w + x) as usize;
-        if y >= h - shop_h {
-            // Storefront: pillars, glass, awning band at top.
-            let ly = y - (h - shop_h);
-            if ly < 12 {
-                let stripe = (x / 16) % 2 == 0;
-                col = if stripe { neon } else { [24, 24, 30] };
-                col = blend(col, [0, 0, 0], 0.45);
-            } else if x % 64 < 8 {
-                col = blend(wall, [0, 0, 0], 0.25);
-            } else {
-                col = [26, 30, 38];
-                rough[idx] = 30;
+    for row in 0..floors {
+        for col_i in 0..st.cols {
+            let ws = states[row * st.cols + col_i];
+            if ws.kind == 1 {
+                let (wx0, _wy0, wx1, wy1) = win_rect(col_i, row);
+                add_spill(
+                    wx0 as i32 - 4,
+                    wy1 as i32 + 2,
+                    wx1 as i32 + 4,
+                    wy1 as i32 + 16,
+                    ws.temp,
+                    0.10 * ws.intensity,
+                );
             }
-            height[idx] = 0.2;
-        } else if let Some((col_i, row_i, lx, ly)) = window_at(x, y) {
-            // Frame, mullions, blind, glass.
-            let frame =
-                lx < 8 || lx >= cell_w - 8 || ly < 7 || ly >= cell_h - 9 || lx == cell_w / 2;
-            if frame {
-                col = [22, 23, 30];
-                height[idx] = 0.55;
-            } else {
-                let blind = blind_map[row_i][col_i];
-                let blind_line = (ly as f32 / cell_h as f32) < blind * 0.7;
-                col = if blind_line && lit_map[row_i][col_i] > 0.0 {
-                    blend(lit, [60, 55, 50], 0.55)
-                } else {
-                    [14, 18, 28]
-                };
-                height[idx] = 0.0;
-                rough[idx] = 26;
-            }
-        } else {
-            height[idx] = 0.45 + grain * 0.15;
         }
-        // Vertical neon strip on the left edge (variant colour).
-        if (2..4).contains(&x) && y > 20 && y < h - shop_h {
-            col = blend(col, neon, 0.85);
+    }
+    // Shop glow wash on the first floor + neon fascia spill.
+    add_spill(
+        8,
+        (h - shop_h) as i32 - 26,
+        w as i32 - 8,
+        (h - shop_h) as i32,
+        blend([255, 190, 120], st.neon, 0.35),
+        0.13,
+    );
+
+    // Normal + MR at half resolution (relief survives, bundle
+    // size halves); albedo + emissive stay full.
+    let (hw2, hh2) = (w / 2, h / 2);
+    let mut height2 = vec![0.0f32; (hw2 * hh2) as usize];
+    let mr = tex(hw2, hh2, |x, y| {
+        let mut r = 0u32;
+        let mut m = 0u32;
+        let mut ht = 0.0f32;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let idx = ((y * 2 + dy) * w + x * 2 + dx) as usize;
+                r += rough[idx] as u32;
+                m += metal[idx] as u32;
+                ht += height[idx];
+            }
+        }
+        height2[(y * hw2 + x) as usize] = ht / 4.0;
+        [0, (r / 4) as u8, (m / 4) as u8, 255]
+    });
+    let name = format!("facade-{style}-{tier}");
+    (
+        SurfaceMaps {
+            base: png_step(&format!("{name}.png"), w, h, base, 8),
+            normal: normal_from_height(&format!("{name}-normal.png"), hw2, hh2, &height2, 2.6),
+            mr: png(&format!("{name}-mr.png"), hw2, hh2, mr),
+        },
+        png_step(&format!("{name}-lit.png"), w, h, emissive, 8),
+    )
+}
+
+/// Striped awning canvas (style colour + cream), scalloped
+/// valance shading baked into the lower rows.
+fn awning_texture(color: [u8; 3]) -> (String, Vec<u8>) {
+    let (w, h) = (128u32, 64u32);
+    let rgba = tex(w, h, |x, y| {
+        let stripe = (x / 16) % 2 == 0;
+        let mut col = if stripe { color } else { [232, 224, 208] };
+        let shade = 0.82 + (y as f32 / h as f32) * 0.18;
+        col = scale_col(col, shade);
+        if y > h - 10 && (x % 16) < 8 {
+            col = scale_col(col, 0.78); // scallop shadow
         }
         [col[0], col[1], col[2], 255]
     });
-    let emissive = tex(w, h, |x, y| {
-        let idx = (y * w + x) as usize;
-        let _ = idx;
-        if y >= h - shop_h {
-            let ly = y - (h - shop_h);
-            if ly < 12 {
-                let stripe = (x / 16) % 2 == 0;
-                if stripe {
-                    return [neon[0] / 2, neon[1] / 2, neon[2] / 2, 255];
-                }
-                return [0, 0, 0, 255];
-            }
-            if x % 64 >= 8 {
-                // Warm shop interior with shelf silhouettes.
-                let shelf = (y % 11) < 3 || hash2i(x as i32 / 5, y as i32 / 7, 0x5409) > 0.58;
-                if shelf {
-                    return [70, 48, 26, 255];
-                }
-                return [126, 92, 54, 255];
-            }
-            return [0, 0, 0, 255];
-        }
-        if (2..4).contains(&x) && y > 20 {
-            return [neon[0], neon[1], neon[2], 255];
-        }
-        match window_at(x, y) {
-            Some((col_i, row_i, lx, ly)) => {
-                let frame =
-                    lx < 8 || lx >= cell_w - 8 || ly < 7 || ly >= cell_h - 9 || lx == cell_w / 2;
-                let intensity = lit_map[row_i][col_i];
-                if frame || intensity <= 0.0 {
-                    [0, 0, 0, 255]
-                } else {
-                    let blind = blind_map[row_i][col_i];
-                    let dim = if (ly as f32 / cell_h as f32) < blind * 0.7 {
-                        0.45
-                    } else {
-                        1.0
-                    };
-                    let k = intensity * dim;
-                    [
-                        (lit[0] as f32 * k) as u8,
-                        (lit[1] as f32 * k) as u8,
-                        (lit[2] as f32 * k) as u8,
-                        255,
-                    ]
-                }
-            }
-            None => [0, 0, 0, 255],
-        }
-    });
-    let mr = tex(w, h, |x, y| [0, rough[(y * w + x) as usize], 0, 255]);
-    (
-        SurfaceMaps {
-            base: png(&format!("facade-{variant}.png"), w, h, base),
-            normal: normal_from_height(&format!("facade-{variant}-normal.png"), w, h, &height, 2.2),
-            mr: png(&format!("facade-{variant}-mr.png"), w, h, mr),
-        },
-        png(&format!("facade-{variant}-lit.png"), w, h, emissive),
+    png(
+        &format!("awning-{}-{}-{}.png", color[0], color[1], color[2]),
+        w,
+        h,
+        rgba,
     )
 }
+
+/// Sidewalk light-spill gradient: alpha + emissive fall off
+/// away from the shopfront (v=1 edge is at the facade).
+fn spill_texture() -> (String, Vec<u8>) {
+    let (w, h) = (64u32, 64u32);
+    let rgba = tex(w, h, |x, y| {
+        let u = x as f32 / w as f32;
+        let v = y as f32 / h as f32;
+        let edge = (1.0 - (u - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+        let a = (v * v * edge.powf(0.6) * 0.55).clamp(0.0, 0.55);
+        [255, 214, 160, (a * 255.0) as u8]
+    });
+    png("spill.png", w, h, rgba)
+}
+
 // Tiny 5x7 bitmap font for original neon signage (A-Z, 0-9, space).
 fn glyph(c: char) -> [u8; 7] {
     match c {
@@ -1467,74 +2138,148 @@ fn foliage_texture() -> (String, Vec<u8>) {
     png("foliage.png", w, h, rgba)
 }
 
-/// Storefront interior emissive: shelves, counter, hanging
-/// lamps — original shop dressing behind glass.
+/// Storefront interior emissive: warm back wall, hanging
+/// lamps with halos, shelf boards with muted product blocks,
+/// counter with stools, poster rectangles — large soft shapes
+/// (the old tiny hash cells read as camo at street distance).
 fn storefront_texture() -> (String, Vec<u8>) {
-    let (w, h) = (256u32, 128u32);
+    let (w, h) = (384u32, 192u32);
     let rgba = tex(w, h, |x, y| {
-        // Hanging lamps.
-        for cx in [42.0f32, 128.0, 214.0] {
+        let u = x as f32 / w as f32;
+        let v = y as f32 / h as f32;
+        // Back wall + ceiling falloff.
+        let mut col = scale_col([240, 204, 152], 1.04 - v * 0.42);
+        // Shelf boards with product blocks.
+        if v > 0.34 && v < 0.82 {
+            let row = ((v - 0.34) / 0.16) as i32;
+            let row_v = (v - 0.34) / 0.16 - row as f32;
+            if row_v > 0.88 {
+                col = [96, 72, 48];
+            } else {
+                let cell = hash2i((x / 22) as i32, row * 5, 0x9a0d);
+                if cell > 0.28 {
+                    let palette = [
+                        [176, 112, 98],
+                        [108, 152, 172],
+                        [188, 160, 104],
+                        [124, 168, 132],
+                        [160, 128, 172],
+                        [200, 180, 154],
+                    ];
+                    let c = palette[(cell * 19.0) as usize % palette.len()];
+                    col = blend(col, c, 0.58);
+                }
+            }
+        }
+        // Counter + stool silhouettes.
+        if v >= 0.82 {
+            col = scale_col([104, 78, 54], 1.0 - u * 0.18);
+            if v > 0.90 && (x % 64) > 24 && (x % 64) < 40 {
+                col = [62, 46, 34];
+            }
+        }
+        // Hanging lamps: cord, shade, bright core + halo.
+        for cx in [64.0f32, 192.0, 320.0] {
             let dx = x as f32 - cx;
-            let dy = y as f32 - 22.0;
-            if dx * dx + dy * dy < 90.0 {
-                return [255, 224, 160, 255];
+            if dx.abs() < 1.5 && y < 26 {
+                col = [52, 44, 36];
             }
-            if x as f32 == cx && y < 14 {
-                return [40, 34, 28, 255];
+            let dy = y as f32 - 36.0;
+            let d2 = dx * dx + dy * dy;
+            if d2 < 900.0 {
+                col = blend(col, [255, 238, 200], (1.0 - d2 / 900.0) * 0.75);
             }
-        }
-        // Shelf rows with product blocks.
-        if y > 44 && y < 104 {
-            if (y - 44) % 20 < 3 {
-                return [74, 54, 36, 255];
-            }
-            let product = hash2i(x as i32 / 10, y as i32 / 20, 0x9a0d);
-            if product > 0.35 {
-                let palette = [
-                    [196, 92, 84],
-                    [92, 168, 196],
-                    [196, 172, 92],
-                    [120, 196, 140],
-                    [176, 124, 196],
-                ];
-                let c = palette[(product * 17.0) as usize % palette.len()];
-                return [c[0], c[1], c[2], 255];
+            if d2 < 110.0 {
+                col = [255, 246, 220];
             }
         }
-        if y >= 104 {
-            return [88, 62, 40, 255]; // counter / floor
+        // Poster rectangles on the glass.
+        if (28..76).contains(&x) && (58..118).contains(&y) {
+            col = blend(col, [92, 180, 205], 0.82);
+            if (38..66).contains(&x) && (70..84).contains(&y) {
+                col = [240, 244, 248];
+            }
         }
-        [238, 206, 158, 255] // warm back wall
+        if (312..356).contains(&x) && (66..122).contains(&y) {
+            col = blend(col, [226, 120, 150], 0.82);
+            if (322..346).contains(&x) && (78..92).contains(&y) {
+                col = [250, 240, 226];
+            }
+        }
+        [col[0], col[1], col[2], 255]
     });
     png("storefront.png", w, h, rgba)
 }
 
-/// Distant skyline silhouette emissive windows (backdrop ring).
+/// Distant skyline silhouette: varied tower widths/heights
+/// with setbacks and antennas, warm/cool lit windows, rooftop
+/// beacons, haze lightening toward the base (alpha-masked).
 fn skyline_texture() -> (String, Vec<u8>) {
-    let (w, h) = (512u32, 256u32);
+    let (w, h) = (1024u32, 384u32);
     let mut rng = Rng(0x5411);
-    let towers: Vec<(u32, u32, u32)> = (0..26)
-        .map(|i| {
-            let tw = 14 + (rng.next_f32() * 22.0) as u32;
-            let th = 70 + (rng.next_f32() * 170.0) as u32;
-            (i * 20, tw, th)
-        })
-        .collect();
+    // (x, width, height, setback width shrink, antenna)
+    let mut towers: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+    let mut tx = 0u32;
+    while tx < w {
+        let tw = 26 + (rng.next_f32() * 46.0) as u32;
+        let th = 110 + (rng.next_f32() * 250.0) as u32;
+        let shrink = if rng.next_f32() < 0.45 {
+            6 + (rng.next_f32() * 12.0) as u32
+        } else {
+            0
+        };
+        towers.push((tx, tw, th, shrink, rng.next_f32() < 0.3));
+        tx += tw + 2 + (rng.next_f32() * 10.0) as u32;
+    }
     let rgba = tex(w, h, |x, y| {
-        for (tx, tw, th) in &towers {
-            if x >= *tx && x < tx + tw && y >= h - th {
-                // Window grid.
-                if x % 5 < 3 && y % 7 < 4 {
-                    let lit = hash2i(x as i32 / 5, y as i32 / 7, 0x1117);
-                    if lit > 0.55 {
-                        return if lit > 0.85 {
-                            [170, 220, 255, 255]
-                        } else {
-                            [255, 200, 130, 255]
-                        };
-                    }
+        for (i, (tx, tw, th, shrink, antenna)) in towers.iter().enumerate() {
+            let top = h - th;
+            // Setback: top 18% narrower.
+            let inset = if y < top + th / 5 { *shrink } else { 0 };
+            if x >= tx + inset && x < tx + tw - inset && y >= top {
+                // Antenna + beacon.
+                if *antenna && x == tx + tw / 2 && y >= top.saturating_sub(26) && y < top {
+                    return [16, 20, 32, 255];
                 }
-                return [10, 12, 20, 255];
+                let haze = (y as f32 / h as f32).powf(1.6);
+                let body = blend([14, 18, 30], [52, 66, 96], haze * 0.75);
+                // Window grid with per-window state.
+                let cell_x = (x - tx) / 7;
+                let cell_y = (y - top) / 10;
+                if (x - tx) % 7 < 4
+                    && (y - top) % 10 < 6
+                    && x > tx + inset + 2
+                    && x + 3 < tx + tw - inset
+                {
+                    let lit = hash2i(cell_x as i32 + i as i32 * 131, cell_y as i32, 0x1117);
+                    if lit > 0.58 {
+                        let warm = hash2i(cell_x as i32, cell_y as i32 + i as i32 * 57, 0x7e99);
+                        let c = if warm > 0.72 {
+                            [168, 214, 255]
+                        } else if warm > 0.4 {
+                            [255, 214, 150]
+                        } else {
+                            [255, 186, 112]
+                        };
+                        let k = 0.45 + lit * 0.55 - haze * 0.25;
+                        return [
+                            (c[0] as f32 * k) as u8,
+                            (c[1] as f32 * k) as u8,
+                            (c[2] as f32 * k) as u8,
+                            255,
+                        ];
+                    }
+                    return [
+                        scale_col(body, 1.25)[0],
+                        scale_col(body, 1.25)[1],
+                        scale_col(body, 1.25)[2],
+                        255,
+                    ];
+                }
+                return [body[0], body[1], body[2], 255];
+            }
+            if *antenna && x == tx + tw / 2 && y + 27 == h - th {
+                return [255, 70, 70, 255]; // beacon
             }
         }
         [0, 0, 0, 0]
@@ -2020,90 +2765,527 @@ fn spoiler_glb(style: u8) -> Vec<u8> {
 // City props.
 // ---------------------------------------------------------------------
 
-/// Building: 24 x 36 x 24 authored, instance scale3 to lot size.
-/// PBR facade (storefront ground floor, lit windows, neon strip),
-/// awnings, AC units, parapet, rooftop plant + water tank,
-/// antenna beacon, entrance canopy.
-fn building_glb(variant: u8) -> Vec<u8> {
+/// Building: 24 x 24 m footprint authored at the tier height
+/// (instance scale3 to lot size; Y-scale stays near 1). PBR
+/// facade with storefront ground floor, plus depth geometry:
+/// cornices, floor-band ledges, pilasters/fins, shop columns,
+/// striped awnings, protruding sign boxes, recessed entry
+/// canopy, balconies / fire escapes by style, AC units aligned
+/// to the window grid, corner pipes, setback upper floors with
+/// terrace on taller tiers, rooftop props, sidewalk spill.
+fn building_glb(style: u8, tier: usize) -> Vec<u8> {
+    let st = facade_style(style);
+    let style = style % BUILDING_STYLES;
+    let tier = tier.min(3);
+    let (floors, h) = BUILDING_TIERS[tier];
+    let floors = floors as usize;
+    let (maps, lit_tex) = building_maps(style, tier);
     let mut b = Builder::default();
-    let (maps, lit_tex) = building_maps(variant);
-    let (hw, hd, h) = (12.0f32, 12.0f32, 36.0f32);
-    b.quad(
-        0,
-        [[-hw, 0.0, hd], [hw, 0.0, hd], [hw, h, hd], [-hw, h, hd]],
+    let (hw, hd) = (12.0f32, 12.0f32);
+    let shop_top = 4.2f32;
+    let floor_h = 3.2f32;
+    // Setback: upper two floors inset on taller tiers for the
+    // panel/glass/concrete styles (terraces read from street).
+    let setback = tier >= 2 && matches!(style, 1 | 2 | 4);
+    let main_top = if setback { h - 1.0 - 2.0 * floor_h } else { h };
+    let inset = 2.3f32;
+
+    // Facade faces with UV cropped at the setback line so the
+    // texture's top floors land on the inset box.
+    let v_main_top = if setback { (h - main_top) / h } else { 0.0 };
+    let face =
+        |b: &mut Builder, corners: [[f32; 3]; 4], normal: [f32; 3], v_top: f32, v_bottom: f32| {
+            b.quad_uv(
+                0,
+                corners,
+                normal,
+                [[0.0, v_bottom], [1.0, v_bottom], [1.0, v_top], [0.0, v_top]],
+            );
+        };
+    face(
+        &mut b,
+        [
+            [-hw, 0.0, hd],
+            [hw, 0.0, hd],
+            [hw, main_top, hd],
+            [-hw, main_top, hd],
+        ],
         [0.0, 0.0, 1.0],
+        v_main_top,
+        1.0,
     );
-    b.quad(
-        0,
-        [[hw, 0.0, -hd], [-hw, 0.0, -hd], [-hw, h, -hd], [hw, h, -hd]],
+    face(
+        &mut b,
+        [
+            [hw, 0.0, -hd],
+            [-hw, 0.0, -hd],
+            [-hw, main_top, -hd],
+            [hw, main_top, -hd],
+        ],
         [0.0, 0.0, -1.0],
+        v_main_top,
+        1.0,
     );
-    b.quad(
-        0,
-        [[hw, 0.0, hd], [hw, 0.0, -hd], [hw, h, -hd], [hw, h, hd]],
+    face(
+        &mut b,
+        [
+            [hw, 0.0, hd],
+            [hw, 0.0, -hd],
+            [hw, main_top, -hd],
+            [hw, main_top, hd],
+        ],
         [1.0, 0.0, 0.0],
+        v_main_top,
+        1.0,
     );
-    b.quad(
-        0,
-        [[-hw, 0.0, -hd], [-hw, 0.0, hd], [-hw, h, hd], [-hw, h, -hd]],
+    face(
+        &mut b,
+        [
+            [-hw, 0.0, -hd],
+            [-hw, 0.0, hd],
+            [-hw, main_top, hd],
+            [-hw, main_top, -hd],
+        ],
         [-1.0, 0.0, 0.0],
+        v_main_top,
+        1.0,
     );
-    b.box_part(1, [0.0, h + 0.22, 0.0], [24.7, 0.45, 24.7]); // parapet slab
-    b.box_part(1, [4.0, h + 1.2, -3.0], [7.0, 2.0, 6.0]); // rooftop plant
-    b.box_part(1, [-3.0, h + 0.8, 4.0], [4.5, 1.2, 3.5]); // HVAC
-    b.cylinder_y(1, [7.5, h + 2.2, 6.0], 1.7, 1.7, 3.6, 14); // water tank
-    b.cylinder_y(1, [7.5, h + 4.4, 6.0], 0.15, 1.85, 0.9, 14); // tank cone roof
-    b.box_part(2, [-6.0, h + 2.8, 5.0], [0.18, 5.6, 0.18]); // antenna
-    b.box_part(3, [-6.0, h + 5.8, 5.0], [0.44, 0.44, 0.44]); // beacon
-                                                             // Storefront awnings front + back, entrance canopy + doors.
-    for side in [1.0f32, -1.0] {
-        b.box_rot(
-            4,
-            [0.0, 4.35, side * (hd + 0.85)],
-            [19.0, 0.10, 1.5],
-            [side * 0.42, 0.0, 0.0],
+    if setback {
+        let (iw, id) = (hw - inset, hd - inset);
+        face(
+            &mut b,
+            [
+                [-iw, main_top, id],
+                [iw, main_top, id],
+                [iw, h, id],
+                [-iw, h, id],
+            ],
+            [0.0, 0.0, 1.0],
+            0.0,
+            v_main_top,
         );
-        b.box_part(5, [0.0, 1.55, side * (hd + 0.07)], [4.6, 3.1, 0.14]); // doors glow
-        b.box_part(1, [0.0, 3.35, side * (hd + 0.75)], [6.2, 0.16, 1.7]); // canopy
+        face(
+            &mut b,
+            [
+                [iw, main_top, -id],
+                [-iw, main_top, -id],
+                [-iw, h, -id],
+                [iw, h, -id],
+            ],
+            [0.0, 0.0, -1.0],
+            0.0,
+            v_main_top,
+        );
+        face(
+            &mut b,
+            [
+                [iw, main_top, id],
+                [iw, main_top, -id],
+                [iw, h, -id],
+                [iw, h, id],
+            ],
+            [1.0, 0.0, 0.0],
+            0.0,
+            v_main_top,
+        );
+        face(
+            &mut b,
+            [
+                [-iw, main_top, -id],
+                [-iw, main_top, id],
+                [-iw, h, id],
+                [-iw, h, -id],
+            ],
+            [-1.0, 0.0, 0.0],
+            0.0,
+            v_main_top,
+        );
+        // Terrace slab + parapet ring + railing posts.
+        b.box_part(2, [0.0, main_top + 0.06, 0.0], [24.5, 0.14, 24.5]);
+        for s in [-1.0f32, 1.0] {
+            b.box_part(
+                1,
+                [0.0, main_top + 0.55, s * (hd - 0.12)],
+                [24.2, 0.95, 0.24],
+            );
+            b.box_part(
+                1,
+                [s * (hw - 0.12), main_top + 0.55, 0.0],
+                [0.24, 0.95, 24.2],
+            );
+        }
     }
-    // AC units under random windows on front/back faces.
-    let mut rng = Rng(0xac00 + variant as u32 * 131);
-    for side in [1.0f32, -1.0] {
-        for floor in 1..9 {
-            for col in 0..8 {
-                if rng.next_f32() < 0.30 {
-                    let x = -10.5 + col as f32 * 3.0;
-                    let y = 5.2 + floor as f32 * 3.35;
-                    b.box_part(2, [x, y, side * (hd + 0.28)], [1.15, 0.75, 0.55]);
+
+    // Cornice: stacked ledges + parapet cap (on the top box).
+    let (cw, cd) = if setback {
+        (hw - inset, hd - inset)
+    } else {
+        (hw, hd)
+    };
+    b.box_part(
+        1,
+        [0.0, h - 0.55, 0.0],
+        [cw * 2.0 + 0.55, 0.30, cd * 2.0 + 0.55],
+    );
+    b.box_part(
+        1,
+        [0.0, h - 0.18, 0.0],
+        [cw * 2.0 + 0.85, 0.26, cd * 2.0 + 0.85],
+    );
+    b.box_part(
+        2,
+        [0.0, h + 0.10, 0.0],
+        [cw * 2.0 + 0.35, 0.30, cd * 2.0 + 0.35],
+    );
+    // Dentils under the cornice, front + back.
+    if matches!(style, 0 | 3 | 5) {
+        for s in [-1.0f32, 1.0] {
+            let mut x = -cw + 0.6;
+            while x < cw - 0.4 {
+                b.box_part(1, [x, h - 0.88, s * (cd + 0.10)], [0.34, 0.34, 0.22]);
+                x += 1.35;
+            }
+        }
+    }
+
+    // Floor-band ledges (slab rings) + pilasters/fins.
+    let band_mat = if style == 2 { 3 } else { 1 };
+    for f in 1..floors {
+        let y = shop_top + f as f32 * floor_h;
+        if y > main_top - 0.4 {
+            break;
+        }
+        b.box_part(
+            band_mat,
+            [0.0, y, 0.0],
+            [24.34, if style == 2 { 0.16 } else { 0.22 }, 24.34],
+        );
+    }
+    // Shop-to-tower band (stronger, carries the sign boxes).
+    b.box_part(1, [0.0, shop_top + 0.05, 0.0], [24.5, 0.34, 24.5]);
+    let pilaster_top = main_top - 1.0;
+    let pilaster_h = pilaster_top - shop_top;
+    if pilaster_h > 2.0 {
+        let depth = if style == 2 { 0.42 } else { 0.20 };
+        let pmat = if style == 2 { 3 } else { 1 };
+        for i in 0..=st.cols {
+            let x = -hw + i as f32 * (24.0 / st.cols as f32);
+            for s in [-1.0f32, 1.0] {
+                b.box_part(
+                    pmat,
+                    [
+                        x,
+                        shop_top + pilaster_h / 2.0,
+                        s * (hd + depth / 2.0 - 0.02),
+                    ],
+                    [0.52, pilaster_h, depth],
+                );
+                b.box_part(
+                    pmat,
+                    [
+                        s * (hw + depth / 2.0 - 0.02),
+                        shop_top + pilaster_h / 2.0,
+                        x,
+                    ],
+                    [depth, pilaster_h, 0.52],
+                );
+            }
+        }
+    }
+
+    // Base plinth + shop columns on all faces.
+    b.box_part(2, [0.0, 0.32, 0.0], [24.45, 0.64, 24.45]);
+    for i in 0..=4 {
+        let x = -hw + i as f32 * 6.0;
+        for s in [-1.0f32, 1.0] {
+            b.box_part(
+                1,
+                [x, shop_top / 2.0, s * (hd + 0.10)],
+                [0.62, shop_top, 0.34],
+            );
+            b.box_part(
+                1,
+                [s * (hw + 0.10), shop_top / 2.0, x],
+                [0.34, shop_top, 0.62],
+            );
+            // Capital blocks.
+            b.box_part(1, [x, shop_top - 0.28, s * (hd + 0.13)], [0.85, 0.30, 0.40]);
+        }
+    }
+
+    // Storefront dressing front + back: striped awnings per
+    // bay (not the entry), protruding sign box, entry canopy
+    // + step, sidewalk light spill.
+    let door_bay = (style as usize + tier) % 4;
+    for s in [-1.0f32, 1.0] {
+        for bay in 0..4 {
+            let cx = -9.0 + bay as f32 * 6.0;
+            if bay == door_bay {
+                // Entry canopy + step.
+                b.box_part(3, [cx, 3.30, s * (hd + 0.85)], [3.4, 0.14, 1.9]);
+                b.box_part(1, [cx, 0.09, s * (hd + 0.55)], [3.2, 0.18, 1.3]);
+                for dx in [-1.45f32, 1.45] {
+                    b.box_rot(
+                        3,
+                        [cx + dx, 2.95, s * (hd + 0.55)],
+                        [0.07, 0.07, 1.25],
+                        [s * 0.6, 0.0, 0.0],
+                    );
+                }
+            } else {
+                // Sloped striped awning + valance flap.
+                b.box_rot(
+                    4,
+                    [cx, 3.18, s * (hd + 0.82)],
+                    [5.3, 0.09, 1.85],
+                    [s * 0.40, 0.0, 0.0],
+                );
+                b.box_part(4, [cx, 2.78, s * (hd + 1.62)], [5.3, 0.42, 0.07]);
+            }
+        }
+        // Sign box with original neon text.
+        let sign_x = if style % 2 == 0 { -3.5 } else { 3.5 };
+        b.box_part(3, [sign_x, 4.02, s * (hd + 0.30)], [9.6, 1.05, 0.42]);
+        let (z_face, flip) = (s * (hd + 0.52), s < 0.0);
+        let (x0, x1) = (sign_x - 4.65, sign_x + 4.65);
+        let corners = if flip {
+            [
+                [x1, 3.55, z_face],
+                [x0, 3.55, z_face],
+                [x0, 4.49, z_face],
+                [x1, 4.49, z_face],
+            ]
+        } else {
+            [
+                [x0, 3.55, z_face],
+                [x1, 3.55, z_face],
+                [x1, 4.49, z_face],
+                [x0, 4.49, z_face],
+            ]
+        };
+        b.quad(5, corners, [0.0, 0.0, s]);
+        // Sidewalk spill pool (blend gradient, facade edge bright).
+        let (z0, z1) = (s * (hd + 0.25), s * (hd + 3.9));
+        b.quad_uv(
+            6,
+            [
+                [-10.5, 0.17, z1],
+                [10.5, 0.17, z1],
+                [10.5, 0.17, z0],
+                [-10.5, 0.17, z0],
+            ],
+            [0.0, 1.0, 0.0],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        );
+    }
+
+    // Balconies (painted brick + concrete): slab, railing bars,
+    // planter, seeded per floor/col on front + back.
+    if matches!(style, 1 | 5) {
+        let mut rng = Rng(0xba1c ^ (style as u32) * 97 ^ (tier as u32) * 13);
+        for s in [-1.0f32, 1.0] {
+            for f in 0..floors {
+                let y = shop_top + f as f32 * floor_h;
+                if y + 2.6 > main_top {
+                    break;
+                }
+                for c in 0..st.cols {
+                    if rng.next_f32() > 0.20 {
+                        continue;
+                    }
+                    let cx = -hw + (c as f32 + 0.5) * (24.0 / st.cols as f32);
+                    b.box_part(1, [cx, y + 0.55, s * (hd + 0.55)], [2.5, 0.16, 1.25]);
+                    // Railing: top rail + balusters + side rails.
+                    b.box_part(3, [cx, y + 1.55, s * (hd + 1.14)], [2.5, 0.07, 0.07]);
+                    for i in 0..4 {
+                        b.box_part(
+                            3,
+                            [cx - 1.05 + i as f32 * 0.7, y + 1.08, s * (hd + 1.14)],
+                            [0.05, 0.92, 0.05],
+                        );
+                    }
+                    for dx in [-1.22f32, 1.22] {
+                        b.box_part(3, [cx + dx, y + 1.55, s * (hd + 0.58)], [0.07, 0.07, 1.2]);
+                    }
+                    if rng.next_f32() < 0.5 {
+                        b.box_part(2, [cx + 0.7, y + 0.78, s * (hd + 0.95)], [0.8, 0.32, 0.4]);
+                    }
                 }
             }
         }
     }
-    let mut facade = mat("facade", [1.0, 1.0, 1.0, 1.0], 0.05, 1.0);
+
+    // Fire escape (brick styles): platforms, railings, diagonal
+    // stairs, drop ladder — front face, offset by style/tier.
+    if matches!(style, 0 | 5) && floors >= 3 {
+        let fx = if (style as usize + tier) % 2 == 0 {
+            -5.5
+        } else {
+            5.5
+        };
+        let levels = floors.min(9);
+        for f in 0..levels {
+            let y = shop_top + f as f32 * floor_h + 0.45;
+            if y + 2.4 > main_top {
+                break;
+            }
+            b.box_part(3, [fx, y, hd + 0.62], [4.4, 0.09, 1.25]);
+            b.box_part(3, [fx, y + 1.02, hd + 1.22], [4.4, 0.07, 0.07]);
+            b.box_part(3, [fx, y + 0.55, hd + 1.22], [4.4, 0.05, 0.05]);
+            for i in 0..5 {
+                b.box_part(
+                    3,
+                    [fx - 2.05 + i as f32 * 1.03, y + 0.52, hd + 1.22],
+                    [0.055, 1.0, 0.055],
+                );
+            }
+            for dx in [-2.18f32, 2.18] {
+                b.box_part(3, [fx + dx, y + 1.02, hd + 0.62], [0.07, 0.07, 1.25]);
+            }
+            if f + 1 < levels {
+                // Diagonal stair to the next platform.
+                b.box_rot(
+                    3,
+                    [fx, y + floor_h / 2.0, hd + 0.85],
+                    [3.9, 0.08, 0.85],
+                    [0.0, 0.0, (floor_h / 3.9f32).atan()],
+                );
+            }
+        }
+        // Drop ladder from the lowest platform.
+        for dx in [-0.28f32, 0.28] {
+            b.box_part(3, [fx + 1.7 + dx, 2.35, hd + 0.85], [0.06, 4.7, 0.06]);
+        }
+        let mut ry = 0.45;
+        while ry < 4.6 {
+            b.box_part(3, [fx + 1.7, ry, hd + 0.85], [0.62, 0.05, 0.05]);
+            ry += 0.42;
+        }
+    }
+
+    // AC units aligned under windows, all faces, seeded.
+    let mut rng = Rng(0xac00 ^ (style as u32) * 131 ^ (tier as u32) * 7);
+    for f in 0..floors {
+        let y = shop_top + f as f32 * floor_h + 0.42;
+        if y > main_top - 0.6 {
+            break;
+        }
+        for c in 0..st.cols {
+            let cx = -hw + (c as f32 + 0.5) * (24.0 / st.cols as f32);
+            for s in [-1.0f32, 1.0] {
+                if rng.next_f32() < 0.14 {
+                    b.box_part(3, [cx, y, s * (hd + 0.30)], [1.05, 0.72, 0.55]);
+                    b.box_part(2, [cx, y, s * (hd + 0.59)], [0.88, 0.55, 0.04]);
+                }
+                if rng.next_f32() < 0.07 {
+                    b.box_part(3, [s * (hw + 0.30), y, cx], [0.55, 0.72, 1.05]);
+                }
+            }
+        }
+    }
+
+    // Corner downpipes + shop-level conduit.
+    for (px, pz) in [(hw - 0.35, hd + 0.16), (-hw + 0.35, -hd - 0.16)] {
+        b.cylinder_y(3, [px, main_top / 2.0, pz], 0.11, 0.11, main_top, 8);
+        b.cylinder_y(3, [px, 0.5, pz + pz.signum() * 0.25], 0.11, 0.13, 1.0, 8);
+    }
+
+    // Rooftop props, varied by style/tier seed.
+    let mut rng = Rng(0x200f ^ (style as u32) * 57 ^ (tier as u32) * 29);
+    let roof_y = h + 0.25;
+    // Stair bulkhead with door + small window glow (sign mat
+    // would show text; use beacon-dim via metal + spill plane).
+    b.box_part(2, [3.5, roof_y + 1.15, -2.5], [6.5, 2.3, 5.5]);
+    b.box_part(3, [3.5, roof_y + 0.95, 0.28], [1.0, 1.9, 0.08]);
+    // HVAC boxes with fan cylinders.
+    for (hx, hz, hs) in [(-4.5, 3.5, 3.6f32), (-5.5, -4.0, 2.6)] {
+        b.box_part(3, [hx, roof_y + 0.65, hz], [hs, 1.3, hs * 0.8]);
+        b.cylinder_y(2, [hx, roof_y + 1.42, hz], hs * 0.30, hs * 0.30, 0.24, 14);
+    }
+    // Vent stacks.
+    for i in 0..3 {
+        let vx = -7.0 + i as f32 * 3.4 + rng.next_f32();
+        let vz = 6.5 - rng.next_f32() * 2.0;
+        b.cylinder_y(3, [vx, roof_y + 0.7, vz], 0.32, 0.32, 1.4, 10);
+        b.cylinder_y(3, [vx, roof_y + 1.55, vz], 0.55, 0.18, 0.35, 10);
+    }
+    if matches!(style, 0 | 3 | 5) && tier >= 1 {
+        // Water tower on legs with cone roof.
+        let (tx, tz) = (6.8, 5.8);
+        for (dx, dz) in [(-1.1, -1.1), (1.1, -1.1), (-1.1, 1.1), (1.1, 1.1)] {
+            b.box_rot(
+                3,
+                [tx + dx * 0.85, roof_y + 1.1, tz + dz * 0.85],
+                [0.14, 2.4, 0.14],
+                [dz * 0.10, 0.0, -dx * 0.10],
+            );
+        }
+        b.cylinder_y(2, [tx, roof_y + 3.6, tz], 1.75, 1.60, 2.9, 14);
+        b.cylinder_y(3, [tx, roof_y + 5.45, tz], 0.16, 1.92, 0.85, 14);
+        b.box_part(3, [tx, roof_y + 2.35, tz], [3.7, 0.18, 3.7]);
+    }
+    if tier >= 2 {
+        // Antenna mast + beacon; rooftop sign on hotel/glass.
+        b.box_part(3, [-7.5, roof_y + 3.2, -6.5], [0.16, 6.4, 0.16]);
+        b.box_part(3, [-7.5, roof_y + 5.2, -6.5], [1.7, 0.09, 0.09]);
+        b.box_part(7, [-7.5, roof_y + 6.6, -6.5], [0.42, 0.42, 0.42]);
+        if matches!(style, 1 | 2) {
+            for dx in [-3.6f32, 3.6] {
+                b.box_part(3, [dx, roof_y + 0.8, cd - 0.4], [0.14, 1.6, 0.14]);
+            }
+            b.quad(
+                5,
+                [
+                    [-5.4, roof_y + 0.9, cd - 0.32],
+                    [5.4, roof_y + 0.9, cd - 0.32],
+                    [5.4, roof_y + 2.5, cd - 0.32],
+                    [-5.4, roof_y + 2.5, cd - 0.32],
+                ],
+                [0.0, 0.0, 1.0],
+            );
+        }
+    }
+
+    let mut facade = mat("facade", [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
     apply_maps(&mut facade, maps);
-    facade.emissive = [1.0, 1.0, 1.0];
+    facade.emissive = [1.15, 1.15, 1.15];
     facade.emissive_png_texture = Some(lit_tex);
-    facade.normal_scale = 1.2;
-    let neon_colors = [
-        [1.0, 0.36, 0.66],
-        [0.36, 0.88, 1.0],
-        [0.65, 0.55, 1.0],
-        [0.20, 1.0, 0.67],
+    facade.normal_scale = 1.15;
+    let trim_col = [
+        st.trim[0] as f32 / 255.0,
+        st.trim[1] as f32 / 255.0,
+        st.trim[2] as f32 / 255.0,
+        1.0,
     ];
-    let nc = neon_colors[variant as usize % 4];
+    let mut awning = mat("awning", [1.0, 1.0, 1.0, 1.0], 0.0, 0.85);
+    awning.png_texture = Some(awning_texture(scale_col(st.neon, 0.62)));
+    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [1.9, 1.9, 1.9]);
+    sign.emissive_png_texture = Some(sign_texture(st.sign_text, st.neon));
+    sign.double_sided = true;
+    let mut spill = emissive_mat(
+        "spill",
+        [1.0, 0.82, 0.58, 1.0],
+        [
+            0.55 + st.neon[0] as f32 / 255.0 * 0.35,
+            0.42 + st.neon[1] as f32 / 255.0 * 0.35,
+            0.26 + st.neon[2] as f32 / 255.0 * 0.35,
+        ],
+    );
+    spill.png_texture = Some(spill_texture());
+    spill.emissive_png_texture = Some(spill_texture());
+    spill.alpha_mode = crate::mesh::AlphaMode::Blend;
+    spill.double_sided = true;
     let materials = vec![
         facade,
-        mat("roof", [0.07, 0.07, 0.09, 1.0], 0.0, 0.95),
-        mat("metal", [0.30, 0.32, 0.36, 1.0], 0.7, 0.5),
+        mat("trim", trim_col, 0.05, 0.82),
+        mat("roof", [0.10, 0.10, 0.12, 1.0], 0.0, 0.95),
+        mat("metal", [0.34, 0.37, 0.42, 1.0], 0.72, 0.48),
+        awning,
+        sign,
+        spill,
         emissive_mat("beacon", [0.3, 0.02, 0.02, 1.0], [2.8, 0.16, 0.16]),
-        emissive_mat(
-            "awning",
-            [nc[0] * 0.16, nc[1] * 0.16, nc[2] * 0.16, 1.0],
-            [nc[0] * 0.20, nc[1] * 0.20, nc[2] * 0.20],
-        ),
-        emissive_mat("shopfront", [0.10, 0.12, 0.14, 1.0], [0.55, 0.42, 0.24]),
     ];
-    b.finish(&format!("building-{variant}"), materials)
+    b.finish(&format!("building-{style}-{tier}"), materials)
 }
 
 fn road_glb() -> Vec<u8> {
@@ -2400,31 +3582,91 @@ fn traffic_light_glb() -> Vec<u8> {
     b.finish("traffic-light", materials)
 }
 
-/// Storefront module (14 m): lit interior behind glass, striped
-/// awning, neon sign band with original text.
+/// Storefront module (14 m): recessed entry with glass doors,
+/// display windows with soft interior glow behind mullions,
+/// columns, striped awning with valance, protruding sign box
+/// with original text, plinth + step, sidewalk spill pool.
 fn storefront_glb() -> Vec<u8> {
     let mut b = Builder::default();
-    b.box_part(0, [0.0, 2.1, -0.30], [14.0, 4.2, 0.6]); // shell
-    b.plane_z(1, [0.0, 1.85, 0.02], 12.6, 3.1); // interior glow
-    for i in 0..7 {
-        b.box_part(0, [-6.3 + i as f32 * 2.1, 1.85, 0.06], [0.14, 3.2, 0.10]); // mullions
+    // Shell + plinth + columns.
+    b.box_part(0, [0.0, 2.35, -0.42], [14.0, 4.7, 0.55]);
+    b.box_part(0, [0.0, 0.28, 0.02], [14.2, 0.56, 0.5]);
+    for x in [-6.8f32, -2.3, 2.3, 6.8] {
+        b.box_part(0, [x, 2.1, 0.02], [0.55, 4.2, 0.42]);
+        b.box_part(0, [x, 4.02, 0.05], [0.8, 0.3, 0.5]);
     }
-    b.box_rot(2, [0.0, 3.85, 0.85], [13.6, 0.09, 1.9], [0.42, 0.0, 0.0]); // awning
-    b.plane_z(3, [0.0, 4.65, 0.05], 9.5, 0.95); // sign band
-    b.box_part(0, [0.0, 4.65, -0.06], [9.8, 1.1, 0.18]);
+    // Interior glow panes (two display windows; entry centre).
+    b.plane_z(1, [-4.55, 2.0, -0.10], 3.9, 3.0);
+    b.plane_z(1, [4.55, 2.0, -0.10], 3.9, 3.0);
+    // Mullions over the display glass.
+    for cx in [-4.55f32, 4.55] {
+        for i in 0..4 {
+            b.box_part(
+                0,
+                [cx - 1.95 + i as f32 * 1.3, 2.0, -0.04],
+                [0.11, 3.05, 0.09],
+            );
+        }
+        b.box_part(0, [cx, 3.52, -0.04], [4.0, 0.12, 0.09]);
+        b.box_part(0, [cx, 0.52, -0.04], [4.0, 0.12, 0.09]);
+    }
+    // Recessed entry: dark reveal, glass double doors, canopy,
+    // step, transom glow.
+    b.box_part(4, [0.0, 2.0, -0.30], [3.4, 4.0, 0.3]);
+    b.plane_z(1, [0.0, 3.62, -0.13], 3.0, 0.55);
+    for dx in [-0.78f32, 0.78] {
+        b.box_part(0, [dx, 1.62, -0.16], [1.45, 3.1, 0.08]);
+        b.plane_z(1, [dx, 1.95, -0.11], 1.15, 2.2);
+        b.box_part(
+            0,
+            [dx + if dx < 0.0 { 0.55 } else { -0.55 }, 1.55, -0.08],
+            [0.07, 0.9, 0.07],
+        );
+    }
+    b.box_part(0, [0.0, 3.32, 0.75], [3.8, 0.14, 1.9]);
+    b.box_part(0, [0.0, 0.09, 0.55], [3.4, 0.18, 1.3]);
+    // Striped awnings over display windows + valances.
+    for cx in [-4.55f32, 4.55] {
+        b.box_rot(2, [cx, 3.85, 0.85], [4.3, 0.09, 1.9], [0.42, 0.0, 0.0]);
+        b.box_part(2, [cx, 3.42, 1.68], [4.3, 0.44, 0.07]);
+    }
+    // Protruding sign box.
+    b.box_part(0, [0.0, 4.62, 0.22], [9.8, 1.05, 0.45]);
+    b.plane_z(3, [0.0, 4.62, 0.46], 9.5, 0.92);
+    // Sidewalk spill pool.
+    b.quad_uv(
+        5,
+        [
+            [-6.8, 0.17, 4.1],
+            [6.8, 0.17, 4.1],
+            [6.8, 0.17, 0.3],
+            [-6.8, 0.17, 0.3],
+        ],
+        [0.0, 1.0, 0.0],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    );
     let mut interior = emissive_mat(
         "storefront-interior",
         [0.2, 0.16, 0.1, 1.0],
-        [1.25, 1.25, 1.25],
+        [1.05, 1.05, 1.05],
     );
     interior.emissive_png_texture = Some(storefront_texture());
+    let mut awning = mat("awning", [1.0, 1.0, 1.0, 1.0], 0.0, 0.85);
+    awning.png_texture = Some(awning_texture([158, 52, 74]));
     let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [1.8, 1.8, 1.8]);
     sign.emissive_png_texture = Some(sign_texture("OPEN LATE", [255, 196, 64]));
+    let mut spill = emissive_mat("spill", [1.0, 0.82, 0.58, 1.0], [0.85, 0.62, 0.36]);
+    spill.png_texture = Some(spill_texture());
+    spill.emissive_png_texture = Some(spill_texture());
+    spill.alpha_mode = crate::mesh::AlphaMode::Blend;
+    spill.double_sided = true;
     let materials = vec![
-        mat("storefront-frame", [0.10, 0.11, 0.14, 1.0], 0.5, 0.6),
+        mat("storefront-frame", [0.13, 0.15, 0.19, 1.0], 0.5, 0.6),
         interior,
-        emissive_mat("awning", [0.30, 0.10, 0.16, 1.0], [0.34, 0.10, 0.18]),
+        awning,
         sign,
+        mat("entry-recess", [0.05, 0.05, 0.07, 1.0], 0.1, 0.9),
+        spill,
     ];
     b.finish("storefront", materials)
 }
@@ -2589,7 +3831,7 @@ fn skyline_glb() -> Vec<u8> {
             [[u1, 1.0], [u0, 1.0], [u0, 0.0], [u1, 0.0]],
         );
     }
-    let mut sky = emissive_mat("skyline", [0.05, 0.06, 0.10, 1.0], [0.85, 0.85, 0.9]);
+    let mut sky = emissive_mat("skyline", [0.05, 0.06, 0.10, 1.0], [1.1, 1.1, 1.15]);
     sky.png_texture = Some(skyline_texture());
     sky.emissive_png_texture = Some(skyline_texture());
     sky.alpha_mode = crate::mesh::AlphaMode::Mask;
@@ -2600,6 +3842,13 @@ fn skyline_glb() -> Vec<u8> {
 /// Every Underground model: (file name, GLB bytes). The example
 /// writes them; tests load them through the real glTF pipeline.
 pub fn underground_models() -> Vec<(&'static str, Vec<u8>)> {
+    // Cached: procedural generation (24 facade PBR sets) is
+    // the expensive part; callers get a byte clone.
+    static CACHE: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(underground_models_uncached).clone()
+}
+
+fn underground_models_uncached() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("car-hatch.glb", car_glb(0)),
         ("car-coupe.glb", car_glb(1)),
@@ -2609,10 +3858,30 @@ pub fn underground_models() -> Vec<(&'static str, Vec<u8>)> {
         ("wheel-2.glb", wheel_glb(2)),
         ("spoiler-0.glb", spoiler_glb(0)),
         ("spoiler-1.glb", spoiler_glb(1)),
-        ("building-0.glb", building_glb(0)),
-        ("building-1.glb", building_glb(1)),
-        ("building-2.glb", building_glb(2)),
-        ("building-3.glb", building_glb(3)),
+        ("building-0-0.glb", building_glb(0, 0)),
+        ("building-0-1.glb", building_glb(0, 1)),
+        ("building-0-2.glb", building_glb(0, 2)),
+        ("building-0-3.glb", building_glb(0, 3)),
+        ("building-1-0.glb", building_glb(1, 0)),
+        ("building-1-1.glb", building_glb(1, 1)),
+        ("building-1-2.glb", building_glb(1, 2)),
+        ("building-1-3.glb", building_glb(1, 3)),
+        ("building-2-0.glb", building_glb(2, 0)),
+        ("building-2-1.glb", building_glb(2, 1)),
+        ("building-2-2.glb", building_glb(2, 2)),
+        ("building-2-3.glb", building_glb(2, 3)),
+        ("building-3-0.glb", building_glb(3, 0)),
+        ("building-3-1.glb", building_glb(3, 1)),
+        ("building-3-2.glb", building_glb(3, 2)),
+        ("building-3-3.glb", building_glb(3, 3)),
+        ("building-4-0.glb", building_glb(4, 0)),
+        ("building-4-1.glb", building_glb(4, 1)),
+        ("building-4-2.glb", building_glb(4, 2)),
+        ("building-4-3.glb", building_glb(4, 3)),
+        ("building-5-0.glb", building_glb(5, 0)),
+        ("building-5-1.glb", building_glb(5, 1)),
+        ("building-5-2.glb", building_glb(5, 2)),
+        ("building-5-3.glb", building_glb(5, 3)),
         ("road.glb", road_glb()),
         ("intersection.glb", intersection_glb()),
         ("block-base.glb", block_base_glb()),
@@ -2649,7 +3918,11 @@ mod tests {
     #[test]
     fn every_model_loads_through_the_real_loader() {
         let models = underground_models();
-        assert_eq!(models.len(), 38, "29 v1 models + 9 realism props");
+        assert_eq!(
+            models.len(),
+            58,
+            "38 realism models - 4 buildings + 24 style/tier buildings"
+        );
         for (name, bytes) in models {
             let model = crate::gltf::load_model_embedded(name, &bytes)
                 .unwrap_or_else(|e| panic!("{name} loads: {e}"));
@@ -2749,19 +4022,19 @@ mod tests {
         // Facade: emissive windows + normal + MR.
         let bytes = underground_models()
             .into_iter()
-            .find(|(n, _)| *n == "building-0.glb")
+            .find(|(n, _)| *n == "building-0-2.glb")
             .unwrap()
             .1;
         let text = String::from_utf8_lossy(&bytes);
         for marker in [
-            "facade-0.png",
-            "facade-0-lit.png",
-            "facade-0-normal.png",
-            "facade-0-mr.png",
+            "facade-0-2.png",
+            "facade-0-2-lit.png",
+            "facade-0-2-normal.png",
+            "facade-0-2-mr.png",
         ] {
             assert!(text.contains(marker), "facade embeds {marker}");
         }
-        let model = crate::gltf::load_model_embedded("building-0.glb", &bytes).unwrap();
+        let model = crate::gltf::load_model_embedded("building-0-2.glb", &bytes).unwrap();
         let facade = model
             .meshes
             .iter()
@@ -2780,5 +4053,117 @@ mod tests {
                 "lit fraction {lit}/{total}"
             );
         }
+    }
+
+    #[test]
+    fn building_styles_tiers_and_window_states_vary() {
+        // Tier selection keeps instance Y-scale near 1 across
+        // the whole city height range (the old single model
+        // stretched 0.3x..1.9x and smeared every window).
+        let mut h = 11.0f32;
+        while h <= 68.0 {
+            let tier = building_tier_for_height(h);
+            let scale = h / building_authored_height(tier);
+            assert!(
+                (0.70..=1.32).contains(&scale),
+                "height {h} tier {tier} scale {scale}"
+            );
+            h += 0.5;
+        }
+        // Every style/tier facade map is distinct bytes.
+        let mut seen = std::collections::HashSet::new();
+        for style in 0..BUILDING_STYLES {
+            for tier in 0..4 {
+                let (maps, lit) = building_maps(style, tier);
+                assert!(seen.insert(maps.base.1), "facade {style}-{tier} unique");
+                assert!(seen.insert(lit.1), "lit {style}-{tier} unique");
+            }
+        }
+        // Window states: lit + dark + blinds/curtains + varied
+        // colour temperatures on every style; no single-colour
+        // uniform grid like the old facade.
+        for style in 0..BUILDING_STYLES {
+            let st = facade_style(style);
+            let states = window_states(style, 2, st.cols, 10);
+            let lit = states.iter().filter(|w| w.kind == 1).count();
+            let dark = states.iter().filter(|w| w.kind == 0).count();
+            let dressed = states
+                .iter()
+                .filter(|w| w.blind > 0.0 || w.curtain > 0.0)
+                .count();
+            let temps: std::collections::HashSet<_> = states
+                .iter()
+                .filter(|w| w.kind == 1)
+                .map(|w| w.temp)
+                .collect();
+            assert!(lit > states.len() / 6, "style {style} lit {lit}");
+            assert!(dark > states.len() / 4, "style {style} dark {dark}");
+            assert!(
+                dressed > states.len() / 5,
+                "style {style} dressed {dressed}"
+            );
+            assert!(temps.len() >= 2, "style {style} temps {}", temps.len());
+        }
+    }
+
+    #[test]
+    fn buildings_carry_depth_geometry_and_storefronts() {
+        for (style, tier) in [(0u8, 2usize), (2, 3), (5, 1), (1, 3)] {
+            let name = building_model_name(style, tier);
+            let bytes = underground_models()
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            let model = crate::gltf::load_model_embedded(&name, &bytes).unwrap();
+            // Depth geometry (cornice, bands, pilasters,
+            // awnings, sign box, AC, roof props) is far denser
+            // than the old 740-tri slab.
+            assert!(
+                model.triangle_count() > 1600,
+                "{name} tris {}",
+                model.triangle_count()
+            );
+            let size = model.bounds.size();
+            let authored = building_authored_height(tier);
+            assert!(
+                size[1] > authored && size[1] < authored + 8.0,
+                "{name} height {} vs authored {authored}",
+                size[1]
+            );
+            assert!(size[0] > 24.0 && size[0] < 27.0, "{name} width {}", size[0]);
+            for mat_name in ["facade", "trim", "awning", "sign", "spill"] {
+                assert!(
+                    model.meshes.iter().any(|m| m.material_name == mat_name),
+                    "{name} has {mat_name}"
+                );
+            }
+            let spill = model
+                .meshes
+                .iter()
+                .find(|m| m.material_name == "spill")
+                .unwrap();
+            assert_eq!(spill.alpha_mode, crate::mesh::AlphaMode::Blend);
+        }
+        // Storefront module: interior + awning + sign + spill.
+        let bytes = underground_models()
+            .into_iter()
+            .find(|(n, _)| *n == "storefront.glb")
+            .unwrap()
+            .1;
+        let model = crate::gltf::load_model_embedded("storefront.glb", &bytes).unwrap();
+        for mat_name in [
+            "storefront-interior",
+            "awning",
+            "sign",
+            "spill",
+            "entry-recess",
+        ] {
+            assert!(
+                model.meshes.iter().any(|m| m.material_name == mat_name),
+                "storefront has {mat_name}"
+            );
+        }
+        assert!(model.triangle_count() > 300, "storefront tris");
     }
 }

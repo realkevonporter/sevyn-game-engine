@@ -672,7 +672,7 @@ mod underground_tests {
             r##"{"w":800,"h":600,"quads":[],
                 "camera3d":{"eye":[0,5,9],"target":[0,1,0],"fov":62},
                 "staticScene":{"id":"city-3-3","meshes":[
-                  {"model":"/var/lib/sevyn/apps/underground/assets/models/building-0.glb",
+                  {"model":"/var/lib/sevyn/apps/underground/assets/models/building-0-2.glb",
                    "pos":[10,0,-20],"scale3":[1,1.8,1],"castShadow":false}]},
                 "useStatic":"city-3-3",
                 "meshes":[{"model":"/var/lib/sevyn/apps/underground/assets/models/car-coupe.glb",
