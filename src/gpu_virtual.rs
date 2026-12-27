@@ -25,21 +25,32 @@
 //!   engine WGSL constant) so codegen bugs fail tests, not
 //!   devices.
 //!
+//! v0.17.0: the atlas is block-compressed when the device
+//! supports it — BC3 pages transcoded on upload by
+//! `block_compression` (BC1 selectable), ASTC 4x4 pages
+//! uploaded pre-encoded from cook (no ASTC encoder in the
+//! engine yet; selection labels that fallback honestly),
+//! RGBA8 otherwise. Hi-Z is generated on GPU from the
+//! previous frame's depth buffer (`depth_pyramid_gpu`)
+//! when the caller supplies it; the CPU pyramid upload
+//! remains the labeled fallback.
+//!
 //! Honest limits: readback APIs (`*_blocking`) stall the
 //! queue and exist for tests/tools/benchmarks — the frame
 //! path encodes into the caller's command encoder and
-//! never reads back. The atlas is RGBA8 (BC/ASTC page
-//! transcode is cook-side future work). Hi-Z uses the
-//! previous frame's depth pyramid uploaded from the CPU
-//! model; generating it from the depth buffer on GPU is
-//! the next step. No adapter = honest `Err`, never a fake
-//! success. GF65 proof still owed; CI runs these passes
-//! on llvmpipe.
+//! never reads back. No adapter = honest `Err`, never a
+//! fake success. GF65 proof still owed; CI runs these
+//! passes on llvmpipe.
 
 use std::collections::HashMap;
 
 use wgpu::util::DeviceExt;
 
+use crate::block_compression::{
+    decode_bc1_image, decode_bc3_image, encode_bc1_image, encode_bc3_image, select_atlas_format,
+    validate_compressed_payload, AtlasFormat, AtlasKnobs, EncodeEffort,
+};
+use crate::depth_pyramid_gpu::{DepthPyramidKnobs, GpuDepthPyramid};
 use crate::math3::{Vec2, Vec3};
 use crate::mesh::Mat4;
 use crate::streaming_maturity::{
@@ -94,6 +105,15 @@ pub fn engine_wgsl_modules() -> Vec<(&'static str, &'static str)> {
         ),
         ("mip", crate::reflection_volumetric::MIP_SHADER),
         ("indirect_compact", INDIRECT_COMPACT_WGSL),
+        ("depth_copy", crate::depth_pyramid_gpu::DEPTH_COPY_WGSL),
+        (
+            "depth_copy_float",
+            crate::depth_pyramid_gpu::DEPTH_COPY_FLOAT_WGSL,
+        ),
+        (
+            "depth_downsample",
+            crate::depth_pyramid_gpu::DEPTH_DOWNSAMPLE_WGSL,
+        ),
     ]
 }
 
@@ -620,6 +640,14 @@ pub enum PagePayload {
     /// Encoded image (PNG/JPEG) of the inner page; decoded
     /// and resized to the inner page size on upload.
     Encoded(Vec<u8>),
+    /// Pre-encoded BC3 full page (page_size^2 texels,
+    /// border included) from cook.
+    Bc3(Vec<u8>),
+    /// Pre-encoded ASTC 4x4 full page from cook. The
+    /// engine has no ASTC encoder/decoder yet: this only
+    /// uploads into an ASTC atlas, anything else is an
+    /// honest error, never a silent drop.
+    Astc4x4(Vec<u8>),
 }
 
 /// Expand inner-page RGBA texels to a full page with
@@ -689,17 +717,88 @@ pub struct GpuResolvedSample {
 /// Physical atlas + resolve pipeline.
 pub struct VirtualTextureGpu {
     pub config: VirtualTextureConfig,
+    /// Physical atlas format actually in use.
+    pub atlas_format: AtlasFormat,
+    /// Why that format (selection/fallback label).
+    pub format_reason: &'static str,
+    /// Encode effort for BC transcode on upload.
+    pub effort: EncodeEffort,
     atlas: wgpu::Texture,
     pub atlas_view: wgpu::TextureView,
     resolve_pipeline: wgpu::ComputePipeline,
     pub uploads: u64,
     pub upload_bytes: u64,
+    /// Uploads transcoded RGBA -> BC on the way in.
+    pub transcoded_uploads: u64,
+    /// Bytes saved vs RGBA8 by compressed uploads.
+    pub compression_saved_bytes: u64,
     pub resolve_dispatches: u64,
     pub feedback_samples: u64,
 }
 
+/// wgpu format for an atlas format.
+pub fn atlas_wgpu_format(format: AtlasFormat) -> wgpu::TextureFormat {
+    match format {
+        AtlasFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+        AtlasFormat::Bc1 => wgpu::TextureFormat::Bc1RgbaUnorm,
+        AtlasFormat::Bc3 => wgpu::TextureFormat::Bc3RgbaUnorm,
+        AtlasFormat::Astc4x4 => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+    }
+}
+
 impl VirtualTextureGpu {
+    /// RGBA8 atlas (compatibility constructor).
     pub fn new(device: &wgpu::Device, config: VirtualTextureConfig) -> Self {
+        Self::new_with_format(
+            device,
+            config,
+            AtlasFormat::Rgba8,
+            "rgba8-explicit",
+            EncodeEffort::Balanced,
+        )
+    }
+
+    /// Adaptive atlas: format selected from device features
+    /// + tier knobs, fallback labeled in `format_reason`.
+    pub fn new_adaptive(
+        device: &wgpu::Device,
+        config: VirtualTextureConfig,
+        knobs: AtlasKnobs,
+        payloads_preencoded_astc: bool,
+    ) -> Self {
+        let features = device.features();
+        let selection = select_atlas_format(
+            &knobs,
+            features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            payloads_preencoded_astc,
+        );
+        Self::new_with_format(
+            device,
+            config,
+            selection.format,
+            selection.reason,
+            knobs.effort,
+        )
+    }
+
+    pub fn new_with_format(
+        device: &wgpu::Device,
+        config: VirtualTextureConfig,
+        mut format: AtlasFormat,
+        mut format_reason: &'static str,
+        effort: EncodeEffort,
+    ) -> Self {
+        // Compressed blocks need page_size multiple of 4;
+        // otherwise fall back honestly instead of failing
+        // texture creation.
+        if format.is_compressed() && config.clamped().page_size % 4 != 0 {
+            format = AtlasFormat::Rgba8;
+            format_reason = "rgba8-fallback-page-not-multiple-of-4";
+        }
         let mut config = config.clamped();
         // Cap the atlas texture at the device limit
         // (downlevel GL: 2048) by reducing slot capacity;
@@ -722,7 +821,7 @@ impl VirtualTextureGpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: atlas_wgpu_format(format),
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
@@ -743,11 +842,16 @@ impl VirtualTextureGpu {
         });
         Self {
             config,
+            atlas_format: format,
+            format_reason,
+            effort,
             atlas,
             atlas_view,
             resolve_pipeline,
             uploads: 0,
             upload_bytes: 0,
+            transcoded_uploads: 0,
+            compression_saved_bytes: 0,
             resolve_dispatches: 0,
             feedback_samples: 0,
         }
@@ -757,53 +861,111 @@ impl VirtualTextureGpu {
         self.config.atlas_edge_slots() * self.config.page_size
     }
 
-    /// Decode (if needed), border-expand and upload one
-    /// page into its atlas slot.
+    /// Decode (if needed), border-expand, transcode to
+    /// the atlas format and upload one page into its slot.
+    /// BC atlas: RGBA pages are BC-encoded here (real
+    /// transcode, counted). ASTC atlas: only pre-encoded
+    /// ASTC pages upload — no ASTC encoder exists yet and
+    /// that is an error, not a fake. RGBA8 atlas: BC3
+    /// pages decode back to RGBA; ASTC pages error (no
+    /// decoder).
     pub fn upload_page(
         &mut self,
         queue: &wgpu::Queue,
         slot: usize,
         payload: &PagePayload,
     ) -> Result<(), String> {
-        let inner = self.config.inner_page_size();
-        let inner_rgba = match payload {
-            PagePayload::RawRgba(bytes) => bytes.clone(),
-            PagePayload::Encoded(bytes) => decode_page_image(bytes, inner)?,
+        let page_size = self.config.page_size;
+        let rgba_page = |this: &Self| -> Result<Vec<u8>, String> {
+            let inner = this.config.inner_page_size();
+            let inner_rgba = match payload {
+                PagePayload::RawRgba(bytes) => bytes.clone(),
+                PagePayload::Encoded(bytes) => decode_page_image(bytes, inner)?,
+                _ => unreachable!(),
+            };
+            expand_page_border(&inner_rgba, inner, page_size, this.config.border)
         };
-        let page = expand_page_border(
-            &inner_rgba,
-            inner,
-            self.config.page_size,
-            self.config.border,
-        )?;
+        let mut transcoded = false;
+        let bytes: Vec<u8> = match (self.atlas_format, payload) {
+            (AtlasFormat::Rgba8, PagePayload::RawRgba(_))
+            | (AtlasFormat::Rgba8, PagePayload::Encoded(_)) => rgba_page(self)?,
+            (AtlasFormat::Rgba8, PagePayload::Bc3(data)) => {
+                validate_compressed_payload(AtlasFormat::Bc3, data, page_size, page_size)?;
+                decode_bc3_image(data, page_size, page_size)?
+            }
+            (AtlasFormat::Rgba8, PagePayload::Astc4x4(_)) => {
+                return Err(
+                    "astc page into rgba8 atlas: no ASTC decoder in engine yet".to_string(),
+                )
+            }
+            (AtlasFormat::Bc3, PagePayload::RawRgba(_))
+            | (AtlasFormat::Bc3, PagePayload::Encoded(_)) => {
+                transcoded = true;
+                encode_bc3_image(&rgba_page(self)?, page_size, page_size, self.effort)?
+            }
+            (AtlasFormat::Bc1, PagePayload::RawRgba(_))
+            | (AtlasFormat::Bc1, PagePayload::Encoded(_)) => {
+                transcoded = true;
+                encode_bc1_image(&rgba_page(self)?, page_size, page_size, self.effort)?
+            }
+            (AtlasFormat::Bc3, PagePayload::Bc3(data)) => {
+                validate_compressed_payload(AtlasFormat::Bc3, data, page_size, page_size)?;
+                data.clone()
+            }
+            (AtlasFormat::Bc1, PagePayload::Bc3(data)) => {
+                validate_compressed_payload(AtlasFormat::Bc3, data, page_size, page_size)?;
+                transcoded = true;
+                let rgba = decode_bc3_image(data, page_size, page_size)?;
+                encode_bc1_image(&rgba, page_size, page_size, self.effort)?
+            }
+            (AtlasFormat::Astc4x4, PagePayload::Astc4x4(data)) => {
+                validate_compressed_payload(AtlasFormat::Astc4x4, data, page_size, page_size)?;
+                data.clone()
+            }
+            (format, _) => {
+                return Err(format!(
+                    "page payload does not match {} atlas ({}); astc pages need an astc atlas, rgba/bc pages cannot enter an astc atlas without an ASTC encoder",
+                    format.label(),
+                    self.format_reason
+                ))
+            }
+        };
         let edge = self.config.atlas_edge_slots();
         let slot_x = slot as u32 % edge;
         let slot_y = slot as u32 / edge;
+        let blocks_x = page_size.div_ceil(self.atlas_format.block_width());
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
-                    x: slot_x * self.config.page_size,
-                    y: slot_y * self.config.page_size,
+                    x: slot_x * page_size,
+                    y: slot_y * page_size,
                     z: 0,
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &page,
+            &bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(self.config.page_size * 4),
-                rows_per_image: Some(self.config.page_size),
+                bytes_per_row: Some(blocks_x * self.atlas_format.bytes_per_block() as u32),
+                rows_per_image: Some(page_size.div_ceil(self.atlas_format.block_height())),
             },
             wgpu::Extent3d {
-                width: self.config.page_size,
-                height: self.config.page_size,
+                width: page_size,
+                height: page_size,
                 depth_or_array_layers: 1,
             },
         );
         self.uploads += 1;
-        self.upload_bytes += page.len() as u64;
+        self.upload_bytes += bytes.len() as u64;
+        if transcoded {
+            self.transcoded_uploads += 1;
+        }
+        let rgba_bytes = AtlasFormat::Rgba8.bytes_for(page_size, page_size);
+        if bytes.len() < rgba_bytes {
+            self.compression_saved_bytes += (rgba_bytes - bytes.len()) as u64;
+        }
         Ok(())
     }
 
@@ -815,6 +977,18 @@ impl VirtualTextureGpu {
         x: u32,
         y: u32,
     ) -> Result<[u8; 4], String> {
+        if self.atlas_format.is_compressed() {
+            // Decode the containing slot on CPU (BC only;
+            // ASTC has no decoder yet — honest error).
+            let page = self.config.page_size;
+            let edge = self.config.atlas_edge_slots();
+            let slot = ((y / page) * edge + (x / page)) as usize;
+            let rgba = self.read_atlas_page_rgba(device, queue, slot)?;
+            let lx = (x % page) as usize;
+            let ly = (y % page) as usize;
+            let i = (ly * page as usize + lx) * 4;
+            return Ok([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+        }
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sevyn-atlas-readback"),
             size: 256,
@@ -858,6 +1032,170 @@ impl VirtualTextureGpu {
         drop(data);
         staging.unmap();
         Ok(texel)
+    }
+
+    /// Read back one atlas slot decoded to RGBA
+    /// (tests/tools; stalls). Compressed slots
+    /// sample-decode on GPU (BC and ASTC).
+    pub fn read_atlas_page_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: usize,
+    ) -> Result<Vec<u8>, String> {
+        let page = self.config.page_size;
+        let edge = self.config.atlas_edge_slots();
+        let origin = wgpu::Origin3d {
+            x: (slot as u32 % edge) * page,
+            y: (slot as u32 / edge) * page,
+            z: 0,
+        };
+        if self.atlas_format.is_compressed() {
+            // Copying a compressed texture to a buffer
+            // silently yields zeros on the GL backend
+            // (measured llvmpipe); sample-decode on GPU
+            // instead — works for BC and ASTC alike, no
+            // CPU decoder needed. Tools/tests path.
+            return self.sample_atlas_page_rgba(device, queue, slot);
+        }
+        let row_bytes = page.div_ceil(self.atlas_format.block_width())
+            * self.atlas_format.bytes_per_block() as u32;
+        let rows = page.div_ceil(self.atlas_format.block_height());
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sevyn-atlas-page-readback"),
+            size: (padded_row * rows) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas,
+                mip_level: 0,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(rows),
+                },
+            },
+            wgpu::Extent3d {
+                width: page,
+                height: page,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| "atlas page readback channel closed".to_string())?
+            .map_err(|e| format!("atlas page readback map failed: {e:?}"))?;
+        let data = slice.get_mapped_range();
+        let mut packed = Vec::with_capacity((row_bytes * rows) as usize);
+        for r in 0..rows as usize {
+            let start = r * padded_row as usize;
+            packed.extend_from_slice(&data[start..start + row_bytes as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        match self.atlas_format {
+            AtlasFormat::Rgba8 => Ok(packed),
+            AtlasFormat::Bc1 => decode_bc1_image(&packed, page, page),
+            AtlasFormat::Bc3 => decode_bc3_image(&packed, page, page),
+            AtlasFormat::Astc4x4 => {
+                Err("astc atlas readback: no ASTC decoder in engine yet".to_string())
+            }
+        }
+    }
+
+    /// GPU sample-decode one atlas slot to RGBA
+    /// (compressed formats; tools/tests, stalls).
+    fn sample_atlas_page_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: usize,
+    ) -> Result<Vec<u8>, String> {
+        const SAMPLE_WGSL: &str = r#"
+struct Params { origin: vec2<u32>, page: u32, _pad: u32 }
+@group(0) @binding(0) var atlas: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: Params;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= params.page || id.y >= params.page) { return; }
+  let c = textureLoad(atlas, vec2<i32>(params.origin + id.xy), 0);
+  let q = vec4<u32>(round(clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+  out[id.y * params.page + id.x] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+}
+"#;
+        let page = self.config.page_size;
+        let edge = self.config.atlas_edge_slots();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sevyn-atlas-sample"),
+            source: wgpu::ShaderSource::Wgsl(SAMPLE_WGSL.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sevyn-atlas-sample"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let params = storage_buffer(
+            device,
+            "sevyn-atlas-sample-params",
+            &[[slot as u32 % edge * page, slot as u32 / edge * page, page, 0]],
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sevyn-atlas-sample-out"),
+            size: (page as u64) * (page as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sevyn-atlas-sample"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(page.div_ceil(8), page.div_ceil(8), 1);
+        }
+        queue.submit([encoder.finish()]);
+        let packed = readback::<u32>(device, queue, &out, (page * page) as usize)?;
+        let mut rgba = Vec::with_capacity(packed.len() * 4);
+        for v in packed {
+            rgba.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(rgba)
     }
 
     /// Encode a resolve dispatch for `samples` (uv, mip) of
@@ -1050,6 +1388,8 @@ pub struct VirtualizedKnobs {
     pub streaming: StreamingQuality,
     pub feedback_capacity: u32,
     pub hiz_enabled: bool,
+    pub atlas: AtlasKnobs,
+    pub depth_pyramid: DepthPyramidKnobs,
 }
 
 impl VirtualizedKnobs {
@@ -1087,6 +1427,8 @@ impl VirtualizedKnobs {
                 _ => 16384,
             },
             hiz_enabled: true,
+            atlas: AtlasKnobs::for_tier(tier),
+            depth_pyramid: DepthPyramidKnobs::for_tier(tier),
         }
     }
 }
@@ -1106,6 +1448,43 @@ pub struct VirtualizedStats {
     pub hlod_proxy_cells: u64,
     pub hlod_culled_cells: u64,
     pub hiz_occluded_cells: u64,
+    /// GPU depth-pyramid generations encoded.
+    pub gpu_pyramid_generations: u64,
+    /// Hi-Z source last frame: "gpu-depth",
+    /// "gpu-float-depth", "cpu-upload", or "none".
+    pub hiz_source_label: &'static str,
+    /// Atlas format label actually in use.
+    pub atlas_format_label: &'static str,
+    pub atlas_format_reason: &'static str,
+    pub transcoded_uploads: u64,
+    pub compression_saved_bytes: u64,
+}
+
+/// Previous-frame depth source for GPU Hi-Z generation.
+#[derive(Clone, Copy)]
+pub enum GpuDepthSource<'a> {
+    /// Depth32Float (or other depth format) view.
+    Depth {
+        view: &'a wgpu::TextureView,
+        width: u32,
+        height: u32,
+    },
+    /// Float view holding [0,1] depth (R16Float linear
+    /// depth normalized by caller, R32Float, ...).
+    Float {
+        view: &'a wgpu::TextureView,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl<'a> GpuDepthSource<'a> {
+    pub fn dims(&self) -> (u32, u32) {
+        match self {
+            GpuDepthSource::Depth { width, height, .. }
+            | GpuDepthSource::Float { width, height, .. } => (*width, *height),
+        }
+    }
 }
 
 /// Inputs for one virtualized frame.
@@ -1119,8 +1498,12 @@ pub struct FrameInput<'a> {
     pub hlod_cells: &'a [HlodCell],
     pub cull_distance_m: f32,
     /// Previous frame depth pyramid for Hi-Z (CPU model;
-    /// uploaded to the GPU cull when present).
+    /// used for CPU HLOD occlusion and as the labeled
+    /// upload fallback when no GPU depth is supplied).
     pub depth_pyramid: Option<&'a DepthPyramid>,
+    /// Previous frame depth texture: Hi-Z pyramid is
+    /// generated on GPU from this (preferred path).
+    pub gpu_depth: Option<GpuDepthSource<'a>>,
     /// VT samples to resolve this frame: (texture, uv, mip).
     pub vt_samples: &'a [(u32, [f32; 2], u8)],
 }
@@ -1145,6 +1528,7 @@ pub struct VirtualizedFrameGraph {
     pub upload_queue: UploadQueue,
     pub counters: StreamingCounters,
     pub stats: VirtualizedStats,
+    gpu_pyramid: Option<GpuDepthPyramid>,
     payloads: HashMap<PageId, PagePayload>,
     pending_uploads: HashMap<u64, PageId>,
     hlod_previous: HashMap<(i64, i64), CellRepresentation>,
@@ -1153,7 +1537,7 @@ pub struct VirtualizedFrameGraph {
 impl VirtualizedFrameGraph {
     pub fn new(device: &wgpu::Device, tier: u8) -> Self {
         let knobs = VirtualizedKnobs::for_tier(tier);
-        let vt_gpu = VirtualTextureGpu::new(device, knobs.vt_config);
+        let vt_gpu = VirtualTextureGpu::new_adaptive(device, knobs.vt_config, knobs.atlas, false);
         let vt_system = VirtualTextureSystem::new(vt_gpu.config);
         Self {
             cull: ClusterCullPass::new(device),
@@ -1166,6 +1550,7 @@ impl VirtualizedFrameGraph {
             upload_queue: UploadQueue::new(knobs.streaming.upload_bytes_per_frame),
             counters: StreamingCounters::default(),
             stats: VirtualizedStats::default(),
+            gpu_pyramid: None,
             payloads: HashMap::new(),
             pending_uploads: HashMap::new(),
             hlod_previous: HashMap::new(),
@@ -1312,20 +1697,68 @@ impl VirtualizedFrameGraph {
             input.dag.config.error_threshold_px * 4.0,
             clusters.len() as u32,
         );
-        let hiz_texture = if self.knobs.hiz_enabled {
-            input
-                .depth_pyramid
-                .map(|p| ClusterCullPass::upload_hiz(device, queue, p))
-        } else {
-            None
-        };
+        // Hi-Z: GPU-generated pyramid from previous-frame
+        // depth when supplied (encoded into this encoder
+        // before the cull dispatch); CPU pyramid upload is
+        // the labeled fallback.
+        let mut hiz_texture = None;
+        let mut hiz_gpu: Option<(wgpu::TextureView, u32)> = None;
+        if self.knobs.hiz_enabled {
+            if let Some(source) = input.gpu_depth {
+                let (sw, sh) = source.dims();
+                let stale = self
+                    .gpu_pyramid
+                    .as_ref()
+                    .map(|p| {
+                        p.width
+                            != sw
+                                .div_ceil(self.knobs.depth_pyramid.base_divisor.max(1))
+                                .max(1)
+                            || p.height
+                                != sh
+                                    .div_ceil(self.knobs.depth_pyramid.base_divisor.max(1))
+                                    .max(1)
+                    })
+                    .unwrap_or(true);
+                if stale {
+                    self.gpu_pyramid = Some(GpuDepthPyramid::new(
+                        device,
+                        sw,
+                        sh,
+                        self.knobs.depth_pyramid,
+                    ));
+                }
+                let pyramid = self.gpu_pyramid.as_mut().unwrap();
+                match source {
+                    GpuDepthSource::Depth { view, width, height } => {
+                        pyramid.encode_from_depth(device, encoder, view, width, height)
+                    }
+                    GpuDepthSource::Float { view, width, height } => {
+                        pyramid.encode_from_float(device, encoder, view, width, height)
+                    }
+                }
+                self.stats.gpu_pyramid_generations = pyramid.generations;
+                self.stats.hiz_source_label = pyramid.last_source_label;
+                hiz_gpu = Some((pyramid.view.clone(), pyramid.levels));
+            } else if let Some(p) = input.depth_pyramid {
+                hiz_texture = Some(ClusterCullPass::upload_hiz(device, queue, p));
+                self.stats.hiz_source_label = "cpu-upload";
+            } else {
+                self.stats.hiz_source_label = "none";
+            }
+        }
         let hiz_view = hiz_texture
             .as_ref()
             .map(|t| t.create_view(&Default::default()));
-        let hiz_arg = match (&hiz_view, input.depth_pyramid) {
-            (Some(view), Some(pyramid)) => Some((view, pyramid.levels.len() as u32)),
+        let hiz_arg = match (&hiz_gpu, &hiz_view, input.depth_pyramid) {
+            (Some((view, levels)), _, _) => Some((view, *levels)),
+            (None, Some(view), Some(pyramid)) => Some((view, pyramid.levels.len() as u32)),
             _ => None,
         };
+        self.stats.atlas_format_label = self.vt_gpu.atlas_format.label();
+        self.stats.atlas_format_reason = self.vt_gpu.format_reason;
+        self.stats.transcoded_uploads = self.vt_gpu.transcoded_uploads;
+        self.stats.compression_saved_bytes = self.vt_gpu.compression_saved_bytes;
         let cull_buffers = self
             .cull
             .encode(device, queue, encoder, &clusters, &args, params, hiz_arg);
@@ -1360,7 +1793,10 @@ impl VirtualizedFrameGraph {
     pub fn process_feedback(&mut self, packed: &[u64]) -> Vec<PageId> {
         let to_load = self.vt_system.process_feedback(packed);
         self.stats.vt_feedback_pages += to_load.len() as u64;
-        let page_bytes = (self.knobs.vt_config.page_size as usize).pow(2) * 4;
+        let page_bytes = self
+            .vt_gpu
+            .atlas_format
+            .bytes_for(self.knobs.vt_config.page_size, self.knobs.vt_config.page_size);
         let mut queued = Vec::new();
         for (rank, page) in to_load.iter().enumerate() {
             if self.payloads.contains_key(page) {
@@ -1818,6 +2254,7 @@ mod tests {
             hlod_cells: &cells,
             cull_distance_m: 500.0,
             depth_pyramid: Some(&pyramid),
+            gpu_depth: None,
             vt_samples: &[],
         };
         let Some((device, queue, _)) = device_or_skip() else {
@@ -1870,11 +2307,96 @@ mod tests {
     }
 
     #[test]
+    fn gpu_bc3_atlas_transcode_upload_readback_or_skip() {
+        let Some((device, queue, _)) = device_or_skip() else {
+            return;
+        };
+        let config = VirtualTextureConfig {
+            page_size: 64,
+            border: 4,
+            atlas_slots: 16,
+            requests_per_frame: 8,
+            mip_bias: 0.0,
+        };
+        if !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        {
+            eprintln!("SKIP bc3 atlas: no TEXTURE_COMPRESSION_BC");
+            let gpu = VirtualTextureGpu::new_adaptive(
+                &device,
+                config,
+                AtlasKnobs::for_tier(1),
+                false,
+            );
+            assert_eq!(gpu.atlas_format, AtlasFormat::Rgba8);
+            assert!(gpu.format_reason.starts_with("rgba8-fallback"));
+            return;
+        }
+        let mut gpu =
+            VirtualTextureGpu::new_adaptive(&device, config, AtlasKnobs::for_tier(1), false);
+        assert_eq!(gpu.atlas_format, AtlasFormat::Bc3);
+        assert_eq!(gpu.format_reason, "bc3-transcode");
+        let inner = config.inner_page_size();
+        let mut rgba = vec![0u8; (inner * inner * 4) as usize];
+        for y in 0..inner {
+            for x in 0..inner {
+                let i = ((y * inner + x) * 4) as usize;
+                rgba[i] = (x * 255 / inner.max(1)) as u8;
+                rgba[i + 1] = (y * 255 / inner.max(1)) as u8;
+                rgba[i + 2] = 128;
+                rgba[i + 3] = 255;
+            }
+        }
+        gpu.upload_page(&queue, 3, &PagePayload::RawRgba(rgba))
+            .unwrap();
+        assert_eq!(gpu.transcoded_uploads, 1);
+        assert_eq!(
+            gpu.upload_bytes,
+            AtlasFormat::Bc3.bytes_for(64, 64) as u64
+        );
+        assert!(gpu.compression_saved_bytes > 0);
+        let texel = gpu
+            .read_atlas_texel(&device, &queue, 3 * 64 + 32, 32)
+            .unwrap();
+        assert!(texel[2].abs_diff(128) <= 16, "bc3 centre {texel:?}");
+        assert_eq!(texel[3], 255);
+        let astc = vec![0u8; AtlasFormat::Astc4x4.bytes_for(64, 64)];
+        assert!(gpu
+            .upload_page(&queue, 0, &PagePayload::Astc4x4(astc))
+            .is_err());
+        if device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+        {
+            let mut astc_gpu = VirtualTextureGpu::new_with_format(
+                &device,
+                config,
+                AtlasFormat::Astc4x4,
+                "astc4x4-preencoded",
+                EncodeEffort::Balanced,
+            );
+            let inner_rgba = vec![9u8; (inner * inner * 4) as usize];
+            assert!(astc_gpu
+                .upload_page(&queue, 0, &PagePayload::RawRgba(inner_rgba))
+                .is_err());
+            let zeros = vec![0u8; AtlasFormat::Astc4x4.bytes_for(64, 64)];
+            astc_gpu
+                .upload_page(&queue, 0, &PagePayload::Astc4x4(zeros))
+                .unwrap();
+            assert_eq!(astc_gpu.uploads, 1);
+        }
+    }
+
+    #[test]
     fn virtualized_knobs_tiers() {
         let low = VirtualizedKnobs::for_tier(0);
         let high = VirtualizedKnobs::for_tier(2);
         assert!(low.vt_config.atlas_slots < high.vt_config.atlas_slots);
         assert!(low.feedback_capacity < high.feedback_capacity);
         assert!(low.streaming.upload_bytes_per_frame < high.streaming.upload_bytes_per_frame);
+        assert_eq!(low.depth_pyramid.base_divisor, 2);
+        assert_eq!(high.depth_pyramid.base_divisor, 1);
+        assert!(low.atlas.prefer_compressed && high.atlas.prefer_compressed);
     }
 }

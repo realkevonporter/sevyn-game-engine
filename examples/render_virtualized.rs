@@ -155,6 +155,7 @@ fn main() {
                 hlod_cells: &cells,
                 cull_distance_m: 500.0,
                 depth_pyramid: Some(&pyramid),
+                gpu_depth: None,
                 vt_samples: &[(tex, [0.001, 0.001], 0), (tex, [0.5, 0.5], 0)],
             };
             // Warm-up plan (streaming residency), then timed encodes.

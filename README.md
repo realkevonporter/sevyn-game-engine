@@ -716,3 +716,56 @@ Same v1 envelope, three session systems in the daemon
   fire only for the `(prevT, t]` window the sender declares.
 
 STATUS reports `"engineVersion":"0.16.0"`. GF65 proof owed.
+
+## v0.17.0 — GPU depth-pyramid Hi-Z + BC/ASTC atlas
+
+Built 2026-12-27 on v0.16.0 (`depth_pyramid_gpu`,
+`block_compression`, atlas/frame-graph wiring in
+`gpu_virtual`, device features in `wgpu_backend`):
+
+- **GPU depth-pyramid generation** (`depth_pyramid_gpu`):
+  previous-frame depth (Depth32Float or float linear-depth
+  view) is copied and max-downsampled on GPU into an
+  R32Float mip pyramid the cluster cull samples — replacing
+  the CPU-uploaded pyramid, which remains the labeled
+  fallback (`hiz_source_label`: `gpu-depth` /
+  `gpu-float-depth` / `cpu-upload`). Edge-inclusive max
+  under floor mip dims keeps occlusion conservative;
+  tier 0 uses a half-res base (declared precision trade).
+  Measured GL/llvmpipe findings baked in: depth
+  `textureLoad` does not translate to GLSL, so GL uses a
+  comparison-sampling binary-search variant (conservative
+  upper bound, error ≤2⁻²⁰); same-texture sampled+storage
+  mip feedback silently zeroes on GL, so downsample sources
+  stage through a scratch texture. Copy dispatch
+  max-reduces each texel's source footprint.
+- **BC/ASTC virtual-texture atlas** (`block_compression` +
+  `gpu_virtual`): real BC1/BC3 encoders (principal-axis
+  endpoints, SSE-scored candidates, least-squares refit
+  refinement per effort tier; gradient PSNR ~40 dB, noisy
+  ~35 dB measured) and decoders; adaptive atlas format
+  selection from device features with honest fallback
+  labels (`bc3-transcode`, `astc4x4-preencoded`,
+  `rgba8-fallback-astc-no-encoder`, ...). RGBA pages
+  transcode to BC3 on upload (counted, bytes saved vs
+  RGBA8); pre-encoded BC3/ASTC pages upload directly;
+  compressed readback sample-decodes on GPU (compressed
+  texture-to-buffer copy silently zeroes on GL — measured).
+  Renderer now requests BC/ASTC features when the adapter
+  offers them. No ASTC encoder/decoder in-engine yet:
+  ASTC pages must arrive pre-encoded from cook, and that
+  is labeled, never faked.
+- Frame graph: `FrameInput::gpu_depth` feeds GPU pyramid
+  generation into the same encoder before cluster cull;
+  `FrameStats` mirrors pyramid generations, Hi-Z source,
+  atlas format/reason, transcode counters. Upload-queue
+  page bytes now use the compressed page size.
+
+Honest limits: previous-frame Hi-Z semantics unchanged,
+reverse-Z unsupported, BC quality below BC7/astcenc (no
+perceptual weighting/dithering), blocking readbacks are
+tool paths. Hardware RT (RTX machine) and neural upscaler
+(GPU-hours) remain spend-gated, not faked. GF65 proof
+(Gate G0) still owed. Showcase + benchmarks:
+`cargo run --features wgpu --example render_depth_atlas
+-- out.png` (software adapter labeled).

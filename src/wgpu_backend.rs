@@ -470,6 +470,15 @@ pub struct FrameStats {
     pub virtualized_pages_uploaded: u64,
     pub virtualized_vt_feedback_pages: u64,
     pub virtualized_hiz_occluded_cells: u64,
+    /// v0.17.0: GPU depth-pyramid generations, Hi-Z source
+    /// label, VT atlas format label/reason, BC transcode
+    /// counters. Labels empty until first virtualized frame.
+    pub virtualized_gpu_pyramid_generations: u64,
+    pub virtualized_hiz_source_label: &'static str,
+    pub virtualized_atlas_format_label: &'static str,
+    pub virtualized_atlas_format_reason: &'static str,
+    pub virtualized_transcoded_uploads: u64,
+    pub virtualized_compression_saved_bytes: u64,
 }
 
 impl FrameStats {
@@ -1449,7 +1458,12 @@ impl WgpuRenderer {
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("sevyn-game-engine"),
-                required_features: wgpu::Features::empty(),
+                // Block-compression features when the adapter
+                // has them (VT atlas BC3/ASTC, v0.17.0);
+                // absence is handled by labeled RGBA8 fallback.
+                required_features: adapter.features()
+                    & (wgpu::Features::TEXTURE_COMPRESSION_BC
+                        | wgpu::Features::TEXTURE_COMPRESSION_ASTC),
                 required_limits: wgpu::Limits::downlevel_defaults(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -1951,6 +1965,12 @@ impl WgpuRenderer {
         stats.virtualized_pages_uploaded = g.pages_uploaded;
         stats.virtualized_vt_feedback_pages = g.vt_feedback_pages;
         stats.virtualized_hiz_occluded_cells = g.hiz_occluded_cells;
+        stats.virtualized_gpu_pyramid_generations = g.gpu_pyramid_generations;
+        stats.virtualized_hiz_source_label = g.hiz_source_label;
+        stats.virtualized_atlas_format_label = g.atlas_format_label;
+        stats.virtualized_atlas_format_reason = g.atlas_format_reason;
+        stats.virtualized_transcoded_uploads = g.transcoded_uploads;
+        stats.virtualized_compression_saved_bytes = g.compression_saved_bytes;
         result
     }
 
