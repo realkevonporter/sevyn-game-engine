@@ -687,3 +687,32 @@ mean knob-mirror fallback, never daemon-rendered. TS surface:
 CPU-displaced water, gradient sky dome, stateless ragdoll/cloth
 re-sim, virtual-geometry/VT residency planned-only for
 procedural meshes; GF65 proof owed (llvmpipe labeled).
+
+## World protocol maturity (v0.16.0)
+
+Same v1 envelope, three session systems in the daemon
+(`world::WorldSession`, survives across RENDER frames):
+
+- **Actor state sync** — actors may carry `id`/`seq`/`vel`;
+  stale sequences are rejected and the daemon dead-reckons
+  the last accepted state (`actorSyncAccepted/Stale`,
+  `actorsTracked` in reply stats). No id = stateless v0.15
+  actor. Daemon restart loses tracked state; clients re-sync.
+- **Streaming residency over the socket** —
+  `streaming.{focus,radius,budgetMb,cells[]}` declares cells;
+  the daemon plans residency nearest-first through the real
+  `ResidencyManager` (coverage-weighted eviction, release on
+  leaving radius, rejection = `streamingDegraded`, never
+  silently over budget). Reply: `residentCells/Bytes`,
+  `residencyEvicted/Rejected`. This is residency *planning*;
+  procedural meshes still render CPU-merged (VG/VT GPU
+  residency for them remains planned-only, labeled).
+- **Cinematic tracks over the protocol** —
+  `world.cinematic{t,prevT,duration,camera[],subtitles[],
+  events[],audio[],anim[]}` evaluates the real `Sequence`;
+  the daemon blends the cinematic camera with gameplay
+  (`blend_cameras`, seamless handoff) and replies
+  `cinematicWeight/Events/Audio/Subtitle/Anim`. Events/audio
+  fire only for the `(prevT, t]` window the sender declares.
+
+STATUS reports `"engineVersion":"0.16.0"`. GF65 proof owed.
