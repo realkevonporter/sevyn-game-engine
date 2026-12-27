@@ -818,3 +818,43 @@ Built 2026-12-27 on v0.17.0 (`ragdoll_twist`, `ragdoll`,
 STATUS reports `"engineVersion":"0.18.0"`. Proof:
 `cargo run --features wgpu --example render_vehicle_actor
 -- out.png` (software adapter labeled). GF65 proof owed.
+
+## v0.19.0 — daemon socket ownership + renderer crash marker
+
+Built 2026-12-27 on v0.18.0 (`sevyn-gamed`, `ts/engine.ts`) from
+the GF65 dark-games diagnosis — three faults that together left
+games dark with no usable HUD detail:
+
+- **Socket ownership probe** (`sevyn-gamed`): startup no longer
+  unconditionally unlinks the socket and binds. It probes the
+  existing socket by connecting: a live daemon means this is a
+  duplicate spawn — log already-running and exit 0 without
+  unlinking. Only a refused (stale) socket file is removed, and
+  only the exact file that was probed (dev+inode rechecked), so
+  a racing bind is never stolen either. Previously a duplicate
+  spawn stole the socket from the supervisor's daemon, and if
+  the duplicate then died in renderer creation the original was
+  alive but unreachable and never respawned.
+- **Renderer crash marker** (`sevyn-gamed`): the adapter probe
+  runs in a child, but the in-process `WgpuRenderer::new` after
+  it can still segfault/abort (release is panic=abort). A marker
+  file (`sevyn-gamed-renderer-creating` next to the socket,
+  `/run/sevyn-gamed-renderer-creating` by default;
+  `SEVYN_GAMED_RENDERER_MARKER` overrides) is written immediately
+  before in-process creation, recording hardware/software, and
+  cleared on success or clean failure. A marker left behind
+  means creation crashed the daemon: the next start forces the
+  labeled software-GL path instead of crashing on hardware
+  again. If even software creation crashed, the daemon stays up
+  reporting no-adapter with that reason instead of crash-looping
+  (marker kept; clear it or reboot — `/run` is tmpfs — to retry).
+- **HUD errno detail** (`ts/engine.ts`): `surfaceLabel` no longer
+  discards `reply.error` for `game-unavailable`; the host's errno
+  detail (refused vs missing vs timeout) reaches the HUD.
+
+STATUS reports `"engineVersion":"0.19.0"` (including the
+no-adapter reply, which previously omitted it). Proof: unit
+tests for the bind-probe and marker logic in `sevyn-gamed`, plus
+CI daemon steps (pre-seeded crash marker cleared after clean
+creation; duplicate spawn exits 0 and the live daemon still
+answers PING). GF65 proof owed.
