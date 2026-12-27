@@ -16,16 +16,29 @@
 //! ([`ReferenceCounts::from_model`]) so a cook can gate on
 //! "the FBX/USD import lost triangles vs the glTF export".
 //!
+//! Hierarchy + blend shapes (v0.14.0): FBX Connections
+//! (OO/OP) are reconstructed into [`ImportedNode`] trees
+//! with Lcl translation/rotation/scaling, geometry->
+//! model attachment, and BlendShape -> BlendShapeChannel
+//! -> Shape deformer chains extracted as position/normal
+//! deltas against the base mesh; USDA prim trees become
+//! the same node shape (xformOp translate/rotate/scale)
+//! and BlendShape prims (offsets/normalOffsets/
+//! pointIndices) extract likewise. `to_draw_meshes`
+//! carries blend shapes as morph targets and the carrying
+//! node index.
+//!
 //! Honest limits, named in every report: no NURBS/patch or
 //! subdivision surfaces (base cage imported, scheme named),
-//! no blend-shape channel extraction, materials are names
-//! only (no shader graph), FBX connections/hierarchy are
-//! counted but not reconstructed (meshes are object-space),
-//! USDA binary USDC/crate is rejected by name, transforms
-//! (xformOp) are extracted as sample tracks but not baked
-//! into points unless they are point timeSamples. No
-//! Autodesk SDK, no Pixar USD library, no licensed code —
-//! parsers written from the format shapes.
+//! materials are names only (no shader graph), binary
+//! USDC/crate is rejected by name (the crate format needs
+//! its spec + a real-file corpus to implement honestly —
+//! not faked here), FBX animation channel-to-node binding
+//! and USD composition (references/variants) are not
+//! reconstructed, transforms are carried on nodes but not
+//! baked into points. No Autodesk SDK, no Pixar USD
+//! library, no licensed code — parsers written from the
+//! format shapes.
 
 use crate::mesh::{AlphaMode, DrawMesh, MeshVertex, Model};
 
@@ -385,9 +398,61 @@ pub struct SampleTrack {
     pub values: Vec<Vec<f64>>,
 }
 
+/// One node of the reconstructed scene hierarchy (FBX
+/// Model / USD prim). Transforms are local (parent space);
+/// rotation is Euler degrees XYZ as authored (FBX Lcl
+/// Rotation / USD xformOp:rotateXYZ).
+#[derive(Clone, Debug)]
+pub struct ImportedNode {
+    pub name: String,
+    pub kind: String,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub translation: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub scale: [f64; 3],
+    /// Index into `ImportedScene::meshes` when this node
+    /// carries geometry.
+    pub mesh: Option<usize>,
+}
+
+impl Default for ImportedNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: String::new(),
+            parent: None,
+            children: Vec::new(),
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            mesh: None,
+        }
+    }
+}
+
+/// One blend-shape channel: sparse position/normal deltas
+/// against the base mesh vertices named by `indices`.
+#[derive(Clone, Debug, Default)]
+pub struct BlendShape {
+    pub name: String,
+    /// Index into `ImportedScene::meshes` (None when the
+    /// target mesh could not be resolved — named in the
+    /// report, deltas still carried).
+    pub mesh: Option<usize>,
+    pub indices: Vec<u32>,
+    pub position_deltas: Vec<[f32; 3]>,
+    pub normal_deltas: Vec<[f32; 3]>,
+    /// Authored channel weight in [0, 1] (FBX DeformPercent
+    /// / 100; USD default 0).
+    pub weight: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ImportedScene {
     pub meshes: Vec<ImportedMesh>,
+    pub nodes: Vec<ImportedNode>,
+    pub blend_shapes: Vec<BlendShape>,
     pub skin_clusters: Vec<SkinCluster>,
     pub anim_curves: Vec<AnimCurve>,
     pub sample_tracks: Vec<SampleTrack>,
@@ -478,6 +543,32 @@ impl ImportedScene {
                     mesh.name
                 ));
             }
+            // Blend shapes targeting this mesh become morph
+            // targets (full-length delta arrays).
+            let mesh_index = out.len();
+            let mut morph_targets = Vec::new();
+            for shape in self.blend_shapes.iter().filter(|b| b.mesh == Some(mesh_index)) {
+                let mut pos_deltas = vec![[0.0f32; 3]; mesh.positions.len()];
+                let mut normal_deltas = vec![[0.0f32; 3]; mesh.positions.len()];
+                for (k, &vi) in shape.indices.iter().enumerate() {
+                    if let Some(slot) = pos_deltas.get_mut(vi as usize) {
+                        *slot = shape.position_deltas.get(k).copied().unwrap_or([0.0; 3]);
+                    }
+                    if let Some(slot) = normal_deltas.get_mut(vi as usize) {
+                        *slot = shape.normal_deltas.get(k).copied().unwrap_or([0.0; 3]);
+                    }
+                }
+                morph_targets.push(crate::mesh::MorphTarget {
+                    name: shape.name.clone(),
+                    pos_deltas,
+                    normal_deltas,
+                });
+            }
+            let node = self
+                .nodes
+                .iter()
+                .position(|n| n.mesh == Some(mesh_index))
+                .unwrap_or(0);
             out.push(DrawMesh {
                 name: mesh.name.clone(),
                 vertices,
@@ -499,8 +590,8 @@ impl ImportedScene {
                 joints,
                 joint_weights,
                 skin: None,
-                morph_targets: Vec::new(),
-                node: 0,
+                morph_targets,
+                node,
                 dynamic: false,
             });
         }
@@ -611,6 +702,29 @@ fn apply_options(scene: &mut ImportedScene, options: ImportOptions, unit_to_metr
             for n in mesh.normals.iter_mut() {
                 n[2] = -n[2];
             }
+        }
+    }
+    for shape in scene.blend_shapes.iter_mut() {
+        for d in shape.position_deltas.iter_mut() {
+            d[0] *= scale;
+            d[1] *= scale;
+            d[2] *= scale;
+            if options.flip_z {
+                d[2] = -d[2];
+            }
+        }
+        if options.flip_z {
+            for d in shape.normal_deltas.iter_mut() {
+                d[2] = -d[2];
+            }
+        }
+    }
+    for node in scene.nodes.iter_mut() {
+        for c in node.translation.iter_mut() {
+            *c *= scale as f64;
+        }
+        if options.flip_z {
+            node.translation[2] = -node.translation[2];
         }
     }
     scene.report.entry(
@@ -1484,6 +1598,43 @@ fn fbx_global_property(root: &FbxNode, wanted: &str) -> Option<f64> {
     root.children.iter().find_map(|c| walk(c, wanted))
 }
 
+fn fbx_obj_id(obj: &FbxNode) -> Option<i64> {
+    obj.properties.first().and_then(|p| p.as_f64()).map(|v| v as i64)
+}
+
+/// Properties70 `P: "Name", type, label, flags, v...`
+/// numeric values for `wanted` on one object.
+fn fbx_property_values(obj: &FbxNode, wanted: &str) -> Option<Vec<f64>> {
+    let props = obj.child("Properties70")?;
+    for p in &props.children {
+        if p.name == "P" && p.properties.first().and_then(|x| x.as_str()) == Some(wanted) {
+            return Some(
+                p.properties[4.min(p.properties.len())..]
+                    .iter()
+                    .filter_map(|x| x.as_f64())
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+fn fbx_property_vec3(obj: &FbxNode, wanted: &str, default: [f64; 3]) -> [f64; 3] {
+    match fbx_property_values(obj, wanted) {
+        Some(v) if v.len() >= 3 => [v[0], v[1], v[2]],
+        _ => default,
+    }
+}
+
+/// Raw FBX Shape geometry (blend-shape target): absolute
+/// vertices for the indexed base-mesh vertices.
+struct FbxShapeData {
+    name: String,
+    indices: Vec<u32>,
+    vertices: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+}
+
 fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> ImportedScene {
     let mut scene = ImportedScene::default();
     scene.report.format = format.to_string();
@@ -1500,19 +1651,6 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
         );
     }
     scene.report.unit_scale = fbx_global_property(root, "UnitScaleFactor");
-    if let Some(connections) = root.child("Connections") {
-        let count = connections
-            .children
-            .iter()
-            .filter(|c| c.name == "C")
-            .count();
-        scene.report.entry(
-            "Connections",
-            count,
-            FeatureOutcome::Dropped,
-            "object hierarchy/attachments counted, not reconstructed; meshes are object-space",
-        );
-    }
     let Some(objects) = root.child("Objects") else {
         scene
             .report
@@ -1521,7 +1659,16 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
         finalize_report(&mut scene);
         return scene;
     };
+    use std::collections::HashMap;
+    let mut id_to_node: HashMap<i64, usize> = HashMap::new();
+    let mut id_to_mesh: HashMap<i64, usize> = HashMap::new();
+    let mut id_to_shape: HashMap<i64, FbxShapeData> = HashMap::new();
+    // BlendShape deformer ids and BlendShapeChannel
+    // (id, name, weight) awaiting connection resolution.
+    let mut blend_deformers: Vec<i64> = Vec::new();
+    let mut blend_channels: Vec<(i64, String, f32)> = Vec::new();
     for obj in &objects.children {
+        let obj_id = fbx_obj_id(obj);
         let class = obj
             .properties
             .get(2)
@@ -1536,7 +1683,45 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
             .to_string();
         match obj.name.as_str() {
             "Geometry" => {
-                if class == "Mesh" || obj.child("Vertices").is_some() {
+                if class == "Shape" {
+                    // Blend-shape target geometry: absolute
+                    // vertices + indexes into the base mesh.
+                    let vertices = obj
+                        .child("Vertices")
+                        .and_then(|n| n.properties.first())
+                        .and_then(|p| p.to_floats())
+                        .map(|a| chunks3_f32(&a))
+                        .unwrap_or_default();
+                    let indices = obj
+                        .child("Indexes")
+                        .and_then(|n| n.properties.first())
+                        .and_then(|p| p.to_ints())
+                        .map(|a| a.iter().map(|&i| i.max(0) as u32).collect())
+                        .unwrap_or_default();
+                    let normals = obj
+                        .child("Normals")
+                        .and_then(|n| n.properties.first())
+                        .and_then(|p| p.to_floats())
+                        .map(|a| chunks3_f32(&a))
+                        .unwrap_or_default();
+                    if let Some(id) = obj_id {
+                        id_to_shape.insert(
+                            id,
+                            FbxShapeData {
+                                name: obj_name.clone(),
+                                indices,
+                                vertices,
+                                normals,
+                            },
+                        );
+                    }
+                    scene.report.entry(
+                        "blend-shape geometry",
+                        1,
+                        FeatureOutcome::Mapped,
+                        "shape vertices/indexes; deltas resolved via Connections",
+                    );
+                } else if class == "Mesh" || obj.child("Vertices").is_some() {
                     match extract_fbx_geometry(obj, &mut scene.report) {
                         Some(mesh) => {
                             scene.report.entry(
@@ -1545,6 +1730,9 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
                                 FeatureOutcome::Mapped,
                                 "positions, fan-triangulated polygons, normals, UVs",
                             );
+                            if let Some(id) = obj_id {
+                                id_to_mesh.insert(id, scene.meshes.len());
+                            }
                             scene.meshes.push(mesh);
                         }
                         None => scene
@@ -1600,13 +1788,36 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
                     });
                 }
                 "Skin" => {}
+                "BlendShape" => {
+                    if let Some(id) = obj_id {
+                        blend_deformers.push(id);
+                    }
+                }
                 other => scene.report.entry(
                     &format!("Deformer::{other}"),
                     1,
                     FeatureOutcome::Dropped,
-                    "blend-shape/other deformer not imported",
+                    "deformer type outside the import subset",
                 ),
             },
+            "SubDeformer" => {
+                if class == "BlendShapeChannel" {
+                    let weight = fbx_property_values(obj, "DeformPercent")
+                        .and_then(|v| v.first().copied())
+                        .map(|v| (v / 100.0) as f32)
+                        .unwrap_or(0.0);
+                    if let Some(id) = obj_id {
+                        blend_channels.push((id, obj_name.clone(), weight));
+                    }
+                } else {
+                    scene.report.entry(
+                        &format!("SubDeformer::{class}"),
+                        1,
+                        FeatureOutcome::Dropped,
+                        "sub-deformer type outside the import subset",
+                    );
+                }
+            }
             "AnimationCurve" => {
                 let key_times = obj
                     .child("KeyTime")
@@ -1634,8 +1845,22 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
             "Model" => {
                 scene.report.models += 1;
                 if class == "LimbNode" || class == "Root" {
-                    scene.joints.push(obj_name);
+                    scene.joints.push(obj_name.clone());
                 }
+                let node = ImportedNode {
+                    name: obj_name.clone(),
+                    kind: class.clone(),
+                    parent: None,
+                    children: Vec::new(),
+                    translation: fbx_property_vec3(obj, "Lcl Translation", [0.0; 3]),
+                    rotation_deg: fbx_property_vec3(obj, "Lcl Rotation", [0.0; 3]),
+                    scale: fbx_property_vec3(obj, "Lcl Scaling", [1.0; 3]),
+                    mesh: None,
+                };
+                if let Some(id) = obj_id {
+                    id_to_node.insert(id, scene.nodes.len());
+                }
+                scene.nodes.push(node);
             }
             "Material" => {
                 scene.report.materials.push(obj_name);
@@ -1674,6 +1899,130 @@ fn import_fbx_scene(root: &FbxNode, format: &str, version: Option<u32>) -> Impor
             }
         }
     }
+    // ---- Connections: hierarchy + attachments + blend chain
+    let mut oo_count = 0usize;
+    let mut op_count = 0usize;
+    // child id -> parent id (OO), for deformer chains.
+    let mut parent_of: HashMap<i64, i64> = HashMap::new();
+    if let Some(connections) = root.child("Connections") {
+        for c in connections.children.iter().filter(|c| c.name == "C") {
+            let kind = c.properties.first().and_then(|p| p.as_str()).unwrap_or("");
+            let child_id = c.properties.get(1).and_then(|p| p.as_f64()).map(|v| v as i64);
+            let parent_id = c.properties.get(2).and_then(|p| p.as_f64()).map(|v| v as i64);
+            let (Some(child_id), Some(parent_id)) = (child_id, parent_id) else {
+                continue;
+            };
+            match kind {
+                "OO" => {
+                    oo_count += 1;
+                    parent_of.insert(child_id, parent_id);
+                    if let (Some(&child_node), Some(&parent_node)) =
+                        (id_to_node.get(&child_id), id_to_node.get(&parent_id))
+                    {
+                        scene.nodes[child_node].parent = Some(parent_node);
+                        scene.nodes[parent_node].children.push(child_node);
+                    } else if let (Some(&mesh_idx), Some(&parent_node)) =
+                        (id_to_mesh.get(&child_id), id_to_node.get(&parent_id))
+                    {
+                        scene.nodes[parent_node].mesh = Some(mesh_idx);
+                    }
+                    // parent_id 0 = scene root: node stays root.
+                }
+                "OP" => {
+                    op_count += 1;
+                    parent_of.entry(child_id).or_insert(parent_id);
+                }
+                _ => {}
+            }
+        }
+    }
+    if oo_count > 0 {
+        scene.report.entry(
+            "Connections/hierarchy",
+            oo_count,
+            FeatureOutcome::Mapped,
+            "OO connections reconstructed into node tree + geometry attachment",
+        );
+    }
+    if op_count > 0 {
+        scene.report.entry(
+            "Connections/property",
+            op_count,
+            FeatureOutcome::Approximated,
+            "OP property connections recorded for deformer chains; animation channel binding not reconstructed",
+        );
+    }
+    // Blend-shape chain: Shape -> Channel -> BlendShape
+    // deformer -> Geometry (target mesh).
+    for (channel_id, channel_name, weight) in &blend_channels {
+        let deformer_id = parent_of.get(channel_id).copied();
+        let geometry_id = deformer_id.and_then(|d| parent_of.get(&d).copied());
+        let mesh_idx = geometry_id.and_then(|g| id_to_mesh.get(&g).copied());
+        // Shape geometry connected to this channel.
+        let shape = id_to_shape
+            .iter()
+            .find(|(shape_id, _)| parent_of.get(shape_id) == Some(channel_id))
+            .map(|(_, data)| data);
+        match shape {
+            Some(data) => {
+                let base = mesh_idx.and_then(|mi| scene.meshes.get(mi));
+                let mut position_deltas = Vec::with_capacity(data.indices.len());
+                let mut normal_deltas = Vec::new();
+                for (k, &vi) in data.indices.iter().enumerate() {
+                    let target = data.vertices.get(k).copied().unwrap_or([0.0; 3]);
+                    let origin = base
+                        .and_then(|m| m.positions.get(vi as usize))
+                        .copied()
+                        .unwrap_or([0.0; 3]);
+                    position_deltas.push([
+                        target[0] - origin[0],
+                        target[1] - origin[1],
+                        target[2] - origin[2],
+                    ]);
+                    if !data.normals.is_empty() {
+                        let tn = data.normals.get(k).copied().unwrap_or([0.0; 3]);
+                        let on = base
+                            .and_then(|m| m.normals.get(vi as usize))
+                            .copied()
+                            .unwrap_or([0.0; 3]);
+                        normal_deltas.push([tn[0] - on[0], tn[1] - on[1], tn[2] - on[2]]);
+                    }
+                }
+                if mesh_idx.is_none() {
+                    scene.report.warnings.push(format!(
+                        "blend shape {channel_name}: target mesh unresolved via Connections; deltas carried unattached"
+                    ));
+                }
+                scene.report.entry(
+                    "blend shape channel",
+                    1,
+                    FeatureOutcome::Mapped,
+                    "position/normal deltas against base mesh, channel weight",
+                );
+                scene.blend_shapes.push(BlendShape {
+                    name: if channel_name.is_empty() {
+                        data.name.clone()
+                    } else {
+                        channel_name.clone()
+                    },
+                    mesh: mesh_idx,
+                    indices: data.indices.clone(),
+                    position_deltas,
+                    normal_deltas,
+                    weight: *weight,
+                });
+            }
+            None => {
+                scene.report.entry(
+                    "blend shape channel",
+                    1,
+                    FeatureOutcome::Dropped,
+                    "channel without connected Shape geometry",
+                );
+            }
+        }
+    }
+    let _ = blend_deformers;
     scene.report.joints = scene.joints.len();
     finalize_report(&mut scene);
     scene
@@ -1916,7 +2265,35 @@ fn usd_attr<'a>(prim: &'a UsdPrim, name: &str) -> Option<&'a (String, Vec<f64>, 
     prim.attrs.iter().find(|a| a.0 == name)
 }
 
-fn convert_usd_prim(prim: &UsdPrim, scene: &mut ImportedScene) {
+fn convert_usd_prim(
+    prim: &UsdPrim,
+    scene: &mut ImportedScene,
+    parent: Option<usize>,
+    ancestor_mesh: Option<usize>,
+) {
+    // Every prim becomes a hierarchy node (xformOp local
+    // transform carried, not baked).
+    let vec3_attr = |name: &str, default: [f64; 3]| -> [f64; 3] {
+        match usd_attr(prim, name) {
+            Some(a) if a.1.len() >= 3 => [a.1[0], a.1[1], a.1[2]],
+            _ => default,
+        }
+    };
+    let node_index = scene.nodes.len();
+    scene.nodes.push(ImportedNode {
+        name: prim.name.clone(),
+        kind: prim.type_name.clone(),
+        parent,
+        children: Vec::new(),
+        translation: vec3_attr("xformOp:translate", [0.0; 3]),
+        rotation_deg: vec3_attr("xformOp:rotateXYZ", [0.0; 3]),
+        scale: vec3_attr("xformOp:scale", [1.0; 3]),
+        mesh: None,
+    });
+    if let Some(parent_idx) = parent {
+        scene.nodes[parent_idx].children.push(node_index);
+    }
+    let mut child_ancestor_mesh = ancestor_mesh;
     scene.report.models += 1;
     // Sample tracks for every prim (xformOp animation etc.).
     for (attr_name, samples) in &prim.time_samples {
@@ -2053,7 +2430,60 @@ fn convert_usd_prim(prim: &UsdPrim, scene: &mut ImportedScene) {
                 FeatureOutcome::Mapped,
                 "points, fan-triangulated faces, normals, primvars:st",
             );
+            scene.nodes[node_index].mesh = Some(scene.meshes.len());
+            child_ancestor_mesh = Some(scene.meshes.len());
             scene.meshes.push(mesh);
+        }
+        "BlendShape" => {
+            let offsets = usd_attr(prim, "offsets")
+                .map(|a| chunks3_f32(&a.1))
+                .unwrap_or_default();
+            let normal_offsets = usd_attr(prim, "normalOffsets")
+                .map(|a| chunks3_f32(&a.1))
+                .unwrap_or_default();
+            let indices: Vec<u32> = usd_attr(prim, "pointIndices")
+                .map(|a| a.1.iter().map(|&n| n.max(0.0) as u32).collect())
+                .unwrap_or_else(|| (0..offsets.len() as u32).collect());
+            let mesh_idx = ancestor_mesh.or_else(|| {
+                if scene.meshes.is_empty() {
+                    None
+                } else {
+                    Some(scene.meshes.len() - 1)
+                }
+            });
+            if mesh_idx.is_none() {
+                scene.report.warnings.push(format!(
+                    "blend shape {}: no target mesh found; deltas carried unattached",
+                    prim.name
+                ));
+            }
+            scene.report.entry(
+                "blend shape prim",
+                1,
+                FeatureOutcome::Mapped,
+                "offsets/normalOffsets/pointIndices extracted as deltas",
+            );
+            scene.blend_shapes.push(BlendShape {
+                name: prim.name.clone(),
+                mesh: mesh_idx,
+                indices,
+                position_deltas: offsets,
+                normal_deltas: normal_offsets,
+                weight: 0.0,
+            });
+        }
+        "SkelAnimation" => {
+            if let Some(a) = usd_attr(prim, "blendShapeWeights") {
+                for (shape, w) in scene.blend_shapes.iter_mut().zip(a.1.iter()) {
+                    shape.weight = *w as f32;
+                }
+                scene.report.entry(
+                    "blend shape weights",
+                    a.1.len(),
+                    FeatureOutcome::Approximated,
+                    "weights applied to blend shapes in declaration order; joint animation not reconstructed",
+                );
+            }
         }
         "Skeleton" => {
             if let Some(a) = usd_attr(prim, "joints") {
@@ -2097,7 +2527,7 @@ fn convert_usd_prim(prim: &UsdPrim, scene: &mut ImportedScene) {
         }
     }
     for child in &prim.children {
-        convert_usd_prim(child, scene);
+        convert_usd_prim(child, scene, Some(node_index), child_ancestor_mesh);
     }
 }
 
@@ -2131,7 +2561,7 @@ pub fn import_usda(text: &str, options: ImportOptions) -> Result<ImportedScene, 
     let mut root = UsdPrim::default();
     parser.parse_body(&mut root);
     for child in &root.children {
-        convert_usd_prim(child, &mut scene);
+        convert_usd_prim(child, &mut scene, None, None);
     }
     if scene.meshes.is_empty() && scene.joints.is_empty() {
         scene
@@ -2232,7 +2662,8 @@ Connections:  {
         assert_eq!(scene.report.joints, 1);
         assert_eq!(scene.report.materials.len(), 1);
         assert_eq!(scene.report.textures.len(), 1);
-        // Declared loss: Camera + Connections named as dropped.
+        // Declared loss: Camera named as dropped; hierarchy
+        // is reconstructed now (v0.14.0), not dropped.
         let dropped: Vec<&str> = scene
             .report
             .dropped()
@@ -2240,7 +2671,11 @@ Connections:  {
             .map(|e| e.feature.as_str())
             .collect();
         assert!(dropped.contains(&"Camera"), "{dropped:?}");
-        assert!(dropped.contains(&"Connections"), "{dropped:?}");
+        assert!(!dropped.contains(&"Connections"), "{dropped:?}");
+        // Model::Cube node carries the mesh; Hip is a node too.
+        assert_eq!(scene.nodes.len(), 2);
+        let cube = scene.nodes.iter().find(|n| n.name.contains("Cube")).unwrap();
+        assert_eq!(cube.mesh, Some(0));
         assert!(!scene.report.is_lossless());
         let text = scene.report.to_text();
         assert!(text.contains("dropped"));
@@ -2641,5 +3076,135 @@ def SkelRoot "Root"
         }
         assert!(import_fbx(b"not an fbx at all", ImportOptions::default()).is_err());
         assert!(import_fbx(b"", ImportOptions::default()).is_err());
+    }
+
+    const FBX_HIERARCHY_BLEND: &str = r#"
+FBXHeaderExtension:  {
+    FBXVersion: 7400
+}
+Objects:  {
+    Geometry: 100, "Geometry::Face", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0, 1,0,0, 1,1,0, 0,1,0
+        }
+        PolygonVertexIndex: *5 {
+            a: 0,1,2,-4
+        }
+    }
+    Geometry: 110, "Geometry::SmileShape", "Shape" {
+        Vertices: *6 {
+            a: 0.1,0.2,0, 0.9,0.2,0
+        }
+        Indexes: *2 {
+            a: 0,1
+        }
+        Normals: *6 {
+            a: 0,0,1, 0,0,1
+        }
+    }
+    Model: 200, "Model::Root", "Null" {
+        Properties70:  {
+            P: "Lcl Translation", "Lcl Translation", "", "A",10,20,30
+        }
+    }
+    Model: 201, "Model::Face", "Mesh" {
+        Properties70:  {
+            P: "Lcl Translation", "Lcl Translation", "", "A",1,2,3
+            P: "Lcl Rotation", "Lcl Rotation", "", "A",0,45,0
+            P: "Lcl Scaling", "Lcl Scaling", "", "A",2,2,2
+        }
+    }
+    Deformer: 300, "Deformer::Blend", "BlendShape" {
+    }
+    SubDeformer: 310, "SubDeformer::Smile", "BlendShapeChannel" {
+        Properties70:  {
+            P: "DeformPercent", "double", "Number", "",50
+        }
+    }
+}
+Connections:  {
+    C: "OO",200,0
+    C: "OO",201,200
+    C: "OO",100,201
+    C: "OO",300,100
+    C: "OO",310,300
+    C: "OO",110,310
+}
+"#;
+
+    #[test]
+    fn fbx_hierarchy_and_blend_shape_reconstructed() {
+        let scene = import_fbx(FBX_HIERARCHY_BLEND.as_bytes(), ImportOptions::default()).unwrap();
+        assert_eq!(scene.meshes.len(), 1, "shape geometry is not a mesh");
+        assert_eq!(scene.nodes.len(), 2);
+        let root = &scene.nodes[0];
+        let face = &scene.nodes[1];
+        assert_eq!(root.translation, [10.0, 20.0, 30.0]);
+        assert_eq!(face.parent, Some(0));
+        assert_eq!(root.children, vec![1]);
+        assert_eq!(face.translation, [1.0, 2.0, 3.0]);
+        assert_eq!(face.rotation_deg, [0.0, 45.0, 0.0]);
+        assert_eq!(face.scale, [2.0, 2.0, 2.0]);
+        assert_eq!(face.mesh, Some(0));
+        // Blend shape: deltas vs base vertices 0 and 1.
+        assert_eq!(scene.blend_shapes.len(), 1);
+        let shape = &scene.blend_shapes[0];
+        assert_eq!(shape.mesh, Some(0));
+        assert_eq!(shape.indices, vec![0, 1]);
+        assert!((shape.weight - 0.5).abs() < 1e-6);
+        assert!((shape.position_deltas[0][0] - 0.1).abs() < 1e-6);
+        assert!((shape.position_deltas[0][1] - 0.2).abs() < 1e-6);
+        assert!((shape.position_deltas[1][0] + 0.1).abs() < 1e-6);
+        // Draw meshes carry morph target + node index.
+        let (draw, _warnings) = scene.to_draw_meshes();
+        assert_eq!(draw[0].node, 1);
+        assert_eq!(draw[0].morph_targets.len(), 1);
+        assert_eq!(draw[0].morph_targets[0].pos_deltas.len(), 4);
+        assert!((draw[0].morph_targets[0].pos_deltas[1][1] - 0.2).abs() < 1e-6);
+        assert_eq!(draw[0].morph_targets[0].pos_deltas[2], [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn usda_hierarchy_and_blend_shape_extracted() {
+        let usda = r#"#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+def Xform "Root"
+{
+    double3 xformOp:translate = (1, 2, 3)
+    def Mesh "Face"
+    {
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        def BlendShape "Smile"
+        {
+            vector3f[] offsets = [(0.1, 0.2, 0), (-0.1, 0.2, 0)]
+            int[] pointIndices = [0, 1]
+        }
+    }
+    def SkelAnimation "Anim"
+    {
+        float[] blendShapeWeights = [0.75]
+    }
+}
+"#;
+        let scene = import_usda(usda, ImportOptions::default()).unwrap();
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.nodes.len(), 4);
+        assert_eq!(scene.nodes[0].translation, [1.0, 2.0, 3.0]);
+        let face = scene.nodes.iter().find(|n| n.name == "Face").unwrap();
+        assert_eq!(face.parent, Some(0));
+        assert_eq!(face.mesh, Some(0));
+        assert_eq!(scene.blend_shapes.len(), 1);
+        let shape = &scene.blend_shapes[0];
+        assert_eq!(shape.mesh, Some(0));
+        assert_eq!(shape.indices, vec![0, 1]);
+        assert!((shape.position_deltas[0][1] - 0.2).abs() < 1e-6);
+        assert!((shape.weight - 0.75).abs() < 1e-6);
+        let (draw, _) = scene.to_draw_meshes();
+        assert_eq!(draw[0].morph_targets.len(), 1);
     }
 }

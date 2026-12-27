@@ -600,3 +600,71 @@ GPU-hours — neither is faked here). CPU proof render:
 `cargo run --release --example render_world` (terrain raycast +
 Gerstner water + sky; not GF65/wgpu proof — device fps remains
 Gate G0).
+
+## v0.14.0 — GPU virtualized frame graph + limit closures
+
+Built 2026-12-27 on v0.13.0 (455 core / 489 wgpu-feature
+tests passing, up from 439/465; `gpu_virtual` + closures in
+`character`, `ragdoll`, `cloth`, `virtual_geometry`,
+`virtual_texture`, `import_fidelity`):
+
+- **GPU wiring** (`gpu_virtual`, wgpu feature): virtual-geometry
+  cluster cull compute dispatch (frustum + screen-error + Hi-Z
+  max-depth pyramid sampling) with indirect-args compaction;
+  virtual-texture resolve compute dispatch (page-table storage
+  buffer, ancestor fallback, packed feedback) with page
+  decode (PNG/JPEG/raw) + border expansion + atlas upload and
+  atlas texel readback; `VirtualizedFrameGraph` consuming the
+  CPU policy layers (LOD cut, streaming residency admission,
+  HLOD representation with hysteresis, Hi-Z cell occlusion,
+  feedback → prioritized upload queue → resident) and encoding
+  cull + VT resolve into a caller encoder.
+  `WgpuRenderer::encode_virtualized_frame` lazily creates the
+  graph at the adaptive seed tier and mirrors counters into
+  `FrameStats`; the `render_ops` hot path is unchanged.
+  Shaders stay within downlevel limits (4 storage buffers per
+  stage; atlas capped by `max_texture_dimension_2d`).
+- **Naga validation harness**: every engine WGSL module
+  (cluster cull, virtual texture, cluster assign, probe GI,
+  skinning, SSR, volumetric + composite, mip, indirect
+  compaction) and shader-graph-generated WGSL are parsed +
+  validated with naga in tests; invalid WGSL (incl. `u64`)
+  is rejected.
+- **Character manifolds**: sphere + capsule colliders and
+  triangle-mesh colliders (capsule-vs-mesh contacts,
+  ground probe with barycentric height, step-up obstruction)
+  join AABB/plane in collide-and-slide. Mesh is a two-sided
+  shell, not a solid; no OBB yet.
+- **Ragdoll**: anisotropic rotational inertia (solid-capsule
+  principal moments) for offset impulses, rotational KE in
+  settle detection, angular momentum, and capsule
+  self-collision (tiers 1–2; tier 0 off as a declared
+  adaptive trade). Twist orientation is tracked, not
+  integrated.
+- **Cloth/hair self-collision**: spatial-hash particle pairs
+  with exclusion sets, repair pass preserving stretch/collider
+  invariants (tiers 1–2, pair-budgeted; tier 0 off).
+  Particle-particle only, no continuous tri-tri.
+- **VG simplification**: Garland–Heckbert QEM edge collapse
+  (half-edge, pinned boundary, fold-over rejection) is the
+  tier ≥1 default; vertex clustering remains tier 0 and the
+  fallback when the triangle cap is unreachable.
+- **Import**: FBX node hierarchy reconstruction from
+  Connections (OO/OP) with Lcl transforms + geometry
+  attachment, blend-shape extraction (Shape geometry →
+  BlendShapeChannel → deformer chain, weights, morph targets
+  on draw meshes); USDA prim hierarchy with xformOps +
+  BlendShape prims + SkelAnimation weights. USDC (binary
+  crate) is still rejected by name — it needs the crate spec
+  + a real-file corpus and is not faked.
+
+Honest limits: RGBA8 atlas (no BC/ASTC transcode), Hi-Z from a
+CPU-uploaded previous-frame pyramid (no GPU depth-pyramid
+generation yet), blocking readbacks are tool/test paths,
+indirect args packed as `vec4<u32>`. Hardware RT still needs
+an RTX-class machine and the neural upscaler still needs
+training GPU-hours — neither is faked. GF65 fps/proof (Gate
+G0) still owed for everything; llvmpipe dispatch in CI is a
+correctness proof, not device performance. Showcase +
+benchmarks: `cargo run --features wgpu --example
+render_virtualized -- out.png` (software adapter labeled).

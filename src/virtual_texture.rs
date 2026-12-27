@@ -549,6 +549,61 @@ impl VirtualTextureSystem {
         to_load
     }
 
+    /// Flattened GPU page table for one texture: one
+    /// `[slot_x, slot_y, resident_mip, flag]` entry per
+    /// virtual page across all mips (flag 1 = resident at
+    /// desired mip, 2 = coarser ancestor resident, 0 =
+    /// nothing resident). Non-resident pages point at
+    /// their nearest resident ancestor's slot so the
+    /// shader never samples outside the atlas. Consumed by
+    /// `gpu_virtual::VirtualTextureGpu` (v0.14.0).
+    pub fn gpu_page_table(&self, texture: u32) -> Option<GpuPageTable> {
+        let desc = self.texture_desc(texture)?;
+        let edge = self.config.atlas_edge_slots().max(1);
+        let mut entries = Vec::new();
+        let mut mip_offsets = Vec::new();
+        let mut mip_pages = Vec::new();
+        for mip in 0..desc.mip_count() {
+            mip_offsets.push(entries.len() as u32);
+            let (px, py) = self.pages_in_mip(texture, mip)?;
+            mip_pages.push([px, py]);
+            for y in 0..py {
+                for x in 0..px {
+                    let desired = PageId {
+                        texture,
+                        mip,
+                        x,
+                        y,
+                    };
+                    let mut page = desired;
+                    let entry = loop {
+                        if let Some(e) = self.table.get(&page) {
+                            if e.state == PageState::Resident {
+                                let slot = e.slot as u32;
+                                break [
+                                    slot % edge,
+                                    slot / edge,
+                                    page.mip as u32,
+                                    if page == desired { 1 } else { 2 },
+                                ];
+                            }
+                        }
+                        match page.parent() {
+                            Some(parent) if parent.mip < desc.mip_count() => page = parent,
+                            _ => break [0, 0, mip as u32, 0],
+                        }
+                    };
+                    entries.push(entry);
+                }
+            }
+        }
+        Some(GpuPageTable {
+            entries,
+            mip_offsets,
+            mip_pages,
+        })
+    }
+
     /// Feedback from UV samples instead of packed ids (CPU
     /// prefetch path: predicted visibility, editor preview).
     pub fn process_feedback_uv(&mut self, texture: u32, samples: &[([f32; 2], u8)]) -> Vec<PageId> {
@@ -559,6 +614,15 @@ impl VirtualTextureSystem {
             .collect();
         self.process_feedback(&packed)
     }
+}
+
+/// Flattened page table for GPU upload (see
+/// [`VirtualTextureSystem::gpu_page_table`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuPageTable {
+    pub entries: Vec<[u32; 4]>,
+    pub mip_offsets: Vec<u32>,
+    pub mip_pages: Vec<[u32; 2]>,
 }
 
 /// Mip level for a fragment from UV derivatives (standard
@@ -577,37 +641,68 @@ pub fn mip_for_derivatives(
     (rho.log2() + mip_bias).max(0.0)
 }
 
-/// Shader-side page-table lookup + feedback write, for the
-/// wgpu backend to splice into its material shader. The
-/// page table texture stores (slot_x, slot_y, mip, resident)
-/// per page; feedback is an atomic append of packed ids.
+/// Shader-side page-table resolve + feedback (v0.14.0:
+/// storage-buffer page table, `vec2<u32>` packed feedback
+/// — WGSL has no portable u64 — plus a compute resolve
+/// entry point dispatched by
+/// `gpu_virtual::VirtualTextureGpu`). The page table
+/// holds (slot_x, slot_y, resident_mip, flag) per virtual
+/// page across all mips of one texture; non-resident
+/// pages point at their nearest resident ancestor
+/// (maintained CPU-side in `gpu_page_table`), so resolve
+/// never produces an out-of-atlas uv. Fragment shaders
+/// splice `vt_atlas_uv` / `vt_request_feedback` with the
+/// same bindings; the compute entry resolves a batch of
+/// (uv, mip) samples and appends feedback for pages that
+/// are not resident at the desired mip.
 pub const VIRTUAL_TEXTURE_WGSL: &str = r#"
 // Sevyn virtual texturing: page-table resolve + feedback.
+// Binding budget: 4 storage buffers (downlevel GL limit) —
+// mip info is one buffer, samples are overwritten in
+// place with resolved results, feedback count rides in
+// the feedback buffer header.
 struct VtParams {
     page_size: f32,
     border: f32,
     atlas_edge_slots: f32,
     feedback_capacity: u32,
+    texture_id: u32,
+    mip_count: u32,
+    sample_count: u32,
+    _pad: u32,
 };
-@group(3) @binding(0) var<uniform> vt_params: VtParams;
-@group(3) @binding(1) var vt_page_table: texture_2d<u32>;
-@group(3) @binding(2) var vt_atlas: texture_2d<f32>;
-@group(3) @binding(3) var vt_sampler: sampler;
-@group(3) @binding(4) var<storage, read_write> vt_feedback: array<u64>;
-@group(3) @binding(5) var<storage, read_write> vt_feedback_count: atomic<u32>;
+struct VtFeedback {
+    count: atomic<u32>,
+    _pad: u32,
+    entries: array<vec2<u32>>,
+};
+@group(0) @binding(0) var<uniform> vt_params: VtParams;
+@group(0) @binding(1) var<storage, read> vt_page_table: array<vec4<u32>>;
+// Per mip: (entry offset, pages_x, pages_y, unused).
+@group(0) @binding(2) var<storage, read> vt_mip_info: array<vec4<u32>>;
+// In: (uv, mip, unused). Out: (atlas_uv, flag, resident_mip).
+@group(0) @binding(3) var<storage, read_write> vt_samples: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> vt_feedback: VtFeedback;
 
-fn vt_request_feedback(packed_page: u64) {
-    let slot = atomicAdd(&vt_feedback_count, 1u);
+// Packed PageId (texture16|mip8|x20|y20) as lo/hi u32,
+// matching PageId::pack on the CPU.
+fn vt_pack_page(mip: u32, x: u32, y: u32) -> vec2<u32> {
+    let lo = ((x & 0xfffu) << 20u) | (y & 0xfffffu);
+    let hi = ((vt_params.texture_id & 0xffffu) << 16u)
+        | ((mip & 0xffu) << 8u)
+        | ((x >> 12u) & 0xffu);
+    return vec2<u32>(lo, hi);
+}
+
+fn vt_request_feedback(mip: u32, x: u32, y: u32) {
+    let slot = atomicAdd(&vt_feedback.count, 1u);
     if (slot < vt_params.feedback_capacity) {
-        vt_feedback[slot] = packed_page;
+        vt_feedback.entries[slot] = vt_pack_page(mip, x, y);
     }
 }
 
-// entry: x = slot_x, y = slot_y, z = resident mip, w = resident flag.
-// Returns atlas uv; caller samples vt_atlas with it. When the
-// desired page is not resident the table holds the coarsest
-// resident ancestor's slot/mip (maintained CPU-side), so this
-// never produces an out-of-atlas uv.
+// entry: x = slot_x, y = slot_y, z = resident mip, w = flag.
+// pages_in_mip is the resident mip's page grid.
 fn vt_atlas_uv(uv: vec2<f32>, entry: vec4<u32>, pages_in_mip: vec2<f32>) -> vec2<f32> {
     let inner = vt_params.page_size - 2.0 * vt_params.border;
     let atlas_texels = vt_params.atlas_edge_slots * vt_params.page_size;
@@ -616,6 +711,32 @@ fn vt_atlas_uv(uv: vec2<f32>, entry: vec4<u32>, pages_in_mip: vec2<f32>) -> vec2
     let atlas_xy = vec2<f32>(entry.xy) * vt_params.page_size
         + vec2<f32>(vt_params.border) + local;
     return atlas_xy / atlas_texels;
+}
+
+@compute @workgroup_size(64)
+fn vt_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= vt_params.sample_count) { return; }
+    let sample = vt_samples[i];
+    let uv = sample.xy;
+    let mip = u32(clamp(sample.z, 0.0, f32(vt_params.mip_count - 1u)));
+    let info = vt_mip_info[mip];
+    let pages = info.yz;
+    let page_xy = vec2<u32>(clamp(
+        floor(uv * vec2<f32>(pages)),
+        vec2<f32>(0.0),
+        vec2<f32>(pages) - vec2<f32>(1.0),
+    ));
+    let entry = vt_page_table[info.x + page_xy.y * pages.x + page_xy.x];
+    var atlas_uv = vec2<f32>(0.0);
+    if (entry.w != 0u) {
+        let resident_pages = vec2<f32>(vt_mip_info[entry.z].yz);
+        atlas_uv = vt_atlas_uv(uv, entry, resident_pages);
+    }
+    vt_samples[i] = vec4<f32>(atlas_uv, f32(entry.w), f32(entry.z));
+    if (entry.w != 1u) {
+        vt_request_feedback(mip, page_xy.x, page_xy.y);
+    }
 }
 "#;
 
@@ -867,6 +988,39 @@ mod tests {
     #[test]
     fn wgsl_has_feedback_and_resolve() {
         assert!(VIRTUAL_TEXTURE_WGSL.contains("vt_request_feedback"));
+        assert!(VIRTUAL_TEXTURE_WGSL.contains("fn vt_resolve"));
+        assert!(!VIRTUAL_TEXTURE_WGSL.contains("u64"));
         assert!(VIRTUAL_TEXTURE_WGSL.contains("fn vt_atlas_uv"));
+    }
+
+    #[test]
+    fn gpu_page_table_flags_and_ancestor_fallback() {
+        let (mut sys, tex) = system(1);
+        // Resident: coarsest mip page + one mip-0 page.
+        let coarse = PageId { texture: tex, mip: 14, x: 0, y: 0 };
+        sys.make_resident(coarse);
+        let fine = sys.page_for_uv(tex, [0.0, 0.0], 0).unwrap();
+        sys.make_resident(fine);
+        let table = sys.gpu_page_table(tex).unwrap();
+        assert_eq!(table.mip_offsets.len(), 15);
+        assert_eq!(table.mip_pages[0], {
+            let (x, y) = sys.pages_in_mip(tex, 0).unwrap();
+            [x, y]
+        });
+        // Fine page entry: flag 1, resident mip 0.
+        let fine_entry = table.entries[table.mip_offsets[0] as usize];
+        assert_eq!(fine_entry[2], 0);
+        assert_eq!(fine_entry[3], 1);
+        // Neighbouring mip-0 page: falls back to coarse ancestor.
+        let neighbour = table.entries[table.mip_offsets[0] as usize + 1];
+        assert_eq!(neighbour[3], 2);
+        assert_eq!(neighbour[2], 14);
+        // Slot coords match atlas_transform slot.
+        let resolved = sys.resolve(tex, [0.0, 0.0], 0).unwrap();
+        let edge = sys.config.atlas_edge_slots();
+        assert_eq!(fine_entry[0], resolved.slot as u32 % edge);
+        assert_eq!(fine_entry[1], resolved.slot as u32 / edge);
+        // Unknown texture: None.
+        assert!(sys.gpu_page_table(99).is_none());
     }
 }

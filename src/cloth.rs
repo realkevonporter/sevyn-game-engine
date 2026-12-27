@@ -28,16 +28,25 @@
 //! from the position change. More substeps beat more
 //! iterations; the tier knobs trade both.
 //!
-//! Honest limits: no self-collision (cloth-vs-cloth and
-//! hair-vs-hair), collision is particle-vs-primitive (a
-//! fast thin edge can pass between particles), tearing
-//! removes constraints but does not re-triangulate the
-//! render mesh (torn triangles are reported for the host
-//! to drop), and hair has no strand-strand friction/volume
-//! preservation beyond the shape pull.
+//! Self-collision (v0.14.0): cloth particles repel
+//! non-neighbour particles through a spatial hash
+//! (constraint-connected pairs excluded, so the sheet does
+//! not fight itself at rest), and hair strands repel each
+//! other the same way, giving volume/friction between
+//! strands. Tier 0 disables both as a declared adaptive
+//! trade; pair budgets cap the work on weak devices.
+//!
+//! Honest limits: self-collision is particle-vs-particle
+//! (a fast fold can still pass between particles —
+//! continuous triangle-vs-triangle is not solved),
+//! collision is particle-vs-primitive, tearing removes
+//! constraints but does not re-triangulate the render
+//! mesh (torn triangles are reported for the host to
+//! drop), and hair volume is repulsion distance, not a
+//! pressure solve.
 
 use crate::math3::{clamp, clamp01, Vec3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // ---------------------------------------------------------------- shared
 
@@ -175,6 +184,12 @@ pub struct ClothKnobs {
     pub substeps: usize,
     pub iterations: usize,
     pub max_active_strands: usize,
+    /// Particle self-collision (cloth + hair). Off at
+    /// tier 0 as a declared trade.
+    pub self_collision: bool,
+    /// Cap on self-collision pairs resolved per substep
+    /// (deterministic order; excess pairs wait a substep).
+    pub max_self_pairs: usize,
 }
 
 pub fn knobs_for_tier(tier: u8) -> ClothKnobs {
@@ -183,16 +198,22 @@ pub fn knobs_for_tier(tier: u8) -> ClothKnobs {
             substeps: 4,
             iterations: 1,
             max_active_strands: 32,
+            self_collision: false,
+            max_self_pairs: 0,
         },
         1 => ClothKnobs {
             substeps: 8,
             iterations: 2,
             max_active_strands: 128,
+            self_collision: true,
+            max_self_pairs: 4096,
         },
         _ => ClothKnobs {
             substeps: 16,
             iterations: 4,
             max_active_strands: 1024,
+            self_collision: true,
+            max_self_pairs: 65536,
         },
     }
 }
@@ -207,6 +228,75 @@ pub struct ClothCost {
     pub active_particles: u64,
     pub active_strands: u64,
     pub kinematic_strands: u64,
+    pub self_collision_pairs: u64,
+    pub self_collisions: u64,
+    pub self_pairs_capped: u64,
+}
+
+/// FNV-style hasher for spatial-hash cell keys (std
+/// SipHash is the bottleneck at 16 substeps/frame).
+#[derive(Default)]
+struct FastHasher(u64);
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+    fn write_i64(&mut self, n: i64) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        h ^= n as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        self.0 = h;
+    }
+}
+type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+
+/// Spatial-hash neighbour pairs within `distance`:
+/// deterministic (sorted) pair list `(i, j)`, `i < j`.
+/// Cell size = distance, 27-cell neighbourhood.
+fn spatial_hash_pairs(positions: &[Vec3], distance: f32) -> Vec<(usize, usize)> {
+    if distance <= 0.0 || positions.len() < 2 {
+        return Vec::new();
+    }
+    let cell = |p: Vec3| {
+        (
+            (p.x / distance).floor() as i64,
+            (p.y / distance).floor() as i64,
+            (p.z / distance).floor() as i64,
+        )
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(positions.len(), FastBuildHasher::default());
+    for (i, p) in positions.iter().enumerate() {
+        grid.entry(cell(*p)).or_default().push(i);
+    }
+    let mut pairs = Vec::new();
+    for (i, p) in positions.iter().enumerate() {
+        let (cx, cy, cz) = cell(*p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &j in bucket {
+                            if j > i && p.distance(positions[j]) < distance {
+                                pairs.push((i, j));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 // ---------------------------------------------------------------- cloth
@@ -262,12 +352,20 @@ pub struct Cloth {
     pub areal_density: f32,
     /// Mean area per particle (m^2), from mesh topology.
     particle_area: f32,
+    /// Minimum separation kept between non-neighbour
+    /// particles (self-collision). Derived from mean edge
+    /// length at construction (half an edge); host may
+    /// override. 0 disables.
+    pub self_collision_distance: f32,
     pub knobs: ClothKnobs,
     pub cost: ClothCost,
     /// Attachment targets for pinned particles that move
     /// (index -> world position); updated by the host each
     /// frame (shoulders, flag pole top, ...).
     attachments: BTreeMap<usize, Vec3>,
+    /// Constraint-connected particle pairs excluded from
+    /// self-collision (rebuilt when constraints are added).
+    self_excluded: HashSet<(usize, usize)>,
 }
 
 impl Cloth {
@@ -357,9 +455,11 @@ impl Cloth {
             drag: 1.0,
             areal_density: 0.25,
             particle_area: 0.0,
+            self_collision_distance: 0.0,
             knobs: knobs_for_tier(2),
             cost: ClothCost::default(),
             attachments: BTreeMap::new(),
+            self_excluded: HashSet::new(),
         };
         // Unique edges + opposite-vertex map for bend.
         let mut edges: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
@@ -402,6 +502,21 @@ impl Cloth {
         } else {
             total_area / cloth.particles.len() as f32
         };
+        // Self-collision distance: half the mean structural
+        // edge length — folds keep one particle-radius of
+        // separation without the rest sheet repelling itself
+        // (neighbours are excluded by constraint anyway).
+        let structural: Vec<f32> = cloth
+            .constraints
+            .iter()
+            .filter(|c| c.kind == ConstraintKind::Structural)
+            .map(|c| c.rest_length)
+            .collect();
+        cloth.self_collision_distance = if structural.is_empty() {
+            0.0
+        } else {
+            structural.iter().sum::<f32>() / structural.len() as f32 * 0.5
+        };
         cloth
     }
 
@@ -430,6 +545,8 @@ impl Cloth {
                 broken: false,
                 lambda: 0.0,
             });
+            self.self_excluded
+                .insert(if a < b { (a, b) } else { (b, a) });
         }
     }
 
@@ -604,6 +721,18 @@ impl Cloth {
             }
             self.collide();
         }
+        if self.knobs.self_collision {
+            self.self_collide();
+            // Repair pass: self-collision projection can
+            // stretch edges / push into colliders; one last
+            // constraint + collider solve restores those
+            // invariants (residual self-penetration is
+            // bounded by one substep of motion).
+            for ci in 0..self.constraints.len() {
+                self.solve_constraint(ci, alpha_scale);
+            }
+            self.collide();
+        }
         // Velocity update from positions.
         for p in &mut self.particles {
             if p.inverse_mass == 0.0 {
@@ -673,6 +802,86 @@ impl Cloth {
                 }
             }
         }
+    }
+
+    /// Particle self-collision: non-neighbour particles
+    /// (not joined by any constraint) closer than
+    /// `self_collision_distance` are pushed apart,
+    /// inverse-mass weighted, with tangential friction.
+    /// This is what stops a draped cape folding through
+    /// itself.
+    fn self_collide(&mut self) {
+        let distance = self.self_collision_distance;
+        if distance <= 0.0 {
+            return;
+        }
+        let positions = self.positions();
+        let pairs = spatial_hash_pairs(&positions, distance);
+        let mut resolved = 0usize;
+        for (i, j) in pairs {
+            if self.self_excluded.contains(&(i, j)) {
+                continue;
+            }
+            self.cost.self_collision_pairs += 1;
+            if resolved >= self.knobs.max_self_pairs {
+                self.cost.self_pairs_capped += 1;
+                continue;
+            }
+            let (pi, pj) = (self.particles[i], self.particles[j]);
+            let w_sum = pi.inverse_mass + pj.inverse_mass;
+            if w_sum <= 0.0 {
+                continue;
+            }
+            let delta = pi.position - pj.position;
+            let dist = delta.length();
+            if dist >= distance {
+                continue;
+            }
+            let normal = if dist > 1e-8 {
+                delta * (1.0 / dist)
+            } else {
+                Vec3::new(0.0, 0.0, 1.0)
+            };
+            let penetration = distance - dist;
+            self.cost.self_collisions += 1;
+            resolved += 1;
+            let corr_i = normal * (penetration * pi.inverse_mass / w_sum);
+            let corr_j = normal * (penetration * pj.inverse_mass / w_sum);
+            self.particles[i].position = pi.position + corr_i;
+            self.particles[j].position = pj.position - corr_j;
+            // Shift previous by the same correction: the
+            // projection must not become velocity.
+            self.particles[i].previous = self.particles[i].previous + corr_i;
+            self.particles[j].previous = self.particles[j].previous - corr_j;
+            // Friction: bleed relative tangential motion.
+            let rel = (self.particles[i].position - self.particles[i].previous)
+                - (self.particles[j].position - self.particles[j].previous);
+            let tangential = rel - normal * rel.dot(normal);
+            self.particles[i].previous =
+                self.particles[i].previous + tangential * (0.3 * pi.inverse_mass / w_sum);
+            self.particles[j].previous =
+                self.particles[j].previous - tangential * (0.3 * pj.inverse_mass / w_sum);
+        }
+    }
+
+    /// Minimum distance between any two non-neighbour
+    /// particles (self-collision quality metric; INF when
+    /// fewer than 2 particles). O(n^2) — diagnostics/tests.
+    pub fn min_self_distance(&self) -> f32 {
+        let mut best = f32::INFINITY;
+        for i in 0..self.particles.len() {
+            for j in (i + 1)..self.particles.len() {
+                if self.self_excluded.contains(&(i, j)) {
+                    continue;
+                }
+                best = best.min(
+                    self.particles[i]
+                        .position
+                        .distance(self.particles[j].position),
+                );
+            }
+        }
+        best
     }
 
     /// Mean absolute stretch of unbroken structural
@@ -768,6 +977,10 @@ pub struct Hair {
     pub shape_stiffness: f32,
     /// Drag toward wind velocity (1/s).
     pub wind_drag: f32,
+    /// Minimum separation between strand particles
+    /// (strand-strand self-collision / volume). Default
+    /// 1.2 cm; 0 disables.
+    pub self_collision_distance: f32,
     pub knobs: ClothKnobs,
     pub cost: ClothCost,
 }
@@ -815,6 +1028,7 @@ impl Hair {
             bend_compliance: 1e-5,
             shape_stiffness: 0.0,
             wind_drag: 1.5,
+            self_collision_distance: 0.012,
             knobs: knobs_for_tier(2),
             cost: ClothCost::default(),
         }
@@ -946,6 +1160,114 @@ impl Hair {
             for i in 1..strand.particles.len() {
                 strand.velocities[i] = (strand.particles[i] - strand.previous[i]) * (1.0 / h);
             }
+        }
+        if self.knobs.self_collision {
+            self.self_collide();
+            // Repair pass: repulsion can stretch segments;
+            // re-solve chain constraints and velocities so
+            // segment-length invariants hold at substep end.
+            let alpha_scale = 1.0 / (h * h);
+            for _ in 0..self.knobs.iterations.max(1) {
+                for si in 0..active.min(self.strands.len()) {
+                    let colliders = self.colliders.clone();
+                    let thickness = self.thickness;
+                    let strand = &mut self.strands[si];
+                    for i in 0..strand.particles.len().saturating_sub(1) {
+                        solve_chain_constraint(
+                            strand,
+                            i,
+                            i + 1,
+                            strand.segment_length,
+                            self.stretch_compliance * alpha_scale,
+                        );
+                    }
+                    strand.particles[0] = strand.root;
+                    for collider in &colliders {
+                        for i in 1..strand.particles.len() {
+                            if let Some((normal, penetration, _)) =
+                                collider.contact(strand.particles[i], thickness)
+                            {
+                                strand.particles[i] =
+                                    strand.particles[i] + normal * penetration;
+                            }
+                        }
+                    }
+                }
+            }
+            for si in 0..active.min(self.strands.len()) {
+                let strand = &mut self.strands[si];
+                for i in 1..strand.particles.len() {
+                    strand.velocities[i] =
+                        (strand.particles[i] - strand.previous[i]) * (1.0 / h);
+                }
+            }
+        }
+    }
+
+    /// Strand-strand self-collision: particles from
+    /// different strands (or far apart on the same strand)
+    /// closer than `self_collision_distance` repel, roots
+    /// pinned. Gives hair volume instead of strands
+    /// collapsing into one sheet.
+    fn self_collide(&mut self) {
+        let distance = self.self_collision_distance;
+        if distance <= 0.0 {
+            return;
+        }
+        let active = self.knobs.max_active_strands.min(self.strands.len());
+        // Flatten active strand particles with (strand, index).
+        let mut flat: Vec<(usize, usize, Vec3)> = Vec::new();
+        for (si, strand) in self.strands.iter().enumerate().take(active) {
+            for (pi, p) in strand.particles.iter().enumerate() {
+                flat.push((si, pi, *p));
+            }
+        }
+        let positions: Vec<Vec3> = flat.iter().map(|f| f.2).collect();
+        let pairs = spatial_hash_pairs(&positions, distance);
+        let mut resolved = 0usize;
+        for (a, b) in pairs {
+            let (sa, pa, _) = flat[a];
+            let (sb, pb, _) = flat[b];
+            if sa == sb && pa.abs_diff(pb) <= 2 {
+                continue; // same-strand neighbours
+            }
+            if pa == 0 || pb == 0 {
+                continue; // scalp anchors do not repel strands
+            }
+            self.cost.self_collision_pairs += 1;
+            if resolved >= self.knobs.max_self_pairs {
+                self.cost.self_pairs_capped += 1;
+                continue;
+            }
+            let pos_a = self.strands[sa].particles[pa];
+            let pos_b = self.strands[sb].particles[pb];
+            let delta = pos_a - pos_b;
+            let dist = delta.length();
+            if dist >= distance {
+                continue;
+            }
+            let wa = if pa == 0 { 0.0 } else { 1.0 };
+            let wb = if pb == 0 { 0.0 } else { 1.0 };
+            let w_sum = wa + wb;
+            if w_sum <= 0.0 {
+                continue;
+            }
+            let normal = if dist > 1e-8 {
+                delta * (1.0 / dist)
+            } else {
+                Vec3::new(1.0, 0.0, 0.0)
+            };
+            // Half-correction per substep: full projection
+            // between dense strands flips segments upward.
+            let penetration = (distance - dist) * 0.5;
+            self.cost.self_collisions += 1;
+            resolved += 1;
+            let corr_a = normal * (penetration * wa / w_sum);
+            let corr_b = normal * (penetration * wb / w_sum);
+            self.strands[sa].particles[pa] = pos_a + corr_a;
+            self.strands[sb].particles[pb] = pos_b - corr_b;
+            self.strands[sa].previous[pa] = self.strands[sa].previous[pa] + corr_a;
+            self.strands[sb].previous[pb] = self.strands[sb].previous[pb] - corr_b;
         }
     }
 
@@ -1320,5 +1642,76 @@ mod tests {
         assert_eq!(cloth.cost.steps, 10);
         assert!(cloth.cost.constraint_solves > 0);
         assert!(cloth.cost.active_particles > 0);
+    }
+
+    #[test]
+    fn cloth_self_collision_keeps_folded_sheet_apart() {
+        // Fold a sheet onto itself: displace the bottom half
+        // up through the top half, then let it settle under
+        // no gravity. Self-collision must keep non-neighbour
+        // particles separated instead of interpenetrating.
+        let mut cloth = Cloth::grid(10, 10, 0.1, Vec3::new(0.0, 1.0, 0.0), true);
+        assert!(cloth.self_collision_distance > 0.04);
+        for row in 5..10 {
+            for col in 0..10 {
+                let i = row * 10 + col;
+                // Fold upward: bottom rows land on top rows.
+                cloth.particles[i].position.y = 1.0 - (9 - row) as f32 * 0.1;
+                cloth.particles[i].position.z = 0.001;
+                cloth.particles[i].previous = cloth.particles[i].position;
+            }
+        }
+        let env = ClothEnv {
+            gravity: Vec3::ZERO,
+            wind: Vec3::ZERO,
+            air_density: 1.2,
+        };
+        for _ in 0..240 {
+            cloth.step(DT, &env);
+        }
+        assert!(!cloth.any_nan());
+        assert!(cloth.cost.self_collisions > 0, "self-collision ran");
+        let min_d = cloth.min_self_distance();
+        assert!(
+            min_d > cloth.self_collision_distance * 0.5,
+            "fold separation {min_d} vs distance {}",
+            cloth.self_collision_distance
+        );
+        // Tier 0 declares it off.
+        assert!(!knobs_for_tier(0).self_collision);
+        assert!(knobs_for_tier(1).self_collision);
+    }
+
+    #[test]
+    fn cloth_rest_sheet_does_not_self_repel() {
+        // Hanging sheet at rest: neighbours excluded, no
+        // explosion, stretch stays small.
+        let mut cloth = hanging();
+        let env = ClothEnv::default();
+        run(&mut cloth, &env, 240);
+        assert!(!cloth.any_nan());
+        assert!(cloth.mean_stretch() < 0.05, "stretch {}", cloth.mean_stretch());
+    }
+
+    #[test]
+    fn hair_strands_repel_and_keep_volume() {
+        // Dense patch: roots closer than the self-collision
+        // distance; strands must spread instead of merging.
+        let mut hair = Hair::new(24, 8, 0.05, Vec3::new(0.0, 1.7, 0.0), 0.05);
+        hair.self_collision_distance = 0.03;
+        let env = ClothEnv::default();
+        for _ in 0..240 {
+            hair.step(DT, &env);
+        }
+        assert!(hair.cost.self_collisions > 0, "strand repulsion ran");
+        assert!(hair.max_stretch() < 0.1, "stretch {}", hair.max_stretch());
+        // Tips spread wider than the root patch.
+        let tips = hair.tip_positions();
+        let spread = tips
+            .iter()
+            .map(|t| (t.x * t.x + t.z * t.z).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(spread > 0.05, "tip spread {spread}");
+        assert!(tips.iter().all(|t| t.y.is_finite() && t.y < 1.7));
     }
 }

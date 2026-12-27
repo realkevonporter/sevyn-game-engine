@@ -26,12 +26,23 @@
 //! ragdoll, and rigid bodies without conversion. Positions
 //! are `math3::Vec3` like `anim_graph` / `ik`.
 //!
-//! Honest limits: bone bodies are particles with a radius
-//! (orientation is derived from the bone direction, angular
-//! velocity is tracked for impulse response but the verlet
-//! core has no rotational inertia tensor — that is what the
-//! rigid-world export is for); self-collision between bones
-//! is not solved; joint limits are cone / hinge clamps on
+//! Self-collision (v0.14.0): non-adjacent bone segments are
+//! capsules that push each other apart (inverse-mass
+//! projection + tangential friction), so limbs no longer
+//! pass through the torso or each other; tier 0 disables
+//! it as a declared adaptive trade. Rotational inertia
+//! (v0.14.0): each bone carries the principal moments of a
+//! solid capsule ([`Bone::inertia_principal`]); offset
+//! impulses produce anisotropic angular velocity through
+//! the inverse inertia in the segment frame, and rotational
+//! kinetic energy counts toward settle detection.
+//!
+//! Honest limits: bone bodies are still particles with a
+//! radius (orientation is derived from the bone direction;
+//! twist about the segment axis is tracked as angular
+//! velocity/momentum but not integrated into orientation —
+//! full rigid orientation is what the rigid-world export
+//! is for); joint limits are cone / hinge clamps on
 //! segment directions, not anatomical twist limits.
 
 use crate::math3::{clamp, clamp01, Vec3};
@@ -197,6 +208,53 @@ impl Bone {
     pub fn segment_length(&self) -> f32 {
         self.rest_offset.length()
     }
+    /// Principal moments of inertia of the bone body as a
+    /// solid capsule (cylinder + hemispherical caps,
+    /// length = segment length, radius = bone radius):
+    /// `(axial, transverse)` — about the segment axis and
+    /// about any axis perpendicular to it through the
+    /// centre. Axial << transverse for a limb, which is
+    /// why a limb spins easily about its own axis and
+    /// resists tumbling.
+    pub fn inertia_principal(&self) -> (f32, f32) {
+        let m = self.mass;
+        let r = self.radius;
+        let l = self.segment_length().max(r);
+        let axial = 0.5 * m * r * r;
+        // Rod term m L^2 / 12 + radial term 3 m r^2 / 12
+        // (solid cylinder transverse moment).
+        let transverse = m * (l * l + 3.0 * r * r) / 12.0;
+        (axial.max(1e-9), transverse.max(1e-9))
+    }
+    /// Apply the inverse inertia tensor in the segment
+    /// frame: `axis` is the current world segment
+    /// direction, `torque` a world torque (or angular
+    /// impulse). Returns angular acceleration (or delta
+    /// angular velocity). Exact for an axisymmetric
+    /// capsule at any twist.
+    pub fn apply_inverse_inertia(&self, axis: Vec3, torque: Vec3) -> Vec3 {
+        let (axial, transverse) = self.inertia_principal();
+        let a = axis.normalized();
+        if a.length_sq() < 0.5 {
+            return torque * (1.0 / transverse);
+        }
+        let parallel = a * torque.dot(a);
+        let perp = torque - parallel;
+        parallel * (1.0 / axial) + perp * (1.0 / transverse)
+    }
+    /// Rotational kinetic energy for angular velocity
+    /// `omega` about segment `axis`: 1/2 omega . (I omega).
+    pub fn rotational_kinetic_energy(&self, axis: Vec3, omega: Vec3) -> f32 {
+        let (axial, transverse) = self.inertia_principal();
+        let a = axis.normalized();
+        let parallel = if a.length_sq() > 0.5 {
+            omega.dot(a)
+        } else {
+            0.0
+        };
+        let perp_sq = (omega.length_sq() - parallel * parallel).max(0.0);
+        0.5 * (axial * parallel * parallel + transverse * perp_sq)
+    }
 }
 
 /// World-space bone pose: origins + orientations per bone.
@@ -256,6 +314,47 @@ impl Pose {
     }
 }
 
+/// Closest points between segments p1-q1 and p2-q2
+/// (Ericson RTCD 5.1.9).
+fn closest_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (mut s, mut t);
+    if a <= 1e-12 && e <= 1e-12 {
+        return (p1, p2);
+    } else if a <= 1e-12 {
+        s = 0.0;
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-12 {
+            t = 0.0;
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            s = if denom > 1e-12 {
+                clamp((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = clamp(-c / a, 0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
 // ---------------------------------------------------------------- colliders / knobs
 
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +391,10 @@ pub struct RagdollKnobs {
     pub substeps: usize,
     pub iterations: usize,
     pub max_simulated_bones: usize,
+    /// Bone-vs-bone capsule self-collision. Off at tier 0
+    /// (declared trade: distant ragdolls may interpenetrate
+    /// limbs), on at tiers 1-2.
+    pub self_collision: bool,
 }
 
 pub fn knobs_for_tier(tier: u8) -> RagdollKnobs {
@@ -300,16 +403,19 @@ pub fn knobs_for_tier(tier: u8) -> RagdollKnobs {
             substeps: 2,
             iterations: 4,
             max_simulated_bones: 8,
+            self_collision: false,
         },
         1 => RagdollKnobs {
             substeps: 4,
             iterations: 8,
             max_simulated_bones: 16,
+            self_collision: true,
         },
         _ => RagdollKnobs {
             substeps: 8,
             iterations: 16,
             max_simulated_bones: 64,
+            self_collision: true,
         },
     }
 }
@@ -322,6 +428,8 @@ pub struct RagdollCost {
     pub collisions: u64,
     pub simulated_bones: u64,
     pub kinematic_bones: u64,
+    pub self_collision_pairs: u64,
+    pub self_collisions: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,10 +647,13 @@ impl Ragdoll {
         let dv = impulse * (1.0 / mass);
         self.add_velocity(bone, dv);
         if offset.length_sq() > 1e-12 {
-            // Solid-sphere inertia approximation for the bone body.
-            let inertia = (0.4 * mass * radius * radius).max(1e-6);
-            self.angular_velocities[bone] =
-                self.angular_velocities[bone] + offset.cross(impulse) * (1.0 / inertia);
+            // Anisotropic capsule inertia in the segment
+            // frame (axial vs transverse moments differ by
+            // an order of magnitude on a limb).
+            let _ = (mass, radius);
+            let axis = self.segment_axis(bone);
+            let delta_omega = self.bones[bone].apply_inverse_inertia(axis, offset.cross(impulse));
+            self.angular_velocities[bone] = self.angular_velocities[bone] + delta_omega;
         }
         if self.state == RagdollState::Settled {
             self.state = RagdollState::Active;
@@ -552,6 +663,40 @@ impl Ragdoll {
 
     pub fn bone_velocity(&self, bone: usize) -> Vec3 {
         self.velocities.get(bone).copied().unwrap_or(Vec3::ZERO)
+    }
+    /// Current world direction of bone `bone`'s segment
+    /// (parent -> bone, or bone -> first child for roots).
+    pub fn segment_axis(&self, bone: usize) -> Vec3 {
+        let Some(b) = self.bones.get(bone) else {
+            return Vec3::UP;
+        };
+        let dir = match b.parent {
+            Some(p) => self.positions[bone] - self.positions[p],
+            None => {
+                let child = (0..self.bones.len()).find(|&j| self.bones[j].parent == Some(bone));
+                match child {
+                    Some(c) => self.positions[c] - self.positions[bone],
+                    None => Vec3::UP,
+                }
+            }
+        };
+        let n = dir.normalized();
+        if n.length_sq() > 0.5 {
+            n
+        } else {
+            Vec3::UP
+        }
+    }
+    /// Angular momentum I * omega in the segment frame.
+    pub fn angular_momentum(&self, bone: usize) -> Vec3 {
+        let Some(b) = self.bones.get(bone) else {
+            return Vec3::ZERO;
+        };
+        let (axial, transverse) = b.inertia_principal();
+        let axis = self.segment_axis(bone);
+        let omega = self.angular_velocities[bone];
+        let parallel = axis * omega.dot(axis);
+        parallel * axial + (omega - parallel) * transverse
     }
     pub fn bone_angular_velocity(&self, bone: usize) -> Vec3 {
         self.angular_velocities
@@ -570,13 +715,21 @@ impl Ragdoll {
         if total_mass <= 0.0 {
             return 0.0;
         }
-        let ke: f32 = self
+        let linear: f32 = self
             .bones
             .iter()
             .zip(&self.velocities)
             .map(|(b, v)| 0.5 * b.mass * v.length_sq())
             .sum();
-        ke / total_mass
+        let rotational: f32 = (0..self.bones.len())
+            .map(|i| {
+                self.bones[i].rotational_kinetic_energy(
+                    self.segment_axis(i),
+                    self.angular_velocities[i],
+                )
+            })
+            .sum();
+        (linear + rotational) / total_mass
     }
     pub fn is_settled(&self) -> bool {
         self.state == RagdollState::Settled
@@ -678,6 +831,9 @@ impl Ragdoll {
                 if self.simulated(i) {
                     self.apply_joint_limit(i);
                 }
+            }
+            if self.knobs.self_collision {
+                self.self_collide();
             }
             for i in 0..self.bones.len() {
                 self.collide_bone(i);
@@ -865,6 +1021,112 @@ impl Ragdoll {
             if sum > 0.0 {
                 self.positions[i] = self.positions[i] + correction * (wi / sum);
                 self.positions[p] = self.positions[p] - correction * (wp / sum);
+            }
+        }
+    }
+
+    /// Bone-vs-bone capsule self-collision. Segments are
+    /// parent -> bone; pairs sharing an endpoint bone
+    /// (parent/child, siblings) are skipped — they are
+    /// joined, not colliding. Radius scale 0.85 models
+    /// soft-tissue compression so a resting pose whose
+    /// capsules merely touch does not jitter apart.
+    /// Projection is inverse-mass weighted; tangential
+    /// relative verlet velocity is bled as friction.
+    fn self_collide(&mut self) {
+        const RADIUS_SCALE: f32 = 0.85;
+        const FRICTION: f32 = 0.4;
+        let n = self.bones.len();
+        // Segment endpoints per bone (root: to first child,
+        // else a stub along +Y).
+        let mut segments: Vec<Option<(Vec3, Vec3, usize, usize)>> = Vec::with_capacity(n);
+        for i in 0..n {
+            match self.bones[i].parent {
+                Some(p) => segments.push(Some((self.positions[p], self.positions[i], p, i))),
+                None => {
+                    let child =
+                        (0..n).find(|&j| self.bones[j].parent == Some(i));
+                    match child {
+                        Some(c) => {
+                            segments.push(Some((self.positions[i], self.positions[c], i, c)))
+                        }
+                        None => segments.push(None),
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let Some((a1, b1, ea1, eb1)) = segments[i] else {
+                continue;
+            };
+            for j in (i + 1)..n {
+                let Some((a2, b2, ea2, eb2)) = segments[j] else {
+                    continue;
+                };
+                if ea1 == ea2 || ea1 == eb2 || eb1 == ea2 || eb1 == eb2 {
+                    continue; // joined segments
+                }
+                self.cost.self_collision_pairs += 1;
+                let (p1, p2) = closest_segment_segment(a1, b1, a2, b2);
+                let delta = p1 - p2;
+                let dist = delta.length();
+                let min_dist =
+                    (self.bones[i].radius + self.bones[j].radius) * RADIUS_SCALE;
+                if dist >= min_dist {
+                    continue;
+                }
+                let normal = if dist > 1e-8 {
+                    delta * (1.0 / dist)
+                } else {
+                    // Coincident segments: separate sideways.
+                    let axis = (b1 - a1).normalized();
+                    let side = axis.cross(Vec3::UP).normalized();
+                    if side.length_sq() > 0.5 {
+                        side
+                    } else {
+                        Vec3::new(1.0, 0.0, 0.0)
+                    }
+                };
+                let penetration = min_dist - dist;
+                // Move the segment endpoint bones (the child
+                // end carries the segment; parents are shared
+                // structure and move only if simulated and
+                // not the other segment's endpoint).
+                let wi = if self.simulated(eb1) {
+                    1.0 / self.bones[eb1].mass
+                } else {
+                    0.0
+                };
+                let wj = if self.simulated(eb2) {
+                    1.0 / self.bones[eb2].mass
+                } else {
+                    0.0
+                };
+                let sum = wi + wj;
+                if sum <= 0.0 {
+                    continue;
+                }
+                self.cost.self_collisions += 1;
+                self.positions[eb1] =
+                    self.positions[eb1] + normal * (penetration * wi / sum);
+                self.positions[eb2] =
+                    self.positions[eb2] - normal * (penetration * wj / sum);
+                // Friction: bleed relative tangential motion.
+                let vi = self.positions[eb1] - self.previous[eb1];
+                let vj = self.positions[eb2] - self.previous[eb2];
+                let rel = vi - vj;
+                let tangential = rel - normal * rel.dot(normal);
+                self.previous[eb1] =
+                    self.previous[eb1] + tangential * (FRICTION * wi / sum);
+                self.previous[eb2] =
+                    self.previous[eb2] - tangential * (FRICTION * wj / sum);
+                // Refresh cached segments for later pairs.
+                if let Some(seg) = &mut segments[i] {
+                    seg.1 = self.positions[eb1];
+                }
+                if let Some(seg) = &mut segments[j] {
+                    seg.1 = self.positions[eb2];
+                }
             }
         }
     }
@@ -1400,5 +1662,102 @@ mod tests {
             0.5,
         );
         assert!((quat_angle_to(half, QUAT_IDENTITY) - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inertia_tensor_is_anisotropic_for_limbs() {
+        let bone = Bone::new("forearm", Some(0), Vec3::new(0.3, 0.0, 0.0), 1.5)
+            .with_radius(0.05);
+        let (axial, transverse) = bone.inertia_principal();
+        // Solid capsule: axial = m r^2 / 2.
+        assert!((axial - 0.5 * 1.5 * 0.0025).abs() < 1e-9);
+        assert!(transverse > axial * 5.0, "axial {axial} transverse {transverse}");
+        // Torque about the segment axis spins far more than
+        // the same torque tumbling the limb.
+        let axis = Vec3::new(1.0, 0.0, 0.0);
+        let spin = bone.apply_inverse_inertia(axis, Vec3::new(1.0, 0.0, 0.0));
+        let tumble = bone.apply_inverse_inertia(axis, Vec3::new(0.0, 1.0, 0.0));
+        assert!(spin.x > tumble.y * 5.0);
+        // Rotational KE matches 1/2 I omega^2 per component.
+        let ke = bone.rotational_kinetic_energy(axis, Vec3::new(2.0, 3.0, 0.0));
+        let expect = 0.5 * (axial * 4.0 + transverse * 9.0);
+        assert!((ke - expect).abs() < 1e-9);
+    }
+
+    #[test]
+    fn offset_impulse_uses_inertia_and_counts_rotational_energy() {
+        let (mut ragdoll, anim) = standing();
+        ragdoll.activate(&anim, Vec3::ZERO, 1, Vec3::ZERO);
+        let before = ragdoll.mean_kinetic_energy();
+        // Offset impulse on the chest: torque about Z.
+        ragdoll.apply_impulse(1, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.2, 0.0));
+        let omega = ragdoll.bone_angular_velocity(1);
+        assert!(omega.z.abs() > 0.1, "angular velocity {omega:?}");
+        let momentum = ragdoll.angular_momentum(1);
+        // Angular impulse was offset x impulse = (0,.2,0)x(10,0,0) = (0,0,-2).
+        assert!((momentum.z + 2.0).abs() < 0.01, "momentum {momentum:?}");
+        assert!(ragdoll.mean_kinetic_energy() > before);
+    }
+
+    #[test]
+    fn self_collision_separates_crossed_limbs() {
+        // Two free chains crossing through each other with no
+        // gravity: self-collision must push the segments
+        // apart to capsule distance.
+        let bones = vec![
+            Bone::new("root_a", None, Vec3::ZERO, 5.0).with_radius(0.1),
+            Bone::new("tip_a", Some(0), Vec3::new(1.0, 0.0, 0.0), 1.0).with_radius(0.1),
+            Bone::new("root_b", None, Vec3::ZERO, 5.0).with_radius(0.1),
+            Bone::new("tip_b", Some(2), Vec3::new(0.0, 0.0, 1.0), 1.0).with_radius(0.1),
+        ];
+        let mut ragdoll = Ragdoll::new(bones);
+        ragdoll.gravity = Vec3::ZERO;
+        ragdoll.colliders.clear();
+        // Chain A along X at origin; chain B along Z crossing
+        // it at (0.5, 0, -0.5..0.5): segments intersect.
+        let mut pose = Pose::identity(4);
+        pose.positions = vec![
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.5, 1.0, -0.5),
+            Vec3::new(0.5, 1.0, 0.5),
+        ];
+        ragdoll.seed(&pose, Vec3::ZERO);
+        ragdoll.state = RagdollState::Active;
+        ragdoll.weights = vec![1.0; 4];
+        for _ in 0..120 {
+            ragdoll.update(1.0 / 60.0, &pose);
+        }
+        let after = ragdoll.physics_pose();
+        let (p1, p2) = closest_segment_segment(
+            after.positions[0],
+            after.positions[1],
+            after.positions[2],
+            after.positions[3],
+        );
+        let dist = p1.distance(p2);
+        assert!(
+            dist > 0.12,
+            "segments separated to {dist} (capsule min 0.17 soft)"
+        );
+        assert!(ragdoll.cost.self_collisions > 0);
+        assert!(ragdoll.cost.self_collision_pairs > 0);
+        // Tier 0 declares self-collision off.
+        assert!(!knobs_for_tier(0).self_collision);
+        assert!(knobs_for_tier(2).self_collision);
+    }
+
+    #[test]
+    fn self_collision_resting_humanoid_does_not_explode() {
+        let (mut ragdoll, anim) = standing();
+        ragdoll.activate(&anim, Vec3::ZERO, 1, Vec3::new(30.0, 10.0, 0.0));
+        for _ in 0..600 {
+            ragdoll.update(1.0 / 60.0, &anim);
+        }
+        let pose = ragdoll.physics_pose();
+        assert!(pose.positions.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert!(ragdoll.max_bone_error() < 0.05, "bone error {}", ragdoll.max_bone_error());
+        // Settled on the ground, not launched by self-collision.
+        assert!(pose.positions[0].y < 0.6, "pelvis y {}", pose.positions[0].y);
     }
 }
