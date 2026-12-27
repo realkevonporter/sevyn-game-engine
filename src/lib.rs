@@ -17,6 +17,7 @@
 pub mod adaptive;
 pub mod anim;
 pub mod anim_graph;
+pub mod block_compression;
 pub mod audio;
 pub mod avoidance;
 pub mod behavior;
@@ -43,6 +44,8 @@ pub mod net_prediction;
 pub mod perception;
 pub mod physics;
 pub mod png;
+#[cfg(feature = "wgpu")]
+pub mod depth_pyramid_gpu;
 #[cfg(feature = "wgpu")]
 pub mod gpu_virtual;
 #[cfg(feature = "wgpu")]
