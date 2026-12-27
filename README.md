@@ -769,3 +769,52 @@ tool paths. Hardware RT (RTX machine) and neural upscaler
 (Gate G0) still owed. Showcase + benchmarks:
 `cargo run --features wgpu --example render_depth_atlas
 -- out.png` (software adapter labeled).
+
+## v0.18.0 — ragdoll twist + vehicle actor kind
+
+Built 2026-12-27 on v0.17.0 (`ragdoll_twist`, `ragdoll`,
+`world`, `protocol`, `ts/engine.ts`, `sevyn-gamed`):
+
+- **Ragdoll swing/twist** (`ragdoll_twist`): swing/twist
+  decomposition (`q = swing * twist`), anatomical
+  swing-cone + asymmetric twist limits per joint class
+  (neck/spine/shoulder/elbow/forearm/wrist/hip/knee/
+  ankle/free) with soft-limit easing, per-bone
+  `TwistBoneState` orientation integration under
+  anisotropic capsule inertia with PD drive and
+  limit projection that removes into-the-stop velocity,
+  and `distribute_twist` chain spreading (forearm
+  pronation). `Ragdoll` carries one twist state per bone:
+  the axial component of angular velocity now integrates
+  into bone orientation in `derive_rotations`, bounded by
+  the joint-class budget (forearm ±85°, shin/knee ±8°) —
+  closing the stated gap where twist was tracked but
+  never integrated and limits were cone/hinge only.
+  `bone_twist_angle` / `bone_twist_state` expose it.
+  Honest limit: positional limit projection, not an
+  impulse joint solver; segment direction still owns
+  swing, full rigid orientation is the rigid export.
+- **Vehicle actor kind** (`world`/`protocol`/TS/daemon):
+  `{"kind":"vehicle"}` joins character/ragdoll/cloth in
+  the world protocol — the Underground player/traffic
+  sync kind. `pos`/`heading`/`vel` seed a real
+  `vehicle::Vehicle`; `steer`/`throttle`/`brake`/
+  `handbrake`/`nitro` drive `step_vehicle` for
+  `simSeconds` (stateless re-sim, tier-capped), or
+  `simSeconds: 0` renders exactly at the synced pose
+  with sender `pitch`/`roll`/`steerAngle`/`wheelSpin`
+  (per-frame sync path). Session sync applies unchanged:
+  stale `seq` rejected, dead-reckoned by `vel`. Daemon
+  renders body/cabin/steered+spun wheels/lights as
+  oriented meshes through the wgpu PBR path; reply stats
+  gain `actorsVehicle` + `vehicle:stateless-resim` /
+  `vehicle:synced-pose` labels. TS: `vehicleActor()`
+  builder, `undergroundWorld({actors})`,
+  `WorldReplyStats.actorsVehicle`, `worldLabel` counts
+  them. Honest limit: re-sim ground is flat at the
+  actor datum; collision stays with the sender's sim
+  (synced-pose path) — no daemon traffic AI.
+
+STATUS reports `"engineVersion":"0.18.0"`. Proof:
+`cargo run --features wgpu --example render_vehicle_actor
+-- out.png` (software adapter labeled). GF65 proof owed.

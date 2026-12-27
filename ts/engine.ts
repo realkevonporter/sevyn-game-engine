@@ -3825,7 +3825,7 @@ export interface WorldActor {
   seq?: number;
   /** Velocity m/s for daemon dead-reckoning. */
   vel?: [number, number, number];
-  kind: "character" | "ragdoll" | "cloth";
+  kind: "character" | "ragdoll" | "cloth" | "vehicle";
   pos: [number, number, number];
   rotY?: number;
   color?: [number, number, number];
@@ -3835,6 +3835,69 @@ export interface WorldActor {
   width?: number;
   height?: number;
   wind?: [number, number, number];
+  /** Vehicle (v0.18.0): heading radians, forward =
+   * (sin, cos) in xz. Falls back to rotY on the daemon. */
+  heading?: number;
+  /** Driver input for the daemon stateless re-sim
+   * (simSeconds > 0); ignored at simSeconds 0, which
+   * renders exactly at the synced pose. */
+  steer?: number;
+  throttle?: number;
+  brake?: number;
+  handbrake?: boolean;
+  nitro?: boolean;
+  /** Suspension attitude (pitch nose-up +, roll
+   * right-down +, radians) + render wheel state for
+   * the synced-pose path. */
+  pitch?: number;
+  roll?: number;
+  steerAngle?: number;
+  wheelSpin?: number;
+}
+
+/** Build a vehicle world actor from Underground vehicle
+ * state (v0.18.0 sync kind). `seq` must increase per id;
+ * the daemon rejects stale seqs and dead-reckons by vel.
+ * simSeconds 0 (default) = sender simulated, daemon
+ * renders the synced pose; >0 = daemon re-sims with the
+ * driver input for that long from the synced pose. */
+export function vehicleActor(opts: {
+  id: string;
+  seq: number;
+  pos: [number, number, number];
+  heading: number;
+  vel: [number, number, number];
+  color?: [number, number, number];
+  steer?: number;
+  throttle?: number;
+  brake?: number;
+  handbrake?: boolean;
+  nitro?: boolean;
+  pitch?: number;
+  roll?: number;
+  steerAngle?: number;
+  wheelSpin?: number;
+  simSeconds?: number;
+}): WorldActor {
+  return {
+    id: opts.id,
+    seq: opts.seq,
+    kind: "vehicle",
+    pos: opts.pos,
+    heading: opts.heading,
+    vel: opts.vel,
+    color: opts.color,
+    steer: opts.steer,
+    throttle: opts.throttle,
+    brake: opts.brake,
+    handbrake: opts.handbrake,
+    nitro: opts.nitro,
+    pitch: opts.pitch,
+    roll: opts.roll,
+    steerAngle: opts.steerAngle,
+    wheelSpin: opts.wheelSpin,
+    simSeconds: opts.simSeconds ?? 0,
+  };
 }
 export interface WorldStreaming {
   cellSize?: number;
@@ -3937,6 +4000,9 @@ export function undergroundWorld(opts: {
   timeHours?: number;
   pedestrians?: number;
   vehicles?: number;
+  /** Synced actors (v0.18.0: player + traffic vehicle
+   * actors via vehicleActor). */
+  actors?: WorldActor[];
 }): WorldRequest {
   const center = opts.center ?? [0, -80];
   return {
@@ -3952,6 +4018,7 @@ export function undergroundWorld(opts: {
       vehicles: opts.vehicles ?? 12,
       seed: 5, area: 140, center: [center[0], center[1] + 40],
     },
+    actors: opts.actors,
     streaming: { cellSize: 100, hlod: true, virtualGeometry: true, virtualTexture: true, gpuVirtual: true },
   };
 }
@@ -4037,6 +4104,7 @@ export interface WorldReplyStats {
   actorsCharacter?: number;
   actorsRagdoll?: number;
   actorsCloth?: number;
+  actorsVehicle?: number;
   streamingCells?: number;
   streamingDegraded?: boolean;
   actorSyncAccepted?: number;
@@ -4072,7 +4140,7 @@ export function worldLabel(reply: {
   if (w.vegetationInstances) parts.push(`vegetation ${w.vegetationInstances}`);
   if (w.crowdPedestrians || w.crowdVehicles)
     parts.push(`crowd ${w.crowdPedestrians ?? 0}p/${w.crowdVehicles ?? 0}v`);
-  const actors = (w.actorsCharacter ?? 0) + (w.actorsRagdoll ?? 0) + (w.actorsCloth ?? 0);
+  const actors = (w.actorsCharacter ?? 0) + (w.actorsRagdoll ?? 0) + (w.actorsCloth ?? 0) + (w.actorsVehicle ?? 0);
   if (actors) parts.push(`actors ${actors}`);
   const soft = reply.software ? ", software GL" : "";
   if (w.residentCells) parts.push(`resident ${w.residentCells} cells`);

@@ -8,7 +8,7 @@
 //! draft's 1-arg form (renamed — the two drafts disagreed
 //! on the signature under one name).
 
-use std::ops::{Add, Mul, Sub};
+use std::ops::{Add, Mul, Neg, Sub};
 
 pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo {
@@ -148,6 +148,12 @@ impl Mul<f32> for Vec3 {
         Self::new(self.x * s, self.y * s, self.z * s)
     }
 }
+impl Neg for Vec3 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z)
+    }
+}
 
 
 impl Vec2 {
@@ -178,6 +184,7 @@ impl Vec3 {
         let (s, c) = angle.sin_cos();
         self * c + axis.cross(self) * s + axis * (axis.dot(self) * (1.0 - c))
     }
+    pub fn is_finite(self) -> bool { self.x.is_finite() && self.y.is_finite() && self.z.is_finite() }
     pub fn to_array(self) -> [f32; 3] { [self.x, self.y, self.z] }
     pub fn from_array(a: [f32; 3]) -> Self { Self::new(a[0], a[1], a[2]) }
 }

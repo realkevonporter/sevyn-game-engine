@@ -61,6 +61,27 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
+              assert last.get("engineVersion") in (None, "0.18.0"), last
+              if last.get("ok"):
+                  # v0.18.0 vehicle actor over the socket:
+                  # synced pose + re-sim, then stale seq.
+                  payload = {"w":640,"h":360,"quads":[],
+                    "camera3d":{"eye":[10,6,16],"target":[0,1,-4],"fov":58},
+                    "world":{"v":1,"tier":1,"time":1,"sky":{"timeHours":17.8},
+                      "actors":[{"id":"player","seq":1,"kind":"vehicle","pos":[0,0,0],"heading":0.3,"vel":[1,0,8],"color":[0.2,0.4,0.9],"simSeconds":0},
+                                {"id":"traffic-1","seq":1,"kind":"vehicle","pos":[5,0,-10],"heading":3.1,"throttle":1,"simSeconds":1}]}}
+                  r = ask("RENDER 1 " + json.dumps(payload))
+                  print("RENDER vehicle:", r.get("ok"), r.get("world"))
+                  assert r.get("ok"), r
+                  assert r["world"]["actorsVehicle"] == 2, r
+                  assert r["world"]["actorSyncAccepted"] == 2, r
+                  payload["world"]["time"] = 2
+                  payload["world"]["actors"][0]["seq"] = 0
+                  payload["world"]["actors"][0]["pos"] = [99,0,99]
+                  r2 = ask("RENDER 1 " + json.dumps(payload))
+                  print("RENDER vehicle stale:", r2.get("ok"), r2.get("world"))
+                  assert r2.get("ok"), r2
+                  assert r2["world"]["actorSyncStale"] >= 1, r2
               assert proc.poll() is None, "daemon died during probe"
           finally:
               proc.terminate()
@@ -102,3 +123,15 @@ jobs:
           cargo run --features textures --bin sevyn-cook -- "$RUNNER_TEMP/underground-models/car-coupe.glb" --out "$RUNNER_TEMP/cooked-car"
           cargo run --example gen_sounds -- "$RUNNER_TEMP/underground-sounds" engine-high nitro night-loop
           ls -l "$RUNNER_TEMP/underground-sounds"
+      - name: Vehicle actor render (v0.18.0, llvmpipe screenshot)
+        run: |
+          cargo run --features wgpu --example render_vehicle_actor -- "$RUNNER_TEMP/vehicle-actor.png" | tee "$RUNNER_TEMP/vehicle-actor.log"
+          grep -q '"actorsVehicle":3' "$RUNNER_TEMP/vehicle-actor.log"
+          grep -q "lit_px=" "$RUNNER_TEMP/vehicle-actor.log" && ls -l "$RUNNER_TEMP/vehicle-actor.png" || grep -q "honest skip" "$RUNNER_TEMP/vehicle-actor.log"
+      - name: Upload vehicle actor screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vehicle-actor-llvmpipe
+          path: ${{ runner.temp }}/vehicle-actor.png
+          if-no-files-found: ignore

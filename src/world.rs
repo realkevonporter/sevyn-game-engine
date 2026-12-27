@@ -14,7 +14,7 @@
 //! Honest labels (also returned in stats): vegetation/crowd are
 //! CPU-merged meshes, not GPU instancing; water is a
 //! CPU-displaced Gerstner grid, not a water shader; sky is a
-//! gradient dome; ragdoll/cloth are stateless re-sims per frame
+//! gradient dome; ragdoll/cloth/vehicle are stateless re-sims per frame
 //! (same inputs = same pose, no daemon actor state);
 //! virtual-geometry/VT residency for procedural meshes is
 //! planned-only — knobs are parsed, budgets checked, caps
@@ -38,6 +38,9 @@ use crate::terrain::{
 use crate::vegetation::{
     scatter_for_quality, wind_sway, DensityMask, ScatterParams, VegetationCounters,
     VegetationQuality, WindParams,
+};
+use crate::vehicle::{
+    step_vehicle, Vehicle, VehicleInput, VehicleSpec, REST_HEIGHT, VEHICLE_FIXED_DT, WHEEL_RADIUS,
 };
 use crate::virtual_geometry::VirtualGeometryConfig;
 use crate::virtual_texture::VirtualTextureConfig;
@@ -104,6 +107,14 @@ pub enum ActorKind {
     Character,
     Ragdoll,
     Cloth,
+    /// v0.18.0: a real `vehicle::Vehicle` actor — the
+    /// Underground player/traffic sync kind. Stateless
+    /// re-sim like ragdoll/cloth: `pos`/`heading`/`vel`
+    /// seed the car, `steer`/`throttle`/`brake`/
+    /// `handbrake`/`nitro` drive `step_vehicle` for
+    /// `simSeconds` (0 = render exactly at the synced
+    /// pose, the per-frame Underground sync path).
+    Vehicle,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +137,25 @@ pub struct ActorReq {
     pub width_m: f32,
     pub height_m: f32,
     pub wind: [f32; 3],
+    /// Vehicle (v0.18.0): heading radians, forward =
+    /// (sin, cos) in xz (vehicle.rs / Underground
+    /// convention). Falls back to `rot_y` when absent.
+    pub heading: f32,
+    /// Driver input for the stateless re-sim.
+    pub steer: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: bool,
+    pub nitro: bool,
+    /// Body attitude from the sender's suspension sim
+    /// (pitch nose-up +, roll right-down +, radians);
+    /// the re-sim adds its own on top when simSeconds > 0.
+    pub pitch: f32,
+    pub roll: f32,
+    /// Front-wheel steer angle + wheel spin for rendering
+    /// when simSeconds == 0 (sender already simulated).
+    pub steer_angle: f32,
+    pub wheel_spin: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +297,7 @@ pub fn parse_world(root: &Json) -> Result<Option<WorldRequest>, String> {
                 Some("character") => ActorKind::Character,
                 Some("ragdoll") => ActorKind::Ragdoll,
                 Some("cloth") => ActorKind::Cloth,
+                Some("vehicle") => ActorKind::Vehicle,
                 other => return Err(format!("world.actors[{i}] unknown kind {other:?}")),
             };
             let pos = a
@@ -296,6 +327,19 @@ pub fn parse_world(root: &Json) -> Result<Option<WorldRequest>, String> {
                     .get("wind")
                     .and_then(|c| c.as_f32s::<3>())
                     .unwrap_or([3.0, 0.0, 1.0]),
+                heading: f32_of(
+                    a.get("heading"),
+                    f32_of(a.get("rotY"), 0.0),
+                ),
+                steer: f32_of(a.get("steer"), 0.0).clamp(-1.0, 1.0),
+                throttle: clamp01(f32_of(a.get("throttle"), 0.0)),
+                brake: clamp01(f32_of(a.get("brake"), 0.0)),
+                handbrake: bool_of(a.get("handbrake"), false),
+                nitro: bool_of(a.get("nitro"), false),
+                pitch: f32_of(a.get("pitch"), 0.0).clamp(-1.2, 1.2),
+                roll: f32_of(a.get("roll"), 0.0).clamp(-1.2, 1.2),
+                steer_angle: f32_of(a.get("steerAngle"), 0.0).clamp(-1.0, 1.0),
+                wheel_spin: f32_of(a.get("wheelSpin"), 0.0),
             });
         }
     }
@@ -573,6 +617,7 @@ pub struct WorldStats {
     pub actors_character: usize,
     pub actors_ragdoll: usize,
     pub actors_cloth: usize,
+    pub actors_vehicle: usize,
     pub actor_sim_steps: usize,
     pub streaming_cells: usize,
     pub streaming_degraded: bool,
@@ -611,7 +656,7 @@ impl WorldStats {
              \"skyDrivesLights\":{},\"vegetationInstances\":{},\
              \"crowdPedestrians\":{},\"crowdVehicles\":{},\"crowdPedCap\":{},\
              \"crowdVehicleCap\":{},\"actorsCharacter\":{},\"actorsRagdoll\":{},\
-             \"actorsCloth\":{},\"actorSimSteps\":{},\"streamingCells\":{},\
+             \"actorsCloth\":{},\"actorsVehicle\":{},\"actorSimSteps\":{},\"streamingCells\":{},\
              \"streamingDegraded\":{},\"actorSyncAccepted\":{},\"actorSyncStale\":{},\
              \"actorsTracked\":{},\"residentCells\":{},\"residentBytes\":{},\
              \"residencyEvicted\":{},\"residencyRejected\":{},\
@@ -634,6 +679,7 @@ impl WorldStats {
             self.actors_character,
             self.actors_ragdoll,
             self.actors_cloth,
+            self.actors_vehicle,
             self.actor_sim_steps,
             self.streaming_cells,
             self.streaming_degraded,
@@ -804,6 +850,34 @@ impl MeshBuilder {
         self.tri(ca[0], ca[3], ca[2]);
         self.tri(cb[0], cb[1], cb[2]);
         self.tri(cb[0], cb[2], cb[3]);
+    }
+    /// Oriented box: centre `c`, half extents `h` along the
+    /// orthonormal basis axes (vehicle body/cabin/wheels).
+    fn box_oriented(&mut self, c: Vec3, h: Vec3, axes: [Vec3; 3]) {
+        let corner = |sx: f32, sy: f32, sz: f32| {
+            c + axes[0] * (sx * h.x) + axes[1] * (sy * h.y) + axes[2] * (sz * h.z)
+        };
+        let v = [
+            corner(-1.0, -1.0, -1.0),
+            corner(1.0, -1.0, -1.0),
+            corner(1.0, 1.0, -1.0),
+            corner(-1.0, 1.0, -1.0),
+            corner(-1.0, -1.0, 1.0),
+            corner(1.0, -1.0, 1.0),
+            corner(1.0, 1.0, 1.0),
+            corner(-1.0, 1.0, 1.0),
+        ];
+        for (a, b, cc, d) in [
+            (0, 1, 2, 3),
+            (5, 4, 7, 6),
+            (4, 0, 3, 7),
+            (1, 5, 6, 2),
+            (3, 2, 6, 7),
+            (4, 5, 1, 0),
+        ] {
+            self.tri(v[a], v[b], v[cc]);
+            self.tri(v[a], v[cc], v[d]);
+        }
     }
     fn finish(self, name: &str, color: [f32; 4], roughness: f32) -> DrawMesh {
         draw_mesh(name, self.vertices, self.indices, color, roughness)
@@ -1494,6 +1568,139 @@ pub fn build_world_session(
                     cast_shadow: true,
                 });
             }
+            ActorKind::Vehicle => {
+                stats.actors_vehicle += 1;
+                // Real vehicle sim (v0.18.0): seed from the
+                // synced pose/velocity, drive with the
+                // actor's input for simSeconds on flat
+                // ground at the actor's datum. simSeconds 0
+                // renders exactly at the synced pose (the
+                // Underground per-frame sync path: sender
+                // simulated, daemon renders + dead-reckons
+                // stale seqs via the session above).
+                let spec = VehicleSpec::stock();
+                let mut car = Vehicle::new(base[0], base[2], actor.heading, &spec);
+                car.y = base[1] + REST_HEIGHT;
+                car.vx = actor.vel[0];
+                car.vy = actor.vel[1];
+                car.vz = actor.vel[2];
+                car.steer_angle = actor.steer_angle;
+                car.wheel_spin = actor.wheel_spin;
+                let steps = ((actor.sim_seconds / VEHICLE_FIXED_DT).round() as usize).min(
+                    match tier {
+                        0 => 60,
+                        1 => 120,
+                        _ => 180,
+                    },
+                );
+                if steps > 0 {
+                    let input = VehicleInput {
+                        steer: actor.steer,
+                        throttle: actor.throttle,
+                        brake: actor.brake,
+                        handbrake: actor.handbrake,
+                        nitro: actor.nitro,
+                        shift_up: false,
+                        shift_down: false,
+                    };
+                    let ground = base[1];
+                    for _ in 0..steps {
+                        step_vehicle(&mut car, &spec, &input, &|_, _| ground, VEHICLE_FIXED_DT);
+                    }
+                    stats.actor_sim_steps += steps;
+                    stats.labels.push("vehicle:stateless-resim");
+                } else {
+                    stats.labels.push("vehicle:synced-pose");
+                }
+                // Body basis: forward (sin,cos) heading,
+                // pitch/roll attitude (sender + re-sim).
+                let (fx, fz) = car.forward();
+                let (rx, rz) = car.right();
+                let pitch = actor.pitch + car.pitch;
+                let roll = actor.roll + car.roll;
+                let forward = Vec3::new(fx * pitch.cos(), pitch.sin(), fz * pitch.cos()).normalized();
+                let right0 = Vec3::new(rx, 0.0, rz);
+                let up0 = forward.cross(right0).normalized();
+                let right = (right0 * roll.cos() + up0 * roll.sin()).normalized();
+                let up = right.cross(forward).normalized();
+                let centre = Vec3::new(car.x, car.y, car.z);
+                let axes = [right, up, forward];
+                let mut body = MeshBuilder::new();
+                // Lower body + nose taper block + rear deck.
+                body.box_oriented(centre + up * 0.18, Vec3::new(0.92, 0.30, 2.20), axes);
+                body.box_oriented(
+                    centre + forward * 1.95 + up * 0.05,
+                    Vec3::new(0.86, 0.20, 0.45),
+                    axes,
+                );
+                body.box_oriented(
+                    centre - forward * 1.95 + up * 0.34,
+                    Vec3::new(0.90, 0.10, 0.40),
+                    axes,
+                );
+                let mut cabin = MeshBuilder::new();
+                cabin.box_oriented(
+                    centre - forward * 0.15 + up * 0.62,
+                    Vec3::new(0.80, 0.28, 1.05),
+                    axes,
+                );
+                // Wheels: front pair steered, all spun.
+                let mut wheels = MeshBuilder::new();
+                for (side, front_axle) in [(-1.0f32, true), (1.0, true), (-1.0, false), (1.0, false)] {
+                    let steer = if front_axle { car.steer_angle } else { 0.0 };
+                    let wf = (forward * steer.cos() + right * steer.sin()).normalized();
+                    let wr = (right * steer.cos() - forward * steer.sin()).normalized();
+                    let hub = centre
+                        + right * (side * 0.88)
+                        + forward * (if front_axle { 1.42 } else { -1.42 })
+                        - up * (REST_HEIGHT - WHEEL_RADIUS + 0.02);
+                    // Spin shows as a spoke box rotating in
+                    // the wheel plane.
+                    let spoke_dir = (wf * car.wheel_spin.cos() + up * car.wheel_spin.sin()).normalized();
+                    let spoke_side = wr.cross(spoke_dir).normalized();
+                    wheels.box_oriented(
+                        hub,
+                        Vec3::new(0.14, WHEEL_RADIUS, WHEEL_RADIUS),
+                        [wr, up, wf],
+                    );
+                    wheels.box_oriented(
+                        hub + wr * (side * 0.15),
+                        Vec3::new(0.03, 0.07, WHEEL_RADIUS * 0.92),
+                        [wr, spoke_side, spoke_dir],
+                    );
+                }
+                // Headlight / taillight emissive-look blocks
+                // (bright albedo; real emissive is the model
+                // path's job).
+                let mut lights = MeshBuilder::new();
+                for side in [-1.0f32, 1.0] {
+                    lights.box_oriented(
+                        centre + right * (side * 0.62) + forward * 2.38 + up * 0.12,
+                        Vec3::new(0.22, 0.09, 0.05),
+                        axes,
+                    );
+                }
+                let mut tail = MeshBuilder::new();
+                tail.box_oriented(
+                    centre - forward * 2.38 + up * 0.22,
+                    Vec3::new(0.78, 0.08, 0.05),
+                    axes,
+                );
+                draws.push(WorldDraw {
+                    model: model(
+                        "world-vehicle",
+                        vec![
+                            body.finish("world-vehicle-body", color, 0.35),
+                            cabin.finish("world-vehicle-cabin", [0.08, 0.10, 0.14, 1.0], 0.15),
+                            wheels.finish("world-vehicle-wheels", [0.05, 0.05, 0.06, 1.0], 0.9),
+                            lights.finish("world-vehicle-headlights", [1.0, 0.95, 0.80, 1.0], 0.4),
+                            tail.finish("world-vehicle-taillights", [0.85, 0.08, 0.10, 1.0], 0.4),
+                        ],
+                    ),
+                    sort_z: car.z,
+                    cast_shadow: true,
+                });
+            }
         }
     }
     stats.labels.sort_unstable();
@@ -1719,5 +1926,76 @@ mod tests {
         // Bad cinematic shape errors, never panics.
         let root = crate::json::parse(r#"{"world":{"cinematic":{"camera":[{"t":0}]}}}"#).unwrap();
         assert!(parse_world(&root).is_err());
+    }
+
+    #[test]
+    fn vehicle_actor_resims_and_syncs() {
+        // v0.18.0 vehicle kind: throttle re-sim moves the
+        // car along its heading; simSeconds 0 renders the
+        // synced pose; stats/labels/json carry it.
+        let parked = parse(
+            r#"{"world":{"tier":1,"actors":[
+                {"id":"player","seq":1,"kind":"vehicle","pos":[0,0,0],"heading":0,
+                 "color":[0.2,0.4,0.9],"simSeconds":0}]}}"#,
+        );
+        let driven = parse(
+            r#"{"world":{"tier":1,"actors":[
+                {"id":"player","seq":2,"kind":"vehicle","pos":[0,0,0],"heading":0,
+                 "throttle":1,"simSeconds":2}]}}"#,
+        );
+        assert_eq!(parked.actors[0].kind, ActorKind::Vehicle);
+        let centroid_z = |req: &WorldRequest| -> f32 {
+            let build = build_world(req, [0.0, 5.0, -20.0]);
+            assert_eq!(build.stats.actors_vehicle, 1);
+            assert!(build.stats.to_json().contains("\"actorsVehicle\":1"));
+            let (mut sum, mut n) = (0.0f32, 0usize);
+            for draw in &build.draws {
+                assert_eq!(draw.model.name, "world-vehicle");
+                assert!(draw.model.triangle_count() > 50);
+                for mesh in &draw.model.meshes {
+                    for v in &mesh.vertices {
+                        sum += v.pos[2];
+                        n += 1;
+                    }
+                }
+            }
+            sum / n.max(1) as f32
+        };
+        let z0 = centroid_z(&parked);
+        let z1 = centroid_z(&driven);
+        // Heading 0 forward is +Z; 2s full throttle travels
+        // metres, not centimetres.
+        assert!(z1 - z0 > 3.0, "vehicle re-sim moved {z0} -> {z1}");
+        let b = build_world(&driven, [0.0, 5.0, -20.0]);
+        assert!(b.stats.labels.contains(&"vehicle:stateless-resim"));
+        assert!(b.stats.actor_sim_steps >= 100);
+        let b0 = build_world(&parked, [0.0, 5.0, -20.0]);
+        assert!(b0.stats.labels.contains(&"vehicle:synced-pose"));
+        // Steering input turns the re-sim off the +Z line.
+        let steered = parse(
+            r#"{"world":{"tier":1,"actors":[
+                {"kind":"vehicle","pos":[0,0,0],"heading":0,"vel":[0,0,20],
+                 "steer":1,"throttle":0.5,"simSeconds":1}]}}"#,
+        );
+        let bs = build_world(&steered, [0.0, 5.0, -20.0]);
+        let xs: Vec<f32> = bs.draws.iter().flat_map(|d| d.model.meshes.iter()
+            .flat_map(|m| m.vertices.iter().map(|v| v.pos[0]))).collect();
+        let mean_x = xs.iter().sum::<f32>() / xs.len() as f32;
+        assert!(mean_x.abs() > 0.5, "steered vehicle left the line: mean_x {mean_x}");
+        // Session sync: stale vehicle seq dead-reckons by vel.
+        let mut session = WorldSession::new();
+        let f1 = parse(r#"{"world":{"tier":1,"time":10,"actors":[
+            {"id":"traffic-1","seq":5,"kind":"vehicle","pos":[0,0,0],"heading":0,"vel":[0,0,10],"simSeconds":0}]}}"#);
+        let s1 = build_world_session(&f1, [0.0, 5.0, -20.0], Some(&mut session));
+        assert_eq!(s1.stats.actor_sync_accepted, 1);
+        assert_eq!(s1.stats.actors_vehicle, 1);
+        let f2 = parse(r#"{"world":{"tier":1,"time":11,"actors":[
+            {"id":"traffic-1","seq":3,"kind":"vehicle","pos":[99,0,99],"heading":0,"vel":[0,0,0],"simSeconds":0}]}}"#);
+        let s2 = build_world_session(&f2, [0.0, 5.0, -20.0], Some(&mut session));
+        assert_eq!(s2.stats.actor_sync_stale, 1);
+        let zs: Vec<f32> = s2.draws.iter().flat_map(|d| d.model.meshes.iter()
+            .flat_map(|m| m.vertices.iter().map(|v| v.pos[2]))).collect();
+        assert!(zs.iter().all(|z| *z < 30.0), "stale vehicle must not teleport");
+        assert!(zs.iter().any(|z| *z > 5.0), "vehicle dead-reckoned forward");
     }
 }
