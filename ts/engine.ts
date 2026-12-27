@@ -918,7 +918,14 @@ export function surfaceLabel(reply: {
     // different faults — label them differently; the first two
     // heal on their own and the app keeps re-probing.
     if (reply.code === "game-unavailable")
-      return "game service unreachable — retrying";
+      // Keep the host's errno detail (e.g. connect refused vs
+      // socket missing vs timeout) — discarding it left the HUD
+      // unable to distinguish a dead daemon from a stolen/stale
+      // socket (GF65 dark games, v0.19.0).
+      return (
+        "game service unreachable — retrying" +
+        (reply.error ? ": " + reply.error : "")
+      );
     if (reply.code === "probing")
       return "game service probing GPU adapter — retrying";
     return "no wgpu adapter: " + (reply.error ?? "unknown");

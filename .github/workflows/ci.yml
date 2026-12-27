@@ -51,6 +51,13 @@ jobs:
           import json, os, socket, subprocess, time
           sock = os.path.join(os.environ["RUNNER_TEMP"], "sevyn-game-ci.sock")
           env = dict(os.environ, SEVYN_GAME_SOCK=sock)
+          # v0.19.0 crash marker: pretend a previous daemon died
+          # in in-process hardware renderer creation. This start
+          # must force the labeled software path, and a clean
+          # creation must clear the marker.
+          marker = os.path.join(os.environ["RUNNER_TEMP"],
+                                "sevyn-gamed-renderer-creating")
+          with open(marker, "w") as f: f.write("hardware\npid=0\n")
           proc = subprocess.Popen(["./target/release/sevyn-gamed"], env=env)
           def ask(line):
               # RENDER on llvmpipe first frame takes >2s and
@@ -77,7 +84,9 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
-              assert last.get("engineVersion") in (None, "0.18.0"), last
+              assert last.get("engineVersion") in (None, "0.19.0"), last
+              if last.get("ok"):
+                  assert not os.path.exists(marker), "crash marker not cleared after clean creation"
               if last.get("ok"):
                   # v0.18.0 vehicle actor over the socket:
                   # synced pose + re-sim, then stale seq.
@@ -98,6 +107,15 @@ jobs:
                   print("RENDER vehicle stale:", r2.get("ok"), r2.get("world"))
                   assert r2.get("ok"), r2
                   assert r2["world"]["actorSyncStale"] >= 1, r2
+              # v0.19.0 duplicate spawn: a second sevyn-gamed on
+              # the same socket must log already-running, exit 0,
+              # and NOT unlink the live daemon's socket.
+              dup = subprocess.run(["./target/release/sevyn-gamed"], env=env,
+                                   capture_output=True, text=True, timeout=30)
+              print("duplicate spawn:", dup.returncode, dup.stderr.strip())
+              assert dup.returncode == 0, dup
+              assert "already running" in dup.stderr, dup.stderr
+              assert ask("PING")["ok"], "live daemon unreachable after duplicate spawn"
               assert proc.poll() is None, "daemon died during probe"
           finally:
               proc.terminate()

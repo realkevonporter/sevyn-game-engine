@@ -49,8 +49,17 @@
 //! reply gains "world" stats, STATUS gains worldProtocol:1.
 //! v0.18.0: "vehicle" actor kind (Underground player/traffic
 //! sync: synced pose or stateless step_vehicle re-sim,
-//! session seq/dead-reckoning applies); STATUS engineVersion
-//! 0.18.0.
+//! session seq/dead-reckoning applies).
+//! v0.19.0: socket ownership probe (a duplicate spawn that
+//! finds a live daemon on the socket logs already-running and
+//! exits 0 WITHOUT unlinking — unlinking stole the socket from
+//! the supervisor's daemon, and if the duplicate then died in
+//! renderer creation the original was unreachable and never
+//! respawned) + renderer crash marker (written before the
+//! in-process WgpuRenderer::new, cleared on success/clean
+//! failure; a marker left by a segfault/abort forces the
+//! labeled software-GL path on the next start instead of
+//! crashing on hardware again). STATUS engineVersion 0.19.0.
 //! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -152,6 +161,9 @@ impl Segment {
 }
 
 struct Daemon {
+    /// Socket path this daemon owns; the renderer crash marker
+    /// lives next to it (see renderer_marker_path).
+    sock: String,
     /// None = adapter probe still running on the background
     /// thread (STATUS answers "probing" immediately); Some(Err)
     /// = final failure with both probe reasons, retried after a
@@ -276,7 +288,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.18.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.19.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -341,7 +353,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.18.0\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.19.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -366,7 +378,7 @@ impl Daemon {
                 )
             }
             Some(Err(e)) => format!(
-                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.19.0\",\"pid\":{},{}}}",
                 json_escape(e),
                 std::process::id(),
                 self.present_label()
@@ -415,7 +427,7 @@ impl Daemon {
             eprintln!("GAMED retrying adapter probe");
             self.renderer = None;
             self.renderer_retry_at = None;
-            self.renderer_rx = Some(spawn_renderer_probe());
+            self.renderer_rx = Some(spawn_renderer_probe(self.sock.clone()));
         }
     }
 
@@ -1222,19 +1234,151 @@ fn probe_child(software: bool) -> Result<String, String> {
     }
 }
 
+/// Which adapter path an in-process renderer creation takes.
+/// Recorded in the crash marker so the next start knows what
+/// crashed: hardware crash -> force software; software crash ->
+/// do not create in-process again (daemon stays up, labeled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RendererMode {
+    Hardware,
+    Software,
+}
+
+impl RendererMode {
+    fn label(self) -> &'static str {
+        match self {
+            RendererMode::Hardware => "hardware",
+            RendererMode::Software => "software",
+        }
+    }
+
+    /// Marker contents are "<mode>\npid=<pid>\n". Anything that
+    /// is not recognizably a software marker is treated as a
+    /// hardware crash — the safe direction is forcing software.
+    fn parse_marker(content: &str) -> RendererMode {
+        match content.lines().next().map(str::trim) {
+            Some("software") => RendererMode::Software,
+            _ => RendererMode::Hardware,
+        }
+    }
+}
+
+/// Crash marker location: SEVYN_GAMED_RENDERER_MARKER override,
+/// else next to the socket (default socket /run/sevyn-game.sock
+/// -> /run/sevyn-gamed-renderer-creating; /run is tmpfs, so a
+/// reboot clears it).
+fn renderer_marker_path(sock: &str) -> String {
+    match std::env::var("SEVYN_GAMED_RENDERER_MARKER") {
+        Ok(p) if !p.is_empty() => p,
+        _ => marker_path_next_to_socket(sock),
+    }
+}
+
+fn marker_path_next_to_socket(sock: &str) -> String {
+    match std::path::Path::new(sock).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir
+            .join("sevyn-gamed-renderer-creating")
+            .to_string_lossy()
+            .into_owned(),
+        _ => "sevyn-gamed-renderer-creating".to_string(),
+    }
+}
+
+/// The marker a previous process left behind, if any. Absent =
+/// last in-process creation succeeded or failed cleanly (or
+/// never ran). Present = it segfaulted/aborted mid-creation,
+/// because the marker is cleared on every clean return.
+fn read_renderer_marker(path: &str) -> Option<RendererMode> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(RendererMode::parse_marker(&content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Exists but unreadable: assume a crash, force software.
+        Err(_) => Some(RendererMode::Hardware),
+    }
+}
+
+fn write_renderer_marker(path: &str, mode: RendererMode) {
+    let content = format!("{}\npid={}\n", mode.label(), std::process::id());
+    if let Err(e) = std::fs::write(path, content) {
+        // Never block games on the marker, but say so: without
+        // it a creation crash will retry the same path.
+        eprintln!("GAMED cannot write renderer crash marker {path}: {e}");
+    }
+}
+
+fn clear_renderer_marker(path: &str) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// What create_renderer_safely should do, given the env force
+/// flag and any crash marker a previous process left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RendererPlan {
+    /// No marker: hardware probe child first, software fallback.
+    HardwareFirst,
+    /// Env-forced, or a hardware creation crashed last time:
+    /// software GL only (labeled software in STATUS).
+    SoftwareOnly,
+    /// A software creation already crashed in-process: creating
+    /// again would crash-loop the daemon. Stay up, report
+    /// no-adapter with the reason, keep the marker.
+    RefuseSoftwareCrash,
+}
+
+fn renderer_plan(force_software: bool, marker: Option<RendererMode>) -> RendererPlan {
+    match marker {
+        Some(RendererMode::Software) => RendererPlan::RefuseSoftwareCrash,
+        Some(RendererMode::Hardware) => RendererPlan::SoftwareOnly,
+        None if force_software => RendererPlan::SoftwareOnly,
+        None => RendererPlan::HardwareFirst,
+    }
+}
+
 /// Background renderer creation: hardware probe child first;
 /// on failure/crash, software-GL probe child (llvmpipe, labeled
 /// software); only then create the renderer in THIS process,
 /// with the winning env already set before any EGL init here.
 /// catch_unwind is belt-and-braces for unwind builds — release
 /// is panic=abort, which is exactly why the probe is a child.
-fn create_renderer_safely() -> Result<WgpuRenderer, String> {
+/// The probe child passing does not guarantee the in-process
+/// creation survives (driver state differs), so a crash marker
+/// is written immediately before WgpuRenderer::new and cleared
+/// on success/clean failure: a marker still present at the
+/// next start means creation crashed the daemon, and that
+/// start forces the labeled software path instead of crashing
+/// on hardware again (GF65 dark games, v0.19.0).
+fn create_renderer_safely(sock: &str) -> Result<WgpuRenderer, String> {
     let force_software = std::env::var("SEVYN_GAMED_FORCE_SOFTWARE")
         .map(|v| v == "1")
         .unwrap_or(false);
+    let marker = renderer_marker_path(sock);
+    let prior_crash = read_renderer_marker(&marker);
     let mut reasons: Vec<String> = Vec::new();
-    let mut software = force_software;
-    if !force_software {
+    let mut software = match renderer_plan(force_software, prior_crash) {
+        RendererPlan::RefuseSoftwareCrash => {
+            return Err(format!(
+                "no wgpu adapter (renderer creation previously crashed in-process \
+                 even on software GL; crash marker {marker} kept, not retrying \
+                 creation — daemon stays up; clear the marker or reboot to retry)"
+            ));
+        }
+        RendererPlan::SoftwareOnly => {
+            if prior_crash.is_some() {
+                eprintln!(
+                    "GAMED renderer crash marker {marker} present: previous \
+                     in-process creation crashed; forcing software GL"
+                );
+                reasons.push(
+                    "hardware: previous in-process renderer creation crashed \
+                     (crash marker left behind), forced software GL"
+                        .to_string(),
+                );
+            }
+            true
+        }
+        RendererPlan::HardwareFirst => false,
+    };
+    if !software {
         match probe_child(false) {
             Ok(info) => eprintln!("GAMED hardware probe ok: {info}"),
             Err(e) => {
@@ -1254,11 +1398,25 @@ fn create_renderer_safely() -> Result<WgpuRenderer, String> {
             }
             Err(e) => {
                 reasons.push(format!("software GL: {e}"));
+                // A prior-crash marker is deliberately kept here:
+                // hardware already crashed in-process once, so
+                // retries stay software-only until a creation
+                // succeeds cleanly (which clears it) or reboot.
                 return Err(format!("no wgpu adapter ({})", reasons.join("; ")));
             }
         }
     }
-    match std::panic::catch_unwind(WgpuRenderer::new) {
+    let mode = if software {
+        RendererMode::Software
+    } else {
+        RendererMode::Hardware
+    };
+    write_renderer_marker(&marker, mode);
+    let created = std::panic::catch_unwind(WgpuRenderer::new);
+    // Reached only on success or clean failure — a segfault or
+    // abort inside creation leaves the marker for the next start.
+    clear_renderer_marker(&marker);
+    match created {
         Ok(Ok(r)) => Ok(r),
         Ok(Err(e)) => Err(format!(
             "no wgpu adapter (probe passed but renderer creation failed: {e})"
@@ -1267,12 +1425,114 @@ fn create_renderer_safely() -> Result<WgpuRenderer, String> {
     }
 }
 
-fn spawn_renderer_probe() -> Receiver<Result<WgpuRenderer, String>> {
+fn spawn_renderer_probe(sock: String) -> Receiver<Result<WgpuRenderer, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(create_renderer_safely());
+        let _ = tx.send(create_renderer_safely(&sock));
     });
     rx
+}
+
+/// What already sits at the socket path, probed by connecting.
+/// A live daemon accepts (or queues) the probe connection and
+/// serve_client drops it at EOF; a stale socket file left by a
+/// dead daemon refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExistingSocket {
+    Live,
+    Absent,
+    /// Refused: the file is stale. Carries the file identity so
+    /// claim_socket only unlinks the exact file it probed, never
+    /// a live socket another daemon bound in the meantime.
+    Stale {
+        dev: u64,
+        ino: u64,
+    },
+    /// Connect failed some other way (permissions, ...). Never
+    /// unlink on a guess: the socket may belong to a live daemon
+    /// we merely cannot reach.
+    Unprobeable(String),
+}
+
+fn probe_existing_socket(sock: &str) -> ExistingSocket {
+    use std::os::unix::fs::MetadataExt;
+    match UnixStream::connect(sock) {
+        Ok(_) => ExistingSocket::Live,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExistingSocket::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            match std::fs::metadata(sock) {
+                Ok(m) => ExistingSocket::Stale {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                },
+                Err(_) => ExistingSocket::Absent,
+            }
+        }
+        Err(e) => ExistingSocket::Unprobeable(e.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaimError {
+    /// A live daemon already owns the socket: duplicate spawn,
+    /// exit 0 without touching it.
+    AlreadyRunning,
+    Failed(String),
+}
+
+/// Bind the daemon socket without ever stealing it from a live
+/// daemon. The old unconditional remove_file + bind let a
+/// duplicate spawn unlink the supervisor daemon's socket; if
+/// the duplicate then died in renderer creation, the original
+/// was alive but unreachable and the supervisor never respawned
+/// it (GF65 dark games, v0.19.0). Only a refused (stale) socket
+/// file is removed, and only the exact file that was probed.
+fn claim_socket(sock: &str) -> Result<UnixListener, ClaimError> {
+    use std::os::unix::fs::MetadataExt;
+    // Bounded retries cover the race where another daemon binds
+    // or removes the socket between our probe and our bind:
+    // re-probe and let the new state decide.
+    for _ in 0..3 {
+        match probe_existing_socket(sock) {
+            ExistingSocket::Live => return Err(ClaimError::AlreadyRunning),
+            ExistingSocket::Unprobeable(e) => {
+                return Err(ClaimError::Failed(format!(
+                    "cannot probe existing socket {sock}: {e}; not unlinking it"
+                )));
+            }
+            ExistingSocket::Absent => match UnixListener::bind(sock) {
+                Ok(listener) => return Ok(listener),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => {
+                    return Err(ClaimError::Failed(format!("cannot bind {sock}: {e}")));
+                }
+            },
+            ExistingSocket::Stale { dev, ino } => {
+                match std::fs::metadata(sock) {
+                    Ok(m) if m.dev() == dev && m.ino() == ino => {
+                        let _ = std::fs::remove_file(sock);
+                    }
+                    // Replaced or removed since the probe: the
+                    // file now there is not the stale one we
+                    // verified. Re-probe instead of unlinking.
+                    _ => continue,
+                }
+                match UnixListener::bind(sock) {
+                    Ok(listener) => return Ok(listener),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(e) => {
+                        return Err(ClaimError::Failed(format!("cannot bind {sock}: {e}")));
+                    }
+                }
+            }
+        }
+    }
+    match probe_existing_socket(sock) {
+        ExistingSocket::Live => Err(ClaimError::AlreadyRunning),
+        _ => Err(ClaimError::Failed(format!(
+            "socket {sock} kept changing while claiming it"
+        ))),
+    }
 }
 
 /// `--adapter-probe`: create a renderer and report one line.
@@ -1411,11 +1671,17 @@ fn main() {
     }
     let sock =
         std::env::var("SEVYN_GAME_SOCK").unwrap_or_else(|_| "/run/sevyn-game.sock".to_string());
-    let _ = std::fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
+    let listener = match claim_socket(&sock) {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("GAMED cannot bind {sock}: {e}");
+        Err(ClaimError::AlreadyRunning) => {
+            eprintln!(
+                "GAMED already running: live daemon on {sock}; \
+                 duplicate spawn exiting without unlinking it"
+            );
+            return;
+        }
+        Err(ClaimError::Failed(e)) => {
+            eprintln!("GAMED {e}");
             std::process::exit(1);
         }
     };
@@ -1434,8 +1700,9 @@ fn main() {
         std::process::id()
     );
     let mut daemon = Daemon {
+        sock: sock.clone(),
         renderer: None,
-        renderer_rx: Some(spawn_renderer_probe()),
+        renderer_rx: Some(spawn_renderer_probe(sock.clone())),
         renderer_retry_at: None,
         segments: HashMap::new(),
         intern: HashMap::new(),
@@ -1453,5 +1720,120 @@ fn main() {
             Ok(s) => serve_client(s, &mut daemon),
             Err(_) => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_sock(name: &str) -> (std::path::PathBuf, String) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sevyn-gamed-test-{}-{name}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sevyn-game.sock").to_string_lossy().into_owned();
+        (dir, sock)
+    }
+
+    #[test]
+    fn live_socket_is_not_stolen() {
+        let (dir, sock) = temp_sock("live");
+        let _owner = UnixListener::bind(&sock).unwrap();
+        assert_eq!(probe_existing_socket(&sock), ExistingSocket::Live);
+        // Duplicate spawn must refuse, and must not unlink the
+        // live daemon's socket (the GF65 dark-games bug).
+        assert_eq!(
+            claim_socket(&sock).map(|_| ()),
+            Err(ClaimError::AlreadyRunning)
+        );
+        assert!(std::path::Path::new(&sock).exists());
+        assert!(UnixStream::connect(&sock).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_socket_is_reclaimed() {
+        let (dir, sock) = temp_sock("stale");
+        {
+            let _dead = UnixListener::bind(&sock).unwrap();
+        } // listener dropped: socket file remains, connects refuse
+        assert!(matches!(
+            probe_existing_socket(&sock),
+            ExistingSocket::Stale { .. }
+        ));
+        let _listener = claim_socket(&sock).expect("stale socket reclaimed");
+        assert!(UnixStream::connect(&sock).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn absent_socket_is_bound() {
+        let (dir, sock) = temp_sock("absent");
+        assert_eq!(probe_existing_socket(&sock), ExistingSocket::Absent);
+        let _listener = claim_socket(&sock).expect("absent socket bound");
+        assert_eq!(probe_existing_socket(&sock), ExistingSocket::Live);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marker_path_sits_next_to_socket() {
+        assert_eq!(
+            marker_path_next_to_socket("/run/sevyn-game.sock"),
+            "/run/sevyn-gamed-renderer-creating"
+        );
+        assert_eq!(
+            marker_path_next_to_socket("/tmp/x/sevyn-game.sock"),
+            "/tmp/x/sevyn-gamed-renderer-creating"
+        );
+        assert_eq!(
+            marker_path_next_to_socket("sevyn-game.sock"),
+            "sevyn-gamed-renderer-creating"
+        );
+    }
+
+    #[test]
+    fn marker_write_read_clear_roundtrip() {
+        let (dir, sock) = temp_sock("marker");
+        let marker = marker_path_next_to_socket(&sock);
+        assert_eq!(read_renderer_marker(&marker), None);
+        write_renderer_marker(&marker, RendererMode::Hardware);
+        assert_eq!(read_renderer_marker(&marker), Some(RendererMode::Hardware));
+        write_renderer_marker(&marker, RendererMode::Software);
+        assert_eq!(read_renderer_marker(&marker), Some(RendererMode::Software));
+        clear_renderer_marker(&marker);
+        assert_eq!(read_renderer_marker(&marker), None);
+        // Garbage contents are treated as a hardware crash:
+        // forcing software is the safe direction.
+        std::fs::write(&marker, "???\n").unwrap();
+        assert_eq!(read_renderer_marker(&marker), Some(RendererMode::Hardware));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn renderer_plan_matrix() {
+        assert_eq!(renderer_plan(false, None), RendererPlan::HardwareFirst);
+        assert_eq!(renderer_plan(true, None), RendererPlan::SoftwareOnly);
+        // Hardware creation crashed last start: software only,
+        // even without the env force flag.
+        assert_eq!(
+            renderer_plan(false, Some(RendererMode::Hardware)),
+            RendererPlan::SoftwareOnly
+        );
+        // Software creation crashed too: never create in-process
+        // again; daemon stays up reporting the reason.
+        assert_eq!(
+            renderer_plan(false, Some(RendererMode::Software)),
+            RendererPlan::RefuseSoftwareCrash
+        );
+        assert_eq!(
+            renderer_plan(true, Some(RendererMode::Software)),
+            RendererPlan::RefuseSoftwareCrash
+        );
     }
 }
