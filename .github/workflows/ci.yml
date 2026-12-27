@@ -94,7 +94,7 @@ jobs:
       - name: Underground models + sounds (procedural, original)
         run: |
           cargo run --example gen_underground -- "$RUNNER_TEMP/underground-models"
-          test "$(ls "$RUNNER_TEMP/underground-models" | wc -l)" = "58"
+          test "$(ls "$RUNNER_TEMP/underground-models" | wc -l)" = "70"
           # Realism frame: wet/fog/bloom night city (honest skip
           # without an adapter, PPM + lit pixels with one).
           cargo run --features wgpu --example render_underground -- "$RUNNER_TEMP/underground.ppm" | tee "$RUNNER_TEMP/underground-render.log"

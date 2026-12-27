@@ -290,3 +290,128 @@ blocky emissive camo. What changed:
   (geometry carries the silhouette: bands, pilasters,
   balconies, fire escapes); spill is baked, not dynamic
   lights. GF65 fps/proof still owed.
+
+## 12-technique realism build (2026-12-26, v0.10.0)
+
+All 12 techniques integrated in one frame graph (slices
+A pipeline-core + B SSAO/motion + C planar/volumetric +
+D content), plus adaptive quality (below).
+What changed:
+
+- Frame graph: shadow maps -> planar reflection + mips ->
+  main scene into Rgba16Float linear HDR MRT (fs_mesh does
+  no tonemap: colour, normal+roughness [sky = (0,0,0,1)],
+  Rg16Float velocity [NDC delta from prev MVP], R16Float
+  linear depth [Euclidean view distance, sky = 30000],
+  sampled Depth32Float) -> SSAO -> volumetrics -> motion
+  blur -> HDR bloom -> composite last (exposure -> ACES ->
+  vignette -> piecewise sRGB, hardware encode on sRGB
+  targets). SSAO/volumetric/motion-blur ping-pong the HDR
+  target; bloom/composite sample the current one.
+  Painter-order quads after the last mesh draw (HUD) render
+  after composite, crisp; earlier quads ride the HDR scene
+  MRT (authored colours preserved via inverse-ACES write;
+  normal/velocity/depth written as sky markers), and
+  quad-only frames keep the legacy direct path.
+- Bloom is HDR now: soft-knee bright-pass at ~1.0 linear,
+  5-level down/up chain, additive pre-tonemap. Emissive/neon
+  above 1 blooms; lit diffuse below 1 does not. (Quad
+  highlights no longer bloom — only mesh emissive/lights.)
+- Height fog: density falls exp(-heightFalloff * height
+  above groundY), integrated analytically along the view
+  ray; falloff 0 is the old flat exp2 exactly, fog density
+  keeps its ground-level meaning.
+- Clearcoat is a proper dielectric GGX lobe (amount/
+  roughness uniforms, all light terms incl. env, fresnel
+  attenuates the base layer) on paint-slot materials;
+  defaults (1.0 / 0.07) are the lobe paint always had.
+- Wetness lerps roughness dry->wet: puddle-mask areas (low
+  MR roughness) fall to ~0.05, plain asphalt to ~60% of dry
+  (0.85 stays 0.85 at wetness 0); up-facing wets fully.
+- Shadows: directional map is quality-sized (1024/2048/
+  2048) with 5x5 wide PCF; cast_shadow spots get real
+  perspective shadow maps (array, count/size by quality
+  1x512 / 2x1024 / 4x1024, re-aimed per frame, 3x3 PCF) —
+  cars ground under streetlights/headlights. Senders order
+  shadow spots nearest-first.
+- SSAO: 32-tap hemisphere from depth+normal reconstruction
+  at quality scale, bilateral blur, plain multiply (not
+  ambient-only weighted). Motion blur: velocity tile-max
+  16x16 + neighbour-max + gather; prev transforms/camera
+  over the wire (`prevPos/prevRot*/prevEye/prevTarget`),
+  shutter `lights.motionBlurShutter`; the player car stays
+  sharp because its camera-relative velocity is small.
+- Planar reflection: mirrored camera about groundY,
+  Lengyel oblique clip, Rgba16Float + mip chain at quality
+  scale, sampled by up-facing wet surfaces (puddle mask x
+  wetness x fresnel, mip by roughness); frame-time EMA
+  auto-off with cooldown, reported in STATUS
+  (`planarAutoOff/planarEmaMs/planarCooldownFrames`).
+  Volumetrics: raymarch through the height-fog medium,
+  Henyey-Greenstein phase, directional + shadow-casting
+  spot in-scattering shadow-sampled per step (points
+  unshadowed), depth-aware termination, frame jitter,
+  bilateral upsample composited in linear HDR before
+  motion blur/bloom.
+- RenderQuality tiers (0/1/2) shared by all slices
+  (ssao/motion/planar/volumetric scales included), wire
+  `lights.quality/groundY/fog.heightFalloff/clearcoat/
+  frameIndex/motionBlurShutter/planar/volumetric`,
+  `spots[].shadow`, TS mirror +
+  `renderQualityForTier`. Frame-time EMA stats on the
+  renderer (CPU submit + shadow/scene/post groups) and in
+  daemon STATUS (`frameMsEma`, `planarAutoOff`, ...).
+- Content (slice D): hero cars under their original names
+  (`car-hatch/coupe/sedan.glb`, 11,292-11,520 tris; wheels
+  `wheel-0/1/2.glb` ~4.1k tris) with traffic/distance LOD
+  variants `car-*-lod1.glb` (~2.2k) / `car-*-lod2.glb`
+  (~1.4k) and `wheel-*-lod1/lod2.glb` — 70 underground
+  models total (CI count updated). Bayview surfaces rebaked
+  with dry roughness + puddle mask (asphalt dry 0.85 ->
+  puddle 0.05) so the wetness lerp has real dry values to
+  start from. The Hartford full-PBR generator (tileable
+  albedo/normal/roughness maps, world-scale UVs) is ready
+  but NOT in this repo: it belongs in SevynOS
+  (`v2/apps/assets/underground/generate-hartford.py`) and
+  placement is pending SevynOS clearance — the coordinator
+  places it post-clearance and reruns it there.
+- Adaptive quality (Kevon vision 2026-12-26: the engine
+  automatically chooses resolution/quality from device
+  capabilities — open, any machine). Sender quality is the
+  CEILING (`lights.quality`, incl. `renderScale` 0.5..1);
+  `lights.adaptive{enabled,targetMs}` defaults enabled at
+  33.3 ms. Effective quality seeds from the adapter type
+  (Cpu -> tier0 scales, Integrated -> tier1, Discrete ->
+  ceiling) and walks against the frame-time EMA:
+  sustained EMA > target*1.15 steps ONE feature down in
+  the order planar scale -> volumetric steps/scale ->
+  SSAO scale -> motion samples -> spot shadow count/size
+  -> render scale (1.0/0.85/0.7/0.55/0.5), through tier
+  values to tier0 floors; sustained EMA < target*0.6
+  (hysteresis) steps back up in reverse order; cooldowns
+  after every step prevent oscillation. Adaptation never
+  disables a feature and never goes below tier0 floors
+  (render scale floor 0.5); the planar auto-off remains
+  the only adaptive off switch. Render scale sizes the
+  scene/post targets at output*scale and the composite
+  bilinear-upscales to the output size (HUD native); tier
+  presets keep renderScale 1.0, so only adaptation or an
+  explicit sender value lowers resolution. STATUS exposes
+  `adaptive{enabled,targetMs,emaMs,seedTier,stepsDown,
+  stepsUp,cooldownFrames,lastStep}` + `effectiveQuality`.
+  Disable adaptive for deterministic frames (the
+  render_underground screenshot renders frame 1 at the
+  ceiling this way; on llvmpipe the live daemon seeds
+  tier0 and steps down from there).
+- Honest limits: point-light cube shadows are not
+  implemented (flag parsed, spots/directional cast;
+  volumetric point in-scattering unshadowed); SSAO is a
+  plain multiply; planar pass re-renders scene geometry
+  (~2x draws when on, no HUD/volumetrics in reflection);
+  GPU timestamp queries not wired (CPU timings only — the
+  adaptive EMA is the readback-path frame time incl. GPU
+  wait on SHM, CPU submit only on the present path, so
+  present-path adaptation under-reads GPU load);
+  blend materials write their own normal/velocity/depth
+  (replace, not blended); GF65 fps/proof still owed —
+  llvmpipe numbers are not GF65 numbers.

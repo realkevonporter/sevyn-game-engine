@@ -52,6 +52,8 @@ fn main() {
         fov_degrees: 66.0,
         near: 0.1,
         far: 400.0,
+        prev_eye: None,
+        prev_target: None,
     };
     let mut draws: Vec<MeshDraw<'_>> = Vec::new();
     macro_rules! push {
@@ -66,6 +68,7 @@ fn main() {
                 cast_shadow: $cast,
                 paint: $paint,
                 neon: $neon,
+                prev_transform: None,
             })
         };
     }
@@ -383,6 +386,7 @@ fn main() {
                 color: [1.0, 0.72, 0.42],
                 intensity: 55.0,
                 range: 42.0,
+                cast_shadow: false,
             })
             .collect(),
         spots: vec![
@@ -394,6 +398,8 @@ fn main() {
                 range: 70.0,
                 inner_cone_degrees: 16.0,
                 outer_cone_degrees: 30.0,
+                // Headlights cast real spot shadows (tier 1 = 2 maps).
+                cast_shadow: true,
             },
             SpotLight {
                 position: [cam_x + 0.6, 0.8, cam_z - 2.1],
@@ -403,6 +409,8 @@ fn main() {
                 range: 70.0,
                 inner_cone_degrees: 16.0,
                 outer_cone_degrees: 30.0,
+                // Headlights cast real spot shadows (tier 1 = 2 maps).
+                cast_shadow: true,
             },
         ],
         ambient_sky: [0.10, 0.13, 0.24],
@@ -416,6 +424,35 @@ fn main() {
         wetness: 0.92,
         bloom: 0.55,
         time: 12.3,
+        quality: sevyn_game_engine::light::RenderQuality::for_tier(1),
+        ground_y: 0.0,
+        fog_height_falloff: 0.18,
+        clearcoat: 1.0,
+        clearcoat_roughness: 0.07,
+        frame_index: 1,
+        // 12-realism: tier-1 quality already enables SSAO /
+        // motion blur / planar / volumetric; wetness + fog
+        // above gate planar + volumetrics on. Still frame:
+        // prev transforms are static, so velocity is zero and
+        // the shot stays sharp (motion blur proof is the GPU
+        // test, not this still).
+        motion_blur_shutter: 0.5,
+        planar_enabled: true,
+        planar_budget_ms: 33.3,
+        volumetric_strength: 1.0,
+        // Screenshot = frame 1 at the sender ceiling:
+        // adaptive quality OFF here so the shot is
+        // comparable across machines/runs. On llvmpipe the
+        // live daemon seeds tier0 scales (Cpu adapter) and
+        // steps down further under sustained load — that is
+        // the adaptive path, not this still. Hero car/wheels
+        // are the slice-D models under their original names
+        // (car-coupe.glb 11,292 tris, wheel-0.glb ~4.1k);
+        // -lod1/-lod2 variants exist for traffic/distance.
+        adaptive: sevyn_game_engine::light::AdaptiveConfig {
+            enabled: false,
+            target_ms: 33.3,
+        },
     };
     // Night sky quad behind everything.
     let sky = Quad {
@@ -477,5 +514,10 @@ fn main() {
     println!(
         "wrote {out}: {} draws, lit_px={lit_px} red_px={red_px} cyan_px={cyan_px}",
         draws.len()
+    );
+    let stats = renderer.frame_stats();
+    println!(
+        "effective_quality={:?} adaptive_enabled={} seed_tier={:?} (ceiling frame, llvmpipe labeled)",
+        stats.effective_quality, stats.adaptive_enabled, stats.adaptive_seed_tier
     );
 }

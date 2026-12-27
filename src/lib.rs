@@ -14,6 +14,7 @@
 //! ts/engine.ts implements the identical sim so the
 //! RN Native screen plays the same game today.
 
+pub mod adaptive;
 pub mod anim;
 pub mod audio;
 pub mod city;
@@ -27,8 +28,11 @@ pub mod net;
 pub mod physics;
 pub mod png;
 #[cfg(feature = "wgpu")]
+pub mod postfx;
+#[cfg(feature = "wgpu")]
 pub mod present;
 pub mod protocol;
+pub mod reflection_volumetric;
 pub mod render;
 pub mod rigid;
 pub mod runner;
