@@ -70,6 +70,7 @@ fn main() {
         cast_shadow: true,
         paint: [1.0, 1.0, 1.0],
         neon: [0.0, 0.0, 0.0],
+        skin_palettes: Vec::new(),
         prev_transform: None,
     }];
     let (w, h) = (480u32, 360u32);

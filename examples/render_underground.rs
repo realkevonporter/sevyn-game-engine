@@ -68,6 +68,7 @@ fn main() {
                 cast_shadow: $cast,
                 paint: $paint,
                 neon: $neon,
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             })
         };
@@ -455,6 +456,8 @@ fn main() {
             drs_enabled: false,
         },
         scene_id: "underground-night-city".to_string(),
+        probe_gi_strength: 1.0,
+        ssr_strength: 0.85,
     };
     // Night sky quad behind everything.
     let sky = Quad {

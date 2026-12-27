@@ -460,6 +460,107 @@ pub fn wav_bytes(sound: Sound, volume: f32) -> Vec<u8> {
     out
 }
 
+/// One positioned sound source for spatial rendering
+/// (increment 2, spatial_audio.rs parameter surface).
+#[derive(Clone, Debug)]
+pub struct SpatialSource {
+    pub sound: Sound,
+    pub position: crate::math3::Vec3,
+    pub velocity: crate::math3::Vec3,
+    pub volume: f32,
+    /// Raycast blockers between source and listener
+    /// (caller raycasts; empty = clear line of sight).
+    pub blockers: Vec<crate::spatial_audio::Blocker>,
+}
+
+/// Render a positioned sound to interleaved stereo PCM:
+/// equal-power pan + ITD delay + ILD head shadow
+/// (spatialize), inverse-distance attenuation, doppler
+/// resampling, occlusion + air-absorption one-pole
+/// low-pass. Approximation labeled in spatial_audio.rs —
+/// not a measured HRTF.
+pub fn render_spatial_stereo(
+    source: &SpatialSource,
+    listener: &crate::spatial_audio::Listener,
+) -> Vec<f32> {
+    use crate::spatial_audio::{
+        doppler_factor, occlusion_from_blockers, spatialize, AttenuationModel, SPEED_OF_SOUND,
+    };
+    let mono = render_pcm(source.sound, source.volume.clamp(0.0, 1.0));
+    let params = spatialize(listener, source.position);
+    let attenuation = AttenuationModel::Inverse {
+        ref_distance: 1.0,
+        rolloff: 1.0,
+        max_distance: 200.0,
+    }
+    .gain(params.distance_m);
+    let occlusion = occlusion_from_blockers(&source.blockers, SAMPLE_RATE as f32);
+    let air = AttenuationModel::air_absorption_lowpass_coeff(
+        params.distance_m,
+        SAMPLE_RATE as f32,
+    );
+    let lowpass = occlusion.lowpass_coeff.min(air);
+    let gain = attenuation * occlusion.transmission_gain;
+    let doppler = doppler_factor(
+        listener.position,
+        listener.velocity,
+        source.position,
+        source.velocity,
+        SPEED_OF_SOUND,
+    );
+    // ITD: positive = left ear later (source right).
+    let itd_samples = (params.itd_seconds.abs() * SAMPLE_RATE as f32).round() as usize;
+    let (left_delay, right_delay) = if params.itd_seconds > 0.0 {
+        (itd_samples, 0)
+    } else {
+        (0, itd_samples)
+    };
+    let frames = ((mono.len() as f32 / doppler).ceil() as usize) + itd_samples + 1;
+    let mut out = vec![0.0f32; frames * 2];
+    let mut lp_state = 0.0f32;
+    for frame in 0..frames {
+        let src_pos = frame as f32 * doppler;
+        let idx = src_pos.floor() as usize;
+        let frac = src_pos - idx as f32;
+        let a = mono.get(idx).copied().unwrap_or(0.0);
+        let b = mono.get(idx + 1).copied().unwrap_or(0.0);
+        let sample = a + (b - a) * frac;
+        lp_state += lowpass * (sample - lp_state);
+        let filtered = lp_state * gain;
+        let lf = frame + left_delay;
+        let rf = frame + right_delay;
+        if lf < frames {
+            out[lf * 2] += filtered * params.left_gain;
+        }
+        if rf < frames {
+            out[rf * 2 + 1] += filtered * params.right_gain;
+        }
+    }
+    out
+}
+
+/// Mix positioned sources into one interleaved stereo
+/// buffer (soft-clipped sum; longest source wins length).
+pub fn mix_spatial_stereo(
+    sources: &[SpatialSource],
+    listener: &crate::spatial_audio::Listener,
+) -> Vec<f32> {
+    let mut mix: Vec<f32> = Vec::new();
+    for source in sources {
+        let stereo = render_spatial_stereo(source, listener);
+        if stereo.len() > mix.len() {
+            mix.resize(stereo.len(), 0.0);
+        }
+        for (dst, src) in mix.iter_mut().zip(stereo.iter()) {
+            *dst += src;
+        }
+    }
+    for sample in mix.iter_mut() {
+        *sample = sample.tanh();
+    }
+    mix
+}
+
 /// Playback state for a game: volume, mute, and honest
 /// availability. The platform layer sets `unavailable` when its
 /// audio path reports an error; `plan` then refuses with that
@@ -517,6 +618,47 @@ mod tests {
 
     fn rms(pcm: &[f32]) -> f32 {
         (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn spatial_stereo_pans_attenuates_and_occludes() {
+        use crate::math3::Vec3;
+        use crate::spatial_audio::{Blocker, Listener};
+        let listener = Listener::new(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::UP);
+        let mk = |pos: Vec3, blockers: Vec<Blocker>| SpatialSource {
+            sound: Sound::Coin,
+            position: pos,
+            velocity: Vec3::ZERO,
+            volume: 1.0,
+            blockers,
+        };
+        let energy = |pcm: &[f32], ch: usize| -> f32 {
+            pcm.iter().skip(ch).step_by(2).map(|s| s * s).sum()
+        };
+        // Hard right: right channel dominates.
+        let right = render_spatial_stereo(&mk(Vec3::new(5.0, 0.0, 0.0), vec![]), &listener);
+        assert!(energy(&right, 1) > energy(&right, 0) * 4.0);
+        // Near ahead louder than far ahead.
+        let near = render_spatial_stereo(&mk(Vec3::new(0.0, 0.0, -2.0), vec![]), &listener);
+        let far = render_spatial_stereo(&mk(Vec3::new(0.0, 0.0, -40.0), vec![]), &listener);
+        assert!(energy(&near, 0) > energy(&far, 0) * 10.0);
+        // Occluded quieter than clear at same position.
+        let occluded = render_spatial_stereo(
+            &mk(
+                Vec3::new(0.0, 0.0, -3.0),
+                vec![Blocker { thickness_m: 0.5, absorption: 1.0 }],
+            ),
+            &listener,
+        );
+        let clear = render_spatial_stereo(&mk(Vec3::new(0.0, 0.0, -3.0), vec![]), &listener);
+        assert!(energy(&occluded, 0) < energy(&clear, 0) * 0.5);
+        // Mix is bounded.
+        let mix = mix_spatial_stereo(
+            &[mk(Vec3::new(1.0, 0.0, -1.0), vec![]), mk(Vec3::new(-1.0, 0.0, -1.0), vec![])],
+            &listener,
+        );
+        assert!(mix.iter().all(|s| s.abs() <= 1.0));
+        assert!(!mix.is_empty());
     }
 
     #[test]

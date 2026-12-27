@@ -112,6 +112,12 @@ fn quality_min(a: RenderQuality, b: RenderQuality) -> RenderQuality {
         render_scale: a.render_scale.min(b.render_scale),
         taa_enabled: a.taa_enabled && b.taa_enabled,
         taa_history_weight: a.taa_history_weight.min(b.taa_history_weight),
+        clustered_enabled: a.clustered_enabled && b.clustered_enabled,
+        max_cluster_lights: a.max_cluster_lights.min(b.max_cluster_lights),
+        shadow_atlas_size: a.shadow_atlas_size.min(b.shadow_atlas_size),
+        probe_gi_enabled: a.probe_gi_enabled && b.probe_gi_enabled,
+        ssr_scale: a.ssr_scale.min(b.ssr_scale),
+        ssr_steps: a.ssr_steps.min(b.ssr_steps),
     }
 }
 
@@ -181,6 +187,19 @@ fn floors() -> RenderQuality {
 /// feature name stepped, or None at the floor everywhere.
 fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
     let f = floors();
+    // SSR sheds first: most expensive per visible difference,
+    // planar/env fallback already underneath it.
+    let ssr_steps = next_lower_u32(q.ssr_steps, &[64, 48, 24], f.ssr_steps);
+    let ssr_scale = next_lower_f32(q.ssr_scale, &[1.0, 0.5], f.ssr_scale);
+    if ssr_steps.is_some() || ssr_scale.is_some() {
+        if let Some(v) = ssr_steps {
+            q.ssr_steps = v;
+        }
+        if let Some(v) = ssr_scale {
+            q.ssr_scale = v;
+        }
+        return Some("ssr");
+    }
     if let Some(v) = next_lower_f32(q.planar_scale, &[1.0, 0.5], f.planar_scale) {
         q.planar_scale = v;
         return Some("planar");
@@ -204,12 +223,20 @@ fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
         q.motion_blur_samples = v;
         return Some("motion");
     }
-    let count = next_lower_u32(q.spot_shadow_count, &[4, 2, 1], f.spot_shadow_count);
+    if let Some(v) = next_lower_u32(q.max_cluster_lights, &[64, 32, 16], f.max_cluster_lights) {
+        q.max_cluster_lights = v;
+        return Some("cluster-lights");
+    }
+    let count = next_lower_u32(q.spot_shadow_count, &[8, 4, 2], f.spot_shadow_count);
+    let atlas = next_lower_u32(q.shadow_atlas_size, &[4096, 2048, 1024], f.shadow_atlas_size);
     let spot_size = next_lower_u32(q.spot_shadow_size, &[1024, 512], f.spot_shadow_size);
     let shadow_size = next_lower_u32(q.shadow_map_size, &[2048, 1024], f.shadow_map_size);
-    if count.is_some() || spot_size.is_some() || shadow_size.is_some() {
+    if count.is_some() || spot_size.is_some() || shadow_size.is_some() || atlas.is_some() {
         if let Some(v) = count {
             q.spot_shadow_count = v;
+        }
+        if let Some(v) = atlas {
+            q.shadow_atlas_size = v;
         }
         // Sizes follow the count to the tier pairings
         // (2+ maps keep 1024/2048; 1 map drops to the tier0
@@ -239,12 +266,20 @@ fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
 /// One step up toward the ceiling, reverse order.
 fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static str> {
     // Render scale recovers through DRS, not this ladder.
-    let count = next_higher_u32(q.spot_shadow_count, &[1, 2, 4], ceiling.spot_shadow_count);
+    let count = next_higher_u32(q.spot_shadow_count, &[2, 4, 8], ceiling.spot_shadow_count);
+    let atlas = next_higher_u32(
+        q.shadow_atlas_size,
+        &[1024, 2048, 4096],
+        ceiling.shadow_atlas_size,
+    );
     let spot_size = next_higher_u32(q.spot_shadow_size, &[512, 1024], ceiling.spot_shadow_size);
     let shadow_size = next_higher_u32(q.shadow_map_size, &[1024, 2048], ceiling.shadow_map_size);
-    if count.is_some() || spot_size.is_some() || shadow_size.is_some() {
+    if count.is_some() || spot_size.is_some() || shadow_size.is_some() || atlas.is_some() {
         if let Some(v) = count {
             q.spot_shadow_count = v;
+        }
+        if let Some(v) = atlas {
+            q.shadow_atlas_size = v;
         }
         if let Some(v) = spot_size {
             q.spot_shadow_size = v;
@@ -280,6 +315,25 @@ fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static st
     if let Some(v) = next_higher_f32(q.planar_scale, &[0.5, 1.0], ceiling.planar_scale) {
         q.planar_scale = v;
         return Some("planar");
+    }
+    if let Some(v) = next_higher_u32(
+        q.max_cluster_lights,
+        &[16, 32, 64],
+        ceiling.max_cluster_lights,
+    ) {
+        q.max_cluster_lights = v;
+        return Some("cluster-lights");
+    }
+    let ssr_steps = next_higher_u32(q.ssr_steps, &[24, 48, 64], ceiling.ssr_steps);
+    let ssr_scale = next_higher_f32(q.ssr_scale, &[0.5, 1.0], ceiling.ssr_scale);
+    if ssr_steps.is_some() || ssr_scale.is_some() {
+        if let Some(v) = ssr_steps {
+            q.ssr_steps = v;
+        }
+        if let Some(v) = ssr_scale {
+            q.ssr_scale = v;
+        }
+        return Some("ssr");
     }
     None
 }
@@ -557,13 +611,13 @@ mod tests {
         let mut cpu = AdaptiveQuality::new(AdapterClass::Cpu);
         let eff = cpu.configure(ceiling, on());
         assert_eq!(eff.ssao_scale, 0.25, "Cpu seeds tier0 scales");
-        assert_eq!(eff.spot_shadow_count, 1);
+        assert_eq!(eff.spot_shadow_count, 2);
         assert_eq!(eff.render_scale, 1.0, "seed keeps native res");
         let mut igpu = AdaptiveQuality::new(AdapterClass::Integrated);
         let eff = igpu.configure(ceiling, on());
         assert_eq!(eff.ssao_scale, 0.5, "Integrated seeds tier1");
         assert_eq!(eff.volumetric_steps, 24);
-        assert_eq!(eff.spot_shadow_count, 2);
+        assert_eq!(eff.spot_shadow_count, 4);
         let mut dgpu = AdaptiveQuality::new(AdapterClass::Discrete);
         assert_eq!(dgpu.configure(ceiling, on()), ceiling, "Discrete = ceiling");
         // Seed never raises a low ceiling.
@@ -596,6 +650,8 @@ mod tests {
         assert_eq!(
             stepped,
             vec![
+                "ssr",
+                "ssr",
                 "planar",
                 "volumetric",
                 "volumetric",
@@ -603,6 +659,9 @@ mod tests {
                 "ssao",
                 "motion",
                 "motion",
+                "cluster-lights",
+                "cluster-lights",
+                "spot-shadows",
                 "spot-shadows",
                 "spot-shadows",
             ],
@@ -675,7 +734,7 @@ mod tests {
             "recovers to ceiling: {stepped:?}"
         );
         assert_eq!(stepped.first(), Some(&"spot-shadows"), "reverse order up");
-        assert_eq!(stepped.last(), Some(&"planar"));
+        assert_eq!(stepped.last(), Some(&"ssr"), "SSR sheds first, recovers last");
         assert!(c.state().steps_up > 0 && c.state().steps_down == 0);
         // At ceiling, headroom steps nothing.
         assert!(drive(&mut c, ceiling, 5.0, 1000).is_empty());
