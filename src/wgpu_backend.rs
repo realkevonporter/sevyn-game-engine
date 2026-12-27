@@ -80,11 +80,17 @@ use std::sync::{Arc, Mutex};
 
 use crate::adaptive::{AdapterClass, AdaptiveQuality, AdaptiveState};
 use crate::instance::{instances_from_draw_list, parse_hex_color, InstanceQuad, SKY_HEX};
+use crate::clustered::{assign_lights, ClusterGrid, ClusterLight, LightKind, ShadowAtlas};
 use crate::light::{
-    inverse_aces, spot_shadow_view_proj, srgb_to_linear, SceneLights, MAX_POINT_SPOT,
-    MAX_SPOT_SHADOWS,
+    inverse_aces, spot_shadow_view_proj, srgb_to_linear, SceneLights, MAX_CLUSTER_LIGHTS,
+    MAX_POINT_SPOT, MAX_SPOT_SHADOWS,
 };
-use crate::mesh::{mat_identity, mat_mul, AlphaMode, Camera3d, DrawMesh, Mat4, Model};
+use crate::math3::Vec3;
+use crate::mesh::{
+    mat_identity, mat_look_at, mat_mul, mat_transform_dir, mat_transform_point, normalize, sub,
+    AlphaMode, Camera3d, DrawMesh, Mat4, Model,
+};
+use crate::probe_gi::{bake_from_scene, ProbeGrid};
 use crate::reflection_volumetric::{
     mirrored_camera, planar_view_proj, PlanarAutoOff, PlanarState, ReflectionVolumetric,
     VolumetricFrame,
@@ -341,6 +347,13 @@ pub struct MeshDraw<'a> {
     /// neon is the emissive on "neon" materials.
     pub paint: [f32; 3],
     pub neon: [f32; 3],
+    /// GPU skinning palettes (increment 2), aligned with
+    /// model.skins: joint matrices per skin. Empty = CPU-
+    /// posed/static path (vertices already final). When
+    /// non-empty, skinned submeshes draw bind-pose vertices
+    /// and the vertex shader skins from the palette
+    /// (Model::gpu_skin_meshes produces the pair).
+    pub skin_palettes: Vec<Vec<Mat4>>,
 }
 
 impl<'a> MeshDraw<'a> {
@@ -358,6 +371,7 @@ impl<'a> MeshDraw<'a> {
             cast_shadow: true,
             paint: [1.0; 3],
             neon: [0.0; 3],
+            skin_palettes: Vec::new(),
         }
     }
     pub fn with_prev_transform(mut self, prev: Mat4) -> Self {
@@ -385,6 +399,8 @@ struct GpuSubMesh {
     mr_texture_view: Option<wgpu::TextureView>,
     normal_texture_view: Option<wgpu::TextureView>,
     emissive_texture_view: Option<wgpu::TextureView>,
+    /// Index into Model.skins when skinned (GPU palette).
+    skin: Option<usize>,
 }
 
 struct GpuModel {
@@ -434,6 +450,17 @@ pub struct FrameStats {
     pub taa_frames_since_reset: u32,
     pub drs_scale: f32,
     pub drs_saturated_low: bool,
+    /// Increment 2: clustered lights shaded this frame,
+    /// per-cluster overflow drops (declared), spot shadow
+    /// atlas slots filled / evictions, probe GI active,
+    /// SSR pass ran, GPU-skinned submeshes drawn.
+    pub cluster_lights: u32,
+    pub cluster_overflow: u32,
+    pub spot_shadows_active: u32,
+    pub atlas_evictions: u32,
+    pub probe_gi_active: bool,
+    pub ssr_active: bool,
+    pub gpu_skinned_submeshes: u32,
 }
 
 impl FrameStats {
@@ -546,7 +573,7 @@ struct DrawUniforms {
   material: vec4<f32>,
   // xyz emissive, w alpha_mode (0 opaque, 1 mask, 2 blend)
   emissive: vec4<f32>,
-  // x wireframe, y/z/w unused (encode moved to composite)
+  // x wireframe, y GPU skinning enabled, z/w unused
   flags: vec4<f32>,
   // rgb instance paint colour, w slot (0 none, 1 paint, 2 neon)
   paint: vec4<f32>,
@@ -566,6 +593,10 @@ struct DrawUniforms {
 @group(0) @binding(3) var normal_tex: texture_2d<f32>;
 @group(0) @binding(4) var emissive_tex: texture_2d<f32>;
 @group(0) @binding(5) var samp: sampler;
+// Bone palette (increment 2 GPU skinning): joint matrices
+// (bone world * inverse bind), identity 1-entry when the
+// submesh is unskinned (flags.y = 0, never sampled).
+@group(0) @binding(6) var<storage, read> bone_palette: array<mat4x4<f32>>;
 
 struct PointLight { pos_range: vec4<f32>, color_intensity: vec4<f32> };
 struct SpotLight {
@@ -600,19 +631,54 @@ struct Lights {
   misc: vec4<f32>,
   points: array<PointLight, 8>,
   spots: array<SpotLight, 8>,
-  // Spot shadow view-projections, indexed by cone.y layer.
-  spot_vps: array<mat4x4<f32>, 4>,
+  // Spot shadow view-projections, indexed by cone.y atlas slot.
+  spot_vps: array<mat4x4<f32>, 8>,
   // Planar reflection projective matrix + params
   // (x max mip, y ground_y, z/w unused; slice C).
   planar_vp: mat4x4<f32>,
   planar_params: vec4<f32>,
+  // Shadow atlas rects per spot_vps slot: uv offset xy,
+  // uv scale zw (increment 2; shelf-packed, clustered.rs).
+  spot_rects: array<vec4<f32>, 8>,
+  // Clustered forward (increment 2): x enabled, y tiles_x,
+  // z tiles_y, w depth slices.
+  cluster_params: vec4<f32>,
+  // x near, y far (log depth slicing, clustered.rs mirror).
+  cluster_depth: vec4<f32>,
+  // xyz camera forward (view depth for cluster slice),
+  // w probe GI strength (0 = hemisphere ambient only).
+  cam_forward: vec4<f32>,
+  // Probe GI grid: origin xyz + dims.x.
+  probe_origin: vec4<f32>,
+  // inv spacing xyz + dims.y.
+  probe_inv_spacing: vec4<f32>,
+  // dims.z, rest unused.
+  probe_dims: vec4<f32>,
+};
+struct ClusterLight {
+  pos_range: vec4<f32>,
+  color_intensity: vec4<f32>,
+  // xyz direction (spots), w cos(outer)
+  dir_cos_outer: vec4<f32>,
+  // x cos(inner), y shadow atlas slot (-1 none), z kind
+  // (0 point, 1 spot), w unused
+  cone: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> lights: Lights;
 @group(1) @binding(1) var shadow_map: texture_depth_2d;
 @group(1) @binding(2) var shadow_samp: sampler_comparison;
-@group(1) @binding(3) var spot_shadow_maps: texture_depth_2d_array;
+@group(1) @binding(3) var spot_shadow_atlas: texture_depth_2d;
 @group(1) @binding(4) var planar_tex: texture_2d<f32>;
 @group(1) @binding(5) var planar_samp: sampler;
+// Clustered forward storage (increment 2): lights, per-
+// cluster (offset,count), flattened light indices. CPU
+// assignment in clustered.rs; 1-entry dummies when off.
+@group(1) @binding(6) var<storage, read> cluster_lights: array<ClusterLight>;
+@group(1) @binding(7) var<storage, read> cluster_offsets: array<vec2<u32>>;
+@group(1) @binding(8) var<storage, read> cluster_indices: array<u32>;
+// Probe GI irradiance grid (rgb + validity), manual
+// validity-weighted trilinear (probe_gi.rs mirror).
+@group(1) @binding(9) var<storage, read> probe_grid: array<vec4<f32>>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -623,19 +689,55 @@ struct VsOut {
   @location(4) prev_clip: vec4<f32>,
 };
 
+fn skin_transform(position: vec3<f32>, normal: vec3<f32>,
+                  joints: vec4<f32>, weights: vec4<f32>)
+    -> vec4<f32> {
+  // Returns skinned position xyz + packed nothing; normal
+  // handled by skin_normal (WGSL has no out params).
+  var p = vec3<f32>(0.0);
+  let wsum = max(weights.x + weights.y + weights.z + weights.w, 0.0001);
+  for (var i = 0; i < 4; i++) {
+    let w = weights[i] / wsum;
+    if (w <= 0.0) { continue; }
+    let m = bone_palette[u32(joints[i] + 0.5)];
+    p += (m * vec4<f32>(position, 1.0)).xyz * w;
+  }
+  return vec4<f32>(p, 1.0);
+}
+fn skin_normal(normal: vec3<f32>, joints: vec4<f32>,
+               weights: vec4<f32>) -> vec3<f32> {
+  var n = vec3<f32>(0.0);
+  let wsum = max(weights.x + weights.y + weights.z + weights.w, 0.0001);
+  for (var i = 0; i < 4; i++) {
+    let w = weights[i] / wsum;
+    if (w <= 0.0) { continue; }
+    let m = bone_palette[u32(joints[i] + 0.5)];
+    n += (m * vec4<f32>(normal, 0.0)).xyz * w;
+  }
+  return normalize(n);
+}
+
 @vertex
 fn vs_mesh(
   @location(0) position: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
+  @location(3) joints: vec4<f32>,
+  @location(4) joint_weights: vec4<f32>,
 ) -> VsOut {
   var out: VsOut;
-  out.pos = u.mvp * vec4<f32>(position, 1.0);
-  out.cur_clip = u.vel_mvp * vec4<f32>(position, 1.0);
-  out.prev_clip = u.prev_mvp * vec4<f32>(position, 1.0);
-  let world = u.model * vec4<f32>(position, 1.0);
+  var pos = position;
+  var nrm = normal;
+  if (u.flags.y > 0.5) {
+    pos = skin_transform(position, normal, joints, joint_weights).xyz;
+    nrm = skin_normal(normal, joints, joint_weights);
+  }
+  out.pos = u.mvp * vec4<f32>(pos, 1.0);
+  out.cur_clip = u.vel_mvp * vec4<f32>(pos, 1.0);
+  out.prev_clip = u.prev_mvp * vec4<f32>(pos, 1.0);
+  let world = u.model * vec4<f32>(pos, 1.0);
   out.world = world.xyz;
-  out.normal = normalize((u.model * vec4<f32>(normal, 0.0)).xyz);
+  out.normal = normalize((u.model * vec4<f32>(nrm, 0.0)).xyz);
   out.uv = uv;
   return out;
 }
@@ -740,31 +842,71 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
 // Spot shadow: perspective map from the lamp, 3x3 PCF,
 // normal-offset + slope bias against acne on the ground
 // under the lamp. layer < 0 = this spot has no map.
-fn spot_shadow_factor(layer: f32, world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
-  if (layer < -0.5) { return 1.0; }
-  let idx = i32(layer + 0.5);
+fn spot_shadow_factor(slot: f32, world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+  if (slot < -0.5) { return 1.0; }
+  let idx = i32(slot + 0.5);
   let offset_world = world + n * 0.03;
   let clip = lights.spot_vps[idx] * vec4<f32>(offset_world, 1.0);
   if (clip.w <= 0.0) { return 1.0; }
   let ndc = clip.xyz / clip.w;
-  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0
+  let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  if (local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0
       || ndc.z < 0.0 || ndc.z > 1.0) {
     return 1.0; // outside the cone map: lit
   }
+  // Atlas rect transform (increment 2). PCF taps clamp to
+  // the rect so neighbouring maps never bleed in.
+  let rect = lights.spot_rects[idx];
   let bias = max(0.002 * (1.0 - dot(n, l)), 0.0005);
   let depth = ndc.z - bias;
-  let texel = lights.misc.z;
+  let texel = lights.misc.z; // 1 / atlas size
   var sum = 0.0;
   for (var dx = -1; dx <= 1; dx++) {
     for (var dy = -1; dy <= 1; dy++) {
+      let tap = clamp(local_uv + vec2<f32>(f32(dx), f32(dy)) * texel / max(rect.zw, vec2<f32>(0.0001)),
+                      vec2<f32>(0.0), vec2<f32>(1.0));
       sum += textureSampleCompare(
-        spot_shadow_maps, shadow_samp,
-        uv + vec2<f32>(f32(dx) * texel, f32(dy) * texel), idx,
-        depth);
+        spot_shadow_atlas, shadow_samp,
+        rect.xy + tap * rect.zw, depth);
     }
   }
   return sum / 9.0;
+}
+
+// Probe GI sample (probe_gi.rs mirror): validity-weighted
+// trilinear, coverage fade outside the grid, declared
+// fallback (hemisphere) where probes do not cover.
+fn sample_probes(world: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let dims = vec3<f32>(lights.probe_origin.w, lights.probe_inv_spacing.w,
+                        lights.probe_dims.x);
+  let local = (world - lights.probe_origin.xyz) * lights.probe_inv_spacing.xyz;
+  let max_idx = dims - vec3<f32>(1.0);
+  let outside = max(-local, vec3<f32>(0.0)) + max(local - max_idx, vec3<f32>(0.0));
+  let fade = 1.0 - smoothstep(0.0, 1.0, length(outside));
+  if (fade <= 0.0) { return fallback; }
+  let clamped = clamp(local, vec3<f32>(0.0), max_idx);
+  let base = vec3<i32>(floor(clamped));
+  let frac = clamped - vec3<f32>(base);
+  var weighted = vec3<f32>(0.0);
+  var total = 0.0;
+  for (var dz = 0; dz < 2; dz++) {
+    for (var dy = 0; dy < 2; dy++) {
+      for (var dx = 0; dx < 2; dx++) {
+        let w = mix(1.0 - frac.x, frac.x, f32(dx))
+              * mix(1.0 - frac.y, frac.y, f32(dy))
+              * mix(1.0 - frac.z, frac.z, f32(dz));
+        let coord = min(base + vec3<i32>(dx, dy, dz), vec3<i32>(max_idx));
+        let idx = (coord.z * i32(dims.y) + coord.y) * i32(dims.x) + coord.x;
+        let probe = probe_grid[idx];
+        let weight = w * clamp(probe.w, 0.0, 1.0);
+        weighted += probe.rgb * weight;
+        total += weight;
+      }
+    }
+  }
+  if (total < 0.0001) { return fallback; }
+  let coverage = clamp(total, 0.0, 1.0) * fade;
+  return mix(fallback, weighted / total, coverage);
 }
 
 fn hash2(p: vec2<f32>) -> f32 {
@@ -930,6 +1072,53 @@ fn fs_mesh(in: VsOut) -> FsOut {
       lights.dir_color.rgb * lights.dir_light.w * shadow,
       albedo, metallic, roughness, cc_amount, cc_roughness);
   }
+  if (lights.cluster_params.x > 0.5) {
+    // Clustered forward (increment 2): this pixel shades
+    // only its frustum cluster's light list (CPU assignment,
+    // clustered.rs). Tile from frag coord, log depth slice
+    // from view depth — exact mirror of ClusterGrid.
+    let tiles = vec2<f32>(lights.cluster_params.y, lights.cluster_params.z);
+    let tile = clamp(vec2<u32>(in.pos.xy / lights.counts.zw * tiles),
+                     vec2<u32>(0u), vec2<u32>(tiles) - vec2<u32>(1u));
+    let view_depth = max(dot(in.world - lights.cam_pos.xyz,
+                             lights.cam_forward.xyz), 0.0);
+    let near = lights.cluster_depth.x;
+    let far = lights.cluster_depth.y;
+    let slices = u32(lights.cluster_params.w + 0.5);
+    var slice = 0u;
+    if (view_depth > near) {
+      let t = log(view_depth / near) / log(far / near);
+      slice = min(u32(t * f32(slices)), slices - 1u);
+    }
+    let cluster_idx = (slice * u32(tiles.y) + tile.y) * u32(tiles.x) + tile.x;
+    let offset_count = cluster_offsets[cluster_idx];
+    for (var i = 0u; i < offset_count.y; i++) {
+      let light = cluster_lights[cluster_indices[offset_count.x + i]];
+      let to_light = light.pos_range.xyz - in.world;
+      let distance = length(to_light);
+      let l = to_light / max(distance, 0.0001);
+      var cone = 1.0;
+      var shadow = 1.0;
+      if (light.cone.z > 0.5) {
+        let cos_angle = dot(-l, normalize(light.dir_cos_outer.xyz));
+        let cos_outer = light.dir_cos_outer.w;
+        let cos_inner = light.cone.x;
+        if (cos_inner > cos_outer) {
+          cone = clamp((cos_angle - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0);
+        } else if (cos_angle >= cos_outer) {
+          cone = 1.0;
+        } else {
+          cone = 0.0;
+        }
+        shadow = spot_shadow_factor(light.cone.y, in.world, n, l);
+      }
+      let radiance = light.color_intensity.rgb * light.color_intensity.w
+        * attenuation(distance, light.pos_range.w) * cone * shadow;
+      color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
+                         cc_amount, cc_roughness);
+      color += wet_streak(n, v, l, radiance, roughness, in.world);
+    }
+  } else {
   // Point lights (no cube shadows yet — honest limit).
   let point_count = i32(lights.counts.x + 0.5);
   for (var i = 0; i < 8; i++) {
@@ -968,12 +1157,20 @@ fn fs_mesh(in: VsOut) -> FsOut {
                        cc_amount, cc_roughness);
     color += wet_streak(n, v, l, radiance, roughness, in.world);
   }
-  // Hemisphere ambient (diffuse IBL approximation) + env spec.
+  }
+  // Ambient: probe GI irradiance when enabled (increment
+  // 2), hemisphere as the declared fallback/coverage fade.
   let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
-  color += albedo * hemi * lights.ambient_sky.w * (1.0 - metallic * 0.6);
+  var irradiance = hemi * lights.ambient_sky.w;
+  if (lights.cam_forward.w > 0.001) {
+    irradiance = mix(irradiance,
+                     sample_probes(in.world, irradiance),
+                     clamp(lights.cam_forward.w, 0.0, 1.0));
+  }
+  color += albedo * irradiance * (1.0 - metallic * 0.6);
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
   let fresnel = fresnel_schlick(max(dot(n, v), 0.0), f0);
-  color += hemi * fresnel * (1.0 - roughness) * lights.ambient_sky.w * 0.6;
+  color += irradiance * fresnel * (1.0 - roughness) * 0.6;
   // Emissive (HDR values preserved for bloom: neon slot and
   // emissive factors above 1 stay above 1 here).
   let emissive_texel = textureSample(emissive_tex, samp, in.uv).rgb;
@@ -1050,11 +1247,32 @@ fn fs_mesh(in: VsOut) -> FsOut {
 "#;
 
 const SHADOW_SHADER: &str = r#"
-struct ShadowUniforms { light_mvp: mat4x4<f32> };
+struct ShadowUniforms {
+  light_mvp: mat4x4<f32>,
+  // x GPU skinning enabled (increment 2)
+  flags: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> u: ShadowUniforms;
+@group(0) @binding(1) var<storage, read> bone_palette: array<mat4x4<f32>>;
 @vertex
-fn vs_shadow(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-  return u.light_mvp * vec4<f32>(position, 1.0);
+fn vs_shadow(@location(0) position: vec3<f32>,
+             @location(3) joints: vec4<f32>,
+             @location(4) joint_weights: vec4<f32>)
+    -> @builtin(position) vec4<f32> {
+  var pos = position;
+  if (u.flags.x > 0.5) {
+    var p = vec3<f32>(0.0);
+    let wsum = max(joint_weights.x + joint_weights.y
+                   + joint_weights.z + joint_weights.w, 0.0001);
+    for (var i = 0; i < 4; i++) {
+      let w = joint_weights[i] / wsum;
+      if (w <= 0.0) { continue; }
+      p += (bone_palette[u32(joints[i] + 0.5)]
+            * vec4<f32>(position, 1.0)).xyz * w;
+    }
+    pos = p;
+  }
+  return u.light_mvp * vec4<f32>(pos, 1.0);
 }
 "#;
 
@@ -1161,6 +1379,25 @@ fn request_adapter(instance: &wgpu::Instance, fallback: bool) -> Option<wgpu::Ad
         force_fallback_adapter: fallback,
         compatible_surface: None,
     }))
+}
+
+/// Clustered-forward per-frame storage data (increment 2).
+struct ClusterFrame {
+    grid: ClusterGrid,
+    lights_bytes: Vec<u8>,
+    offsets_bytes: Vec<u8>,
+    indices_bytes: Vec<u8>,
+    count: usize,
+    overflow: usize,
+}
+
+/// Probe GI per-frame storage data (increment 2).
+struct ProbeFrame {
+    bytes: Vec<u8>,
+    origin: Vec3,
+    inv_spacing: Vec3,
+    dims: (usize, usize, usize),
+    strength: f32,
 }
 
 impl WgpuRenderer {
@@ -1337,6 +1574,17 @@ impl WgpuRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Bone palette storage (increment 2 GPU skinning).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let lights_bind_layout =
@@ -1374,7 +1622,7 @@ impl WgpuRenderer {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },
                         count: None,
@@ -1397,21 +1645,75 @@ impl WgpuRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    // Clustered lights/offsets/indices + probe
+                    // grid storage (increment 2).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let shadow_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("shadow-bind"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
             });
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow-layout"),
@@ -1426,13 +1728,25 @@ impl WgpuRenderer {
                 entry_point: Some("vs_shadow"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 32,
+                    array_stride: 64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 32,
+                            shader_location: 3,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 48,
+                            shader_location: 4,
+                        },
+                    ],
                 }],
             },
             fragment: None,
@@ -1741,7 +2055,7 @@ impl WgpuRenderer {
             push_constant_ranges: &[],
         });
         let mesh_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: 32,
+            array_stride: 64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -1758,6 +2072,18 @@ impl WgpuRenderer {
                     format: wgpu::VertexFormat::Float32x2,
                     offset: 24,
                     shader_location: 2,
+                },
+                // GPU skinning (increment 2): joints as f32
+                // (exact for < 2^24), weights normalized in shader.
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 32,
+                    shader_location: 3,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 48,
+                    shader_location: 4,
                 },
             ],
         };
@@ -2041,10 +2367,18 @@ impl WgpuRenderer {
     }
 
     fn gpu_submesh(&self, mesh: &DrawMesh) -> GpuSubMesh {
-        let mut vbytes = Vec::with_capacity(mesh.vertices.len() * 32);
-        for v in &mesh.vertices {
+        let mut vbytes = Vec::with_capacity(mesh.vertices.len() * 64);
+        for (vi, v) in mesh.vertices.iter().enumerate() {
             for f in v.pos.iter().chain(v.normal.iter()).chain(v.uv.iter()) {
                 vbytes.extend_from_slice(&f.to_le_bytes());
+            }
+            let joints = mesh.joints.get(vi).copied().unwrap_or([0; 4]);
+            let weights = mesh.joint_weights.get(vi).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+            for j in joints {
+                vbytes.extend_from_slice(&(j as f32).to_le_bytes());
+            }
+            for w in weights {
+                vbytes.extend_from_slice(&w.to_le_bytes());
             }
         }
         let make_buffer = |label: &str, bytes: &[u8], usage: wgpu::BufferUsages| {
@@ -2105,6 +2439,7 @@ impl WgpuRenderer {
                 .emissive_texture
                 .as_ref()
                 .map(|t| self.upload_texture(t)),
+            skin: if mesh.is_skinned() { mesh.skin } else { None },
         }
     }
 
@@ -2132,6 +2467,179 @@ impl WgpuRenderer {
         gpu
     }
 
+    /// Clustered-forward frame data (increment 2): unified
+    /// point+spot storage lights, CPU cluster assignment
+    /// (clustered.rs), flattened offsets/indices. Lights
+    /// beyond MAX_CLUSTER_LIGHTS keep the most important
+    /// (intensity/distance^2); drops count into overflow.
+    fn build_cluster_frame(
+        lights: &SceneLights,
+        camera: Camera3d,
+        width: u32,
+        height: u32,
+        spot_slots: &std::collections::HashMap<usize, usize>,
+    ) -> ClusterFrame {
+        let quality = lights.quality.clamped();
+        let grid = ClusterGrid {
+            tiles_x: 16,
+            tiles_y: 9,
+            depth_slices: 24,
+            near: camera.near.max(0.05),
+            far: camera.far.max(camera.near + 1.0),
+            fov_y_rad: camera.fov_degrees.to_radians(),
+            aspect: width as f32 / height.max(1) as f32,
+        };
+        let view = mat_look_at(camera.eye, camera.target, [0.0, 1.0, 0.0]);
+        let to_cluster = |world: [f32; 3]| -> Vec3 {
+            let v = mat_transform_point(&view, world);
+            Vec3::new(v[0], v[1], -v[2])
+        };
+        let influence = |range: f32, intensity: f32| -> f32 {
+            if range > 0.0 {
+                range
+            } else {
+                // Cull where inverse-square contribution falls
+                // under ~0.01 (labeled approximation).
+                (10.0 * intensity.max(0.0).sqrt()).clamp(1.0, 250.0)
+            }
+        };
+        // (gpu vec4s, cluster light)
+        let mut entries: Vec<([f32; 16], ClusterLight)> = Vec::new();
+        for pl in &lights.points {
+            let radius = influence(pl.range, pl.intensity);
+            entries.push((
+                [
+                    pl.position[0], pl.position[1], pl.position[2], pl.range,
+                    pl.color[0], pl.color[1], pl.color[2], pl.intensity,
+                    0.0, -1.0, 0.0, -2.0,
+                    1.0, -1.0, 0.0, 0.0,
+                ],
+                ClusterLight {
+                    position: to_cluster(pl.position),
+                    radius,
+                    intensity: pl.intensity,
+                    kind: LightKind::Point,
+                    casts_shadow: false,
+                },
+            ));
+        }
+        for (i, sl) in lights.spots.iter().enumerate() {
+            let radius = influence(sl.range, sl.intensity);
+            let dir_world = normalize(sl.direction);
+            let dir_view = mat_transform_dir(&view, dir_world);
+            let slot = spot_slots.get(&i).map(|s| *s as f32).unwrap_or(-1.0);
+            entries.push((
+                [
+                    sl.position[0], sl.position[1], sl.position[2], sl.range,
+                    sl.color[0], sl.color[1], sl.color[2], sl.intensity,
+                    sl.direction[0],
+                    sl.direction[1],
+                    sl.direction[2],
+                    sl.outer_cone_degrees.to_radians().cos(),
+                    sl.inner_cone_degrees.to_radians().cos(),
+                    slot,
+                    1.0,
+                    0.0,
+                ],
+                ClusterLight {
+                    position: to_cluster(sl.position),
+                    radius,
+                    intensity: sl.intensity,
+                    kind: LightKind::Spot {
+                        direction: Vec3::new(dir_view[0], dir_view[1], -dir_view[2]),
+                        cos_outer: sl.outer_cone_degrees.to_radians().cos(),
+                    },
+                    casts_shadow: sl.cast_shadow,
+                },
+            ));
+        }
+        let mut overflow = 0usize;
+        if entries.len() > MAX_CLUSTER_LIGHTS {
+            entries.sort_by(|a, b| {
+                b.1.importance()
+                    .partial_cmp(&a.1.importance())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            overflow += entries.len() - MAX_CLUSTER_LIGHTS;
+            entries.truncate(MAX_CLUSTER_LIGHTS);
+        }
+        let cluster_lights: Vec<ClusterLight> = entries.iter().map(|e| e.1).collect();
+        let assignment = assign_lights(
+            &grid,
+            &cluster_lights,
+            quality.max_cluster_lights as usize,
+        );
+        overflow += assignment.overflow_dropped;
+        let mut lights_bytes: Vec<u8> = Vec::new();
+        for (gpu, _) in &entries {
+            for f in gpu {
+                lights_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        if lights_bytes.is_empty() {
+            lights_bytes = vec![0u8; 64];
+        }
+        let mut offsets_bytes: Vec<u8> = Vec::new();
+        let mut indices_bytes: Vec<u8> = Vec::new();
+        let mut offset = 0u32;
+        for list in &assignment.lists {
+            offsets_bytes.extend_from_slice(&offset.to_le_bytes());
+            offsets_bytes.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for idx in list {
+                indices_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+            offset += list.len() as u32;
+        }
+        if indices_bytes.is_empty() {
+            indices_bytes = vec![0u8; 4];
+        }
+        ClusterFrame {
+            grid,
+            lights_bytes,
+            offsets_bytes,
+            indices_bytes,
+            count: entries.len(),
+            overflow,
+        }
+    }
+
+    /// Probe GI frame data: bake + pack (probe_gi.rs).
+    fn build_probe_frame(lights: &SceneLights) -> Option<ProbeFrame> {
+        let quality = lights.quality.clamped();
+        if !quality.probe_gi_enabled || lights.probe_gi_strength <= 0.001 {
+            return None;
+        }
+        let dims = (8usize, 4usize, 8usize);
+        let grid: ProbeGrid = bake_from_scene(
+            lights,
+            Vec3::from_array(lights.shadow_center),
+            lights.shadow_radius,
+            dims,
+        );
+        let mut bytes: Vec<u8> = Vec::new();
+        for probe in &grid.probes {
+            for f in [
+                probe.irradiance.x,
+                probe.irradiance.y,
+                probe.irradiance.z,
+                probe.validity,
+            ] {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        Some(ProbeFrame {
+            bytes,
+            origin: grid.origin,
+            inv_spacing: Vec3::new(
+                1.0 / grid.spacing.x.max(1e-6),
+                1.0 / grid.spacing.y.max(1e-6),
+                1.0 / grid.spacing.z.max(1e-6),
+            ),
+            dims,
+            strength: lights.probe_gi_strength.clamp(0.0, 2.0),
+        })
+    }
+
     /// Lights uniform bytes, layout = MESH_SHADER `Lights`
     /// struct exactly. `spot_shadow_indices`/`spot_vps` are
     /// aligned: index i in the list is shadow-array layer i.
@@ -2139,6 +2647,7 @@ impl WgpuRenderer {
     /// should sample the reflection (lights.misc.w = 1);
     /// None disables the sample in-shader (planar pass itself,
     /// or planar off) with misc.w = 0.
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn lights_uniform_data(
         &self,
@@ -2149,7 +2658,14 @@ impl WgpuRenderer {
         height: u32,
         spot_shadow_indices: &[usize],
         spot_vps: &[Mat4],
+        // Atlas UV rects aligned with spot_shadow_indices
+        // (None = evicted/no rect, shadow off for that spot).
+        spot_rects: &[Option<[f32; 4]>],
         planar: Option<(&Mat4, f32)>,
+        // Some = clustered forward with this grid; None =
+        // legacy 8+8 uniform lights (planar pass, fallback).
+        cluster_grid: Option<&ClusterGrid>,
+        probe: Option<&ProbeFrame>,
     ) -> Vec<u8> {
         let quality = lights.quality.clamped();
         let mut data: Vec<u8> = Vec::with_capacity(1408);
@@ -2213,7 +2729,8 @@ impl WgpuRenderer {
         push4!([
             (lights.frame_index % 1_000_000) as f32,
             1.0 / quality.shadow_map_size as f32,
-            1.0 / quality.spot_shadow_size as f32,
+            // Atlas texel (increment 2): PCF step in atlas UV.
+            1.0 / quality.shadow_atlas_size as f32,
             // misc.w: planar reflection strength (slice C).
             if planar.is_some() { 1.0 } else { 0.0 },
         ]);
@@ -2230,10 +2747,11 @@ impl WgpuRenderer {
             }
         }
         for i in 0..MAX_POINT_SPOT {
-            // Shadow-array layer for this spot, -1 = no map.
+            // Shadow atlas slot for this spot, -1 = no map.
             let layer = spot_shadow_indices
                 .iter()
                 .position(|&idx| idx == i)
+                .filter(|&pos| spot_rects.get(pos).copied().flatten().is_some())
                 .map(|layer| layer as f32)
                 .unwrap_or(-1.0);
             match lights.spots.get(i) {
@@ -2285,6 +2803,47 @@ impl WgpuRenderer {
                 push4!([0.0, lights.ground_y, 0.0, 0.0]);
             }
         }
+        // Increment-2 tail: atlas rects, cluster params,
+        // camera forward + probe strength, probe grid params.
+        for slot in 0..MAX_SPOT_SHADOWS {
+            let rect = spot_rects
+                .get(slot)
+                .copied()
+                .flatten()
+                .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            push4!(rect);
+        }
+        match cluster_grid {
+            Some(g) => {
+                push4!([1.0, g.tiles_x as f32, g.tiles_y as f32, g.depth_slices as f32]);
+                push4!([g.near, g.far, 0.0, 0.0]);
+            }
+            None => {
+                push4!([0.0, 16.0, 9.0, 24.0]);
+                push4!([0.1, 400.0, 0.0, 0.0]);
+            }
+        }
+        let forward = camera
+            .map(|c| normalize(sub(c.target, c.eye)))
+            .unwrap_or([0.0, 0.0, -1.0]);
+        push4!([
+            forward[0],
+            forward[1],
+            forward[2],
+            probe.map(|p| p.strength).unwrap_or(0.0),
+        ]);
+        match probe {
+            Some(p) => {
+                push4!([p.origin.x, p.origin.y, p.origin.z, p.dims.0 as f32]);
+                push4!([p.inv_spacing.x, p.inv_spacing.y, p.inv_spacing.z, p.dims.1 as f32]);
+                push4!([p.dims.2 as f32, 0.0, 0.0, 0.0]);
+            }
+            None => {
+                push4!([0.0, 0.0, 0.0, 1.0]);
+                push4!([1.0, 1.0, 1.0, 1.0]);
+                push4!([1.0, 0.0, 0.0, 0.0]);
+            }
+        }
         data
     }
 
@@ -2313,11 +2872,18 @@ impl WgpuRenderer {
         // whole frame graph below sizes from the effective
         // quality; eff_lights carries it so spot-shadow
         // selection and the volumetric uniform agree.
-        let quality = self.adaptive.lock().unwrap().configure_scene(
+        let mut quality = self.adaptive.lock().unwrap().configure_scene(
             lights.quality,
             lights.adaptive,
             &lights.scene_id,
         );
+        // Device texture limits cap shadow allocations
+        // (llvmpipe GL: 2048 — tier2 atlas 4096 would fail
+        // texture creation; GF65-class GPUs allow more).
+        let max_tex = self.device.limits().max_texture_dimension_2d;
+        quality.shadow_atlas_size = quality.shadow_atlas_size.min(max_tex);
+        quality.shadow_map_size = quality.shadow_map_size.min(max_tex);
+        quality.spot_shadow_size = quality.spot_shadow_size.min(max_tex);
         self.sync_adaptive_stats();
         let eff_lights = SceneLights {
             quality,
@@ -2494,16 +3060,18 @@ impl WgpuRenderer {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&Default::default());
-        // Spot shadow array (always allocated, min 1 layer, so
-        // the bind group shape never changes; layers beyond
-        // spot_shadow_indices stay cleared/unused).
-        let spot_shadow_layers = (quality.spot_shadow_count.max(1)).min(MAX_SPOT_SHADOWS as u32);
+        // Spot shadow ATLAS (increment 2): one depth texture,
+        // shelf-packed rects (clustered.rs ShadowAtlas) sized
+        // spot_shadow_size, importance = intensity/distance^2
+        // to the camera. Allocation order is importance order;
+        // a spot that cannot pack (or is evicted) gets no rect
+        // and shades unshadowed — counted in FrameStats.
         let spot_shadow_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sevyn-game-spot-shadow-maps"),
+            label: Some("sevyn-game-spot-shadow-atlas"),
             size: wgpu::Extent3d {
-                width: quality.spot_shadow_size,
-                height: quality.spot_shadow_size,
-                depth_or_array_layers: spot_shadow_layers,
+                width: quality.shadow_atlas_size,
+                height: quality.shadow_atlas_size,
+                depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -2512,22 +3080,106 @@ impl WgpuRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let spot_shadow_view = spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("spot-shadow-array"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
+        let spot_shadow_view = spot_shadow_texture.create_view(&Default::default());
+        let eye0 = camera.map(|c| c.eye).unwrap_or([0.0, 0.0, 5.0]);
+        let mut atlas = ShadowAtlas::new(quality.shadow_atlas_size);
+        let mut alloc_order: Vec<usize> = (0..spot_shadow_indices.len()).collect();
+        alloc_order.sort_by(|&a, &b| {
+            let imp = |slot: usize| {
+                let sl = &lights.spots[spot_shadow_indices[slot]];
+                let d = sub(sl.position, eye0);
+                sl.intensity / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1.0)
+            };
+            imp(b).partial_cmp(&imp(a)).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let spot_shadow_layer_views: Vec<wgpu::TextureView> = (0..spot_shadow_indices.len())
-            .map(|layer| {
-                spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("spot-shadow-layer"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: layer as u32,
-                    array_layer_count: Some(1),
-                    ..Default::default()
+        let mut spot_rects_px: Vec<Option<crate::clustered::AtlasRect>> =
+            vec![None; spot_shadow_indices.len()];
+        let mut atlas_evictions = 0u32;
+        for slot in alloc_order {
+            let sl = &lights.spots[spot_shadow_indices[slot]];
+            let d = sub(sl.position, eye0);
+            let importance =
+                sl.intensity / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1.0);
+            match atlas.allocate(
+                slot as u32,
+                quality.spot_shadow_size,
+                quality.spot_shadow_size,
+                importance,
+            ) {
+                Some((rect, evicted)) => {
+                    spot_rects_px[slot] = Some(rect);
+                    if let Some(victim) = evicted {
+                        spot_rects_px[victim as usize] = None;
+                        atlas_evictions += 1;
+                    }
+                }
+                None => {
+                    atlas_evictions += 1;
+                }
+            }
+        }
+        let atlas_size_f = quality.shadow_atlas_size as f32;
+        let spot_rects: Vec<Option<[f32; 4]>> = spot_rects_px
+            .iter()
+            .map(|r| {
+                r.map(|rect| {
+                    [
+                        rect.x as f32 / atlas_size_f,
+                        rect.y as f32 / atlas_size_f,
+                        rect.w as f32 / atlas_size_f,
+                        rect.h as f32 / atlas_size_f,
+                    ]
                 })
             })
             .collect();
+        let spot_slots: std::collections::HashMap<usize, usize> = spot_shadow_indices
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| spot_rects_px[*slot].is_some())
+            .map(|(slot, &idx)| (idx, slot))
+            .collect();
+        // Clustered forward + probe GI frame data (increment
+        // 2). Clustered needs a camera; quad-only frames and
+        // clustered_enabled=false take the legacy path.
+        let cluster_frame = match camera {
+            Some(cam) if hdr_on && quality.clustered_enabled => {
+                Some(Self::build_cluster_frame(lights, cam, render_w, render_h, &spot_slots))
+            }
+            _ => None,
+        };
+        let probe_frame = if hdr_on {
+            Self::build_probe_frame(lights)
+        } else {
+            None
+        };
+        let storage_buffer = |label: &str, bytes: &[u8]| {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len().max(16) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&buf, 0, bytes);
+            }
+            buf
+        };
+        let cluster_lights_buf = storage_buffer(
+            "cluster-lights",
+            cluster_frame.as_ref().map(|c| c.lights_bytes.as_slice()).unwrap_or(&[0u8; 64]),
+        );
+        let cluster_offsets_buf = storage_buffer(
+            "cluster-offsets",
+            cluster_frame.as_ref().map(|c| c.offsets_bytes.as_slice()).unwrap_or(&[0u8; 8]),
+        );
+        let cluster_indices_buf = storage_buffer(
+            "cluster-indices",
+            cluster_frame.as_ref().map(|c| c.indices_bytes.as_slice()).unwrap_or(&[0u8; 4]),
+        );
+        let probe_buf = storage_buffer(
+            "probe-grid",
+            probe_frame.as_ref().map(|p| p.bytes.as_slice()).unwrap_or(&[0u8; 16]),
+        );
 
         // Planar reflection target + matrix (slice C, step 2;
         // rendered after shadows, before the main scene).
@@ -2587,6 +3239,22 @@ impl WgpuRenderer {
                             binding: 5,
                             resource: wgpu::BindingResource::Sampler(&self.rv.sampler),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: cluster_lights_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: cluster_offsets_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: cluster_indices_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: probe_buf.as_entire_binding(),
+                        },
                     ],
                 });
                 uniforms.push(uniform);
@@ -2604,7 +3272,10 @@ impl WgpuRenderer {
             render_h,
             &spot_shadow_indices,
             &spot_vps,
+            &spot_rects,
             main_planar,
+            cluster_frame.as_ref().map(|c| &c.grid),
+            probe_frame.as_ref(),
         );
         let lights_bind = make_lights_bind(
             lights_data,
@@ -2617,6 +3288,9 @@ impl WgpuRenderer {
         let planar_lights_bind = match (&planar_target, camera) {
             (Some(t), Some(cam)) => {
                 let mirrored = mirrored_camera(&cam, lights.ground_y);
+                // Planar pass shades legacy 8+8 lights (cluster
+                // assignment is for the main camera frustum);
+                // probe GI is world-space and stays on.
                 let data = self.lights_uniform_data(
                     lights,
                     Some(mirrored),
@@ -2625,7 +3299,10 @@ impl WgpuRenderer {
                     t.height,
                     &spot_shadow_indices,
                     &spot_vps,
+                    &spot_rects,
                     None,
+                    None,
+                    probe_frame.as_ref(),
                 );
                 Some(make_lights_bind(
                     data,
@@ -2722,6 +3399,37 @@ impl WgpuRenderer {
                 if sub.alpha_mode == AlphaMode::Blend {
                     blend = true;
                 }
+                // GPU skinning palette for this submesh
+                // (increment 2): real joint matrices when the
+                // draw carries palettes for its skin, else a
+                // 1-entry identity dummy (flags.y = 0).
+                let palette_mats: Option<&Vec<Mat4>> = sub
+                    .skin
+                    .and_then(|skin| draw.skin_palettes.get(skin))
+                    .filter(|mats| !mats.is_empty());
+                let skin_enabled = palette_mats.is_some();
+                let mut palette_bytes: Vec<u8> = Vec::new();
+                match palette_mats {
+                    Some(mats) => {
+                        for m in mats {
+                            for f in m {
+                                palette_bytes.extend_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                    }
+                    None => {
+                        for f in mat_identity() {
+                            palette_bytes.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                }
+                let palette_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("bone-palette"),
+                    size: palette_bytes.len() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.queue.write_buffer(&palette_buf, 0, &palette_bytes);
                 // One bind group per pass: main (mvp + prev_mvp
                 // for velocity) and planar (mirrored mvp, prev
                 // = itself; dummy MRT contents unused there).
@@ -2762,7 +3470,7 @@ impl WgpuRenderer {
                     }
                     for f in [
                         if draw.wireframe { 1.0f32 } else { 0.0 },
-                        0.0, // was output_is_srgb; composite owns encode
+                        if skin_enabled { 1.0f32 } else { 0.0 },
                         0.0,
                         0.0,
                     ] {
@@ -2832,6 +3540,10 @@ impl WgpuRenderer {
                                 binding: 5,
                                 resource: wgpu::BindingResource::Sampler(&self.sampler),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: palette_buf.as_entire_binding(),
+                            },
                         ],
                     });
                     uniforms.push(uniform);
@@ -2844,8 +3556,11 @@ impl WgpuRenderer {
                 // One shadow uniform per shadow map.
                 for (map_idx, vp) in shadow_vps.iter().enumerate() {
                     let light_mvp = mat_mul(vp, &draw.transform);
-                    let mut sdata: Vec<u8> = Vec::with_capacity(64);
+                    let mut sdata: Vec<u8> = Vec::with_capacity(80);
                     for f in light_mvp {
+                        sdata.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in [if skin_enabled { 1.0f32 } else { 0.0 }, 0.0, 0.0, 0.0] {
                         sdata.extend_from_slice(&f.to_le_bytes());
                     }
                     let suniform = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2859,14 +3574,21 @@ impl WgpuRenderer {
                         &wgpu::BindGroupDescriptor {
                             label: Some("shadow-bind"),
                             layout: &self.shadow_bind_layout,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: suniform.as_entire_binding(),
-                            }],
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: suniform.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: palette_buf.as_entire_binding(),
+                                },
+                            ],
                         },
                     ));
                     uniforms.push(suniform);
                 }
+                uniforms.push(palette_buf);
             }
             prepared.push(Prepared {
                 draw,
@@ -2877,6 +3599,33 @@ impl WgpuRenderer {
                 _uniforms: uniforms,
                 blend,
             });
+        }
+        // Increment-2 frame stats (declared counts).
+        {
+            let mut stats = self.stats.lock().unwrap();
+            stats.cluster_lights = cluster_frame.as_ref().map(|c| c.count as u32).unwrap_or(0);
+            stats.cluster_overflow =
+                cluster_frame.as_ref().map(|c| c.overflow as u32).unwrap_or(0);
+            stats.spot_shadows_active =
+                spot_rects_px.iter().filter(|r| r.is_some()).count() as u32;
+            stats.atlas_evictions = atlas_evictions;
+            stats.probe_gi_active = probe_frame.is_some();
+            stats.gpu_skinned_submeshes = draws
+                .iter()
+                .map(|d| {
+                    d.model
+                        .meshes
+                        .iter()
+                        .filter(|m| {
+                            m.is_skinned()
+                                && m.skin
+                                    .and_then(|skin| d.skin_palettes.get(skin))
+                                    .map(|p| !p.is_empty())
+                                    .unwrap_or(false)
+                        })
+                        .count() as u32
+                })
+                .sum();
         }
         // Opaque first (far-to-near for painter interleave),
         // blend after opaque.
@@ -2911,31 +3660,12 @@ impl WgpuRenderer {
         let mut slice_keepalive: Vec<wgpu::Buffer> = Vec::new();
         let mut slice_textures: Vec<wgpu::Texture> = Vec::new();
 
-        // Shadow passes first: directional, then each spot
-        // layer (re-aimed this frame via spot_vps).
+        // Shadow passes first: directional map, then ONE
+        // atlas pass for all spot rects (viewport+scissor per
+        // rect; a single clear — per-rect clears would erase
+        // neighbouring rects, WebGPU clears are unscoped).
         let shadow_start = std::time::Instant::now();
-        let mut shadow_targets: Vec<&wgpu::TextureView> = Vec::new();
-        if shadows_on {
-            shadow_targets.push(&shadow_view);
-        }
-        for layer_view in &spot_shadow_layer_views {
-            shadow_targets.push(layer_view);
-        }
-        for (map_idx, map_view) in shadow_targets.iter().enumerate() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sevyn-game-shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: map_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+        let draw_casters = |pass: &mut wgpu::RenderPass, map_idx: usize| {
             pass.set_pipeline(&self.shadow_pipeline);
             for prep in &prepared {
                 if !prep.draw.cast_shadow || prep.draw.wireframe {
@@ -2950,6 +3680,53 @@ impl WgpuRenderer {
                     pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..sub.index_count, 0, 0..1);
                 }
+            }
+        };
+        if shadows_on {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sevyn-game-shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            draw_casters(&mut pass, 0);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sevyn-game-spot-shadow-atlas"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &spot_shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let base = if shadows_on { 1 } else { 0 };
+            for (slot, rect) in spot_rects_px.iter().enumerate() {
+                let Some(rect) = rect else { continue };
+                pass.set_viewport(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(rect.x, rect.y, rect.w, rect.h);
+                draw_casters(&mut pass, base + slot);
             }
         }
         let shadow_ms = shadow_start.elapsed().as_secs_f32() * 1000.0;
@@ -3310,6 +4087,7 @@ impl WgpuRenderer {
                 let cam = camera.expect("mesh draws require a camera");
                 let settings = crate::postfx::PostFxSettings {
                     shutter_scale: lights.motion_blur_shutter,
+                    ssr_strength: lights.ssr_strength,
                     ..Default::default()
                 };
                 if self.postfx.apply_ssao(
@@ -3352,6 +4130,7 @@ impl WgpuRenderer {
                         shadows_on,
                         spot_shadow_indices: &spot_shadow_indices,
                         spot_vps: &spot_vps,
+                        spot_rects: &spot_rects,
                     };
                     slice_keepalive.extend(self.rv.encode_volumetric(
                         &self.device,
@@ -3379,6 +4158,26 @@ impl WgpuRenderer {
                     slice_textures.push(vtex);
                     hdr_current = 1 - hdr_current;
                 }
+                // SSR (increment 2) after volumetrics, before
+                // TAA so temporal accumulation smooths it.
+                let ssr_ran = self.postfx.apply_ssr(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    hdr_views[hdr_current],
+                    hdr_views[1 - hdr_current],
+                    linear_depth_view,
+                    normal_view,
+                    render_w,
+                    render_h,
+                    &cam,
+                    &quality,
+                    &settings,
+                );
+                if ssr_ran {
+                    hdr_current = 1 - hdr_current;
+                }
+                self.stats.lock().unwrap().ssr_active = ssr_ran;
                 // TAA resolve (Step 2) after volumetrics,
                 // before motion blur: history reprojects
                 // through the same velocity attachment.
@@ -3901,6 +4700,7 @@ mod tests {
             cast_shadow: true,
             paint: [1.0, 1.0, 1.0],
             neon: [0.0, 0.0, 0.0],
+            skin_palettes: Vec::new(),
             prev_transform: None,
         }
     }
@@ -4042,6 +4842,7 @@ mod tests {
                     cast_shadow: false,
                     paint: [1.0, 1.0, 1.0],
                     neon: [0.0, 0.0, 0.0],
+                    skin_palettes: Vec::new(),
                     prev_transform: None,
                 },
                 MeshDraw {
@@ -4054,6 +4855,7 @@ mod tests {
                     cast_shadow: true,
                     paint: [1.0, 1.0, 1.0],
                     neon: [0.0, 0.0, 0.0],
+                    skin_palettes: Vec::new(),
                     prev_transform: None,
                 },
             ]
@@ -4198,6 +5000,7 @@ mod tests {
                 cast_shadow: true,
                 paint: [1.0, 1.0, 1.0],
                 neon: [0.0, 0.0, 0.0],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             };
             renderer
@@ -4261,6 +5064,7 @@ mod tests {
                 cast_shadow: false,
                 paint: [1.0; 3],
                 neon: [0.0; 3],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             },
             MeshDraw {
@@ -4278,6 +5082,7 @@ mod tests {
                 cast_shadow: true,
                 paint: [0.85, 0.08, 0.12],
                 neon: [0.1, 0.9, 1.0],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             },
             MeshDraw {
@@ -4290,6 +5095,7 @@ mod tests {
                 cast_shadow: false,
                 paint: [1.0; 3],
                 neon: [0.0; 3],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             },
         ];
@@ -4432,6 +5238,7 @@ mod tests {
             cast_shadow: false,
             paint: [1.0, 1.0, 1.0],
             neon: [0.0, 0.0, 0.0],
+            skin_palettes: Vec::new(),
             prev_transform: None,
         }
     }
@@ -4945,6 +5752,7 @@ mod tests {
                 cast_shadow: false,
                 paint: [1.0, 1.0, 1.0],
                 neon: [0.0, 0.0, 0.0],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             },
             MeshDraw {
@@ -4957,6 +5765,7 @@ mod tests {
                 cast_shadow: true,
                 paint: [1.0, 1.0, 1.0],
                 neon: [0.0, 0.0, 0.0],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             },
         ];
@@ -5360,6 +6169,7 @@ mod tests {
             cast_shadow,
             paint: [1.0; 3],
             neon: [0.0; 3],
+            skin_palettes: Vec::new(),
             prev_transform: None,
         }
     }
@@ -5579,6 +6389,353 @@ mod tests {
         assert!(
             gain_wall < gain_open * 0.75,
             "occluding depth limits volumetrics: gain wall {gain_wall:.1} vs open {gain_open:.1}"
+        );
+    }
+
+    fn inc2_lights() -> SceneLights {
+        let mut lights = SceneLights {
+            directional: None,
+            ambient_intensity: 0.02,
+            ..SceneLights::default()
+        };
+        lights.adaptive.enabled = false;
+        lights.quality = crate::light::RenderQuality::for_tier(1);
+        lights.quality.taa_enabled = false;
+        lights
+    }
+
+    fn inc2_camera() -> Camera3d {
+        Camera3d {
+            eye: [0.0, 3.0, 9.0],
+            target: [0.0, 0.5, -4.0],
+            fov_degrees: 55.0,
+            near: 0.1,
+            far: 80.0,
+            prev_eye: None,
+            prev_target: None,
+        }
+    }
+
+    fn inc2_mean(img: &[u8]) -> f32 {
+        img.iter()
+            .step_by(4)
+            .map(|v| *v as f32)
+            .sum::<f32>()
+            / (img.len() / 4) as f32
+    }
+
+    #[test]
+    fn clustered_128_lights_illuminate_beyond_legacy_cap() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let ground = slice_c_ground();
+        let draws = [slice_c_draw(&ground, -1.0, false)];
+        // 128 point lights in a grid over the ground.
+        // Probe GI off: its bake sums all lights in both
+        // paths and would mask the direct-light difference.
+        let mut lights = inc2_lights();
+        lights.quality.probe_gi_enabled = false;
+        lights.quality.ssr_scale = 0.0;
+        for i in 0..128 {
+            let x = -10.5 + (i % 16) as f32 * 1.4;
+            let z = -16.0 + (i / 16) as f32 * 2.2;
+            lights.points.push(PointLight {
+                position: [x, 1.2, z],
+                color: [1.0, 0.7, 0.4],
+                intensity: 3.0,
+                range: 4.0,
+                cast_shadow: false,
+            });
+        }
+        let clustered_img = renderer
+            .render_frame(&[], &draws, Some(inc2_camera()), &lights, 320, 240)
+            .expect("clustered render");
+        let stats = renderer.frame_stats();
+        assert_eq!(stats.cluster_lights, 128, "all lights in cluster buffer");
+        // Legacy path shades only the first 8: much darker.
+        lights.quality.clustered_enabled = false;
+        let legacy_img = renderer
+            .render_frame(&[], &draws, Some(inc2_camera()), &lights, 320, 240)
+            .expect("legacy render");
+        let ground_mean = |img: &[u8]| -> f32 {
+            let mut sum = 0f32;
+            let mut n = 0f32;
+            for y in 120..240 {
+                for x in 0..320 {
+                    sum += img[(y * 320 + x) * 4] as f32;
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let (c, l) = (ground_mean(&clustered_img), ground_mean(&legacy_img));
+        eprintln!("clustered128 mean {c:.1} legacy8 mean {l:.1}");
+        assert!(c > l * 1.8, "128 clustered lights beat 8 legacy: {c} vs {l}");
+    }
+
+    #[test]
+    fn shadow_atlas_spot_shadows_and_probe_gi() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let ground = slice_c_ground();
+        let coin =
+            crate::gltf::load_model_embedded("coin.glb", &crate::showcase::coin_glb()).unwrap();
+        let draws = vec![
+            slice_c_draw(&ground, -1.0, false),
+            MeshDraw {
+                model: &coin,
+                cache_key: 42,
+                transform: crate::mesh::mat_instance([0.0, 1.2, 0.0], 0.0, 0.0, 2.4),
+                wireframe: false,
+                tint: [1.0; 4],
+                sort_z: 0.0,
+                cast_shadow: true,
+                paint: [1.0; 3],
+                neon: [0.0; 3],
+                skin_palettes: Vec::new(),
+                prev_transform: None,
+            },
+        ];
+        let mut lights = inc2_lights();
+        // Six shadow-casting spots (tier1 atlas = 4 slots).
+        for i in 0..6 {
+            lights.spots.push(SpotLight {
+                position: [-5.0 + i as f32 * 2.0, 6.0, 2.0],
+                direction: [0.0, -1.0, -0.2],
+                color: [1.0, 0.9, 0.8],
+                intensity: 60.0,
+                range: 30.0,
+                inner_cone_degrees: 20.0,
+                outer_cone_degrees: 40.0,
+                cast_shadow: true,
+            });
+        }
+        let img = renderer
+            .render_frame(&[], &draws, Some(inc2_camera()), &lights, 320, 240)
+            .expect("atlas render");
+        let stats = renderer.frame_stats();
+        assert_eq!(stats.spot_shadows_active, 4, "tier1 atlas slots filled");
+        assert!(stats.probe_gi_active, "probe GI baked + bound");
+        assert!(inc2_mean(&img) > 5.0, "scene lit");
+        // Probe GI off vs on: on must not darken (bake adds
+        // direct irradiance over hemisphere fallback).
+        lights.quality.probe_gi_enabled = false;
+        let img_off = renderer
+            .render_frame(&[], &draws, Some(inc2_camera()), &lights, 320, 240)
+            .expect("probe off render");
+        assert!(!renderer.frame_stats().probe_gi_active);
+        eprintln!(
+            "probe on mean {:.1} off mean {:.1}",
+            inc2_mean(&img),
+            inc2_mean(&img_off)
+        );
+        assert!(inc2_mean(&img) >= inc2_mean(&img_off) - 1.0);
+    }
+
+    #[test]
+    fn ssr_reflects_emissive_sign_in_smooth_ground() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        use crate::mesh::MeshVertex;
+        let ground = slice_c_ground(); // roughness 0.08
+        let sv = |x: f32, y: f32| MeshVertex {
+            pos: [x, y, -14.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        let sign = slice_c_model(vec![slice_c_mesh(
+            vec![sv(-3.0, 1.0), sv(3.0, 1.0), sv(3.0, 5.0), sv(-3.0, 5.0)],
+            vec![0, 1, 2, 0, 2, 3],
+            [0.1, 0.0, 0.1, 1.0],
+            0.5,
+            [3.0, 0.2, 2.0],
+        )]);
+        let draws = vec![
+            slice_c_draw(&ground, -1.0, false),
+            slice_c_draw(&sign, 0.0, false),
+        ];
+        let mut lights = inc2_lights();
+        lights.wetness = 0.0; // planar off: SSR is the only reflection
+        lights.planar_enabled = false;
+        let camera = Camera3d {
+            eye: [0.0, 2.0, 6.0],
+            target: [0.0, 0.8, -8.0],
+            fov_degrees: 55.0,
+            near: 0.1,
+            far: 80.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        // Ground band mean (lower half, magenta channel sum).
+        let ground_magenta = |img: &[u8]| -> f32 {
+            let mut sum = 0f32;
+            let mut n = 0f32;
+            for y in 150..235 {
+                for x in 60..260 {
+                    let at = (y * 320 + x) * 4;
+                    sum += img[at] as f32 + img[at + 2] as f32;
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let ssr_img = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("ssr render");
+        assert!(renderer.frame_stats().ssr_active, "SSR pass ran");
+        lights.quality.ssr_scale = 0.0;
+        let off_img = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("ssr off render");
+        assert!(!renderer.frame_stats().ssr_active);
+        let (on, off) = (ground_magenta(&ssr_img), ground_magenta(&off_img));
+        eprintln!("ssr ground magenta on {on:.1} off {off:.1}");
+        assert!(on > off + 3.0, "SSR reflects sign into ground: {on} vs {off}");
+    }
+
+    #[test]
+    fn gpu_skinning_matches_cpu_posed() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        use crate::mesh::MeshVertex;
+        // Two-quad strip skinned to 2 joints; joint 1 lifts +Y.
+        let mut mesh = slice_c_mesh(
+            vec![
+                MeshVertex { pos: [-1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0] },
+                MeshVertex { pos: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 0.0] },
+                MeshVertex { pos: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0] },
+                MeshVertex { pos: [-1.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0] },
+                MeshVertex { pos: [0.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 1.0] },
+                MeshVertex { pos: [1.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0] },
+            ],
+            vec![0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4],
+            [0.9, 0.9, 0.9, 1.0],
+            0.6,
+            [0.0; 3],
+        );
+        mesh.joints = vec![[0, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0]];
+        mesh.joint_weights = vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ];
+        mesh.skin = Some(0);
+        mesh.dynamic = true;
+        let mut model = slice_c_model(vec![mesh]);
+        model.skins = vec![crate::anim::Skin {
+            name: "test".into(),
+            joints: vec![0, 1],
+            inverse_bind: vec![crate::mesh::mat_identity(), crate::mesh::mat_identity()],
+            skeleton_root: None,
+        }];
+        // Palette: joint0 identity, joint1 translate +1.5 Y.
+        let mut lift = crate::mesh::mat_identity();
+        lift[13] = 1.5;
+        let palette = vec![vec![crate::mesh::mat_identity(), lift]];
+        let camera = Camera3d {
+            eye: [0.0, 0.8, 5.0],
+            target: [0.0, 0.8, 0.0],
+            fov_degrees: 50.0,
+            near: 0.1,
+            far: 50.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let mut lights = inc2_lights();
+        lights.directional = Some(crate::light::DirectionalLight {
+            direction: [0.0, 0.5, 1.0],
+            color: [1.0; 3],
+            intensity: 2.0,
+            cast_shadow: false,
+        });
+        lights.ambient_intensity = 0.4;
+        let gpu_draw = MeshDraw {
+            model: &model,
+            cache_key: 0,
+            transform: crate::mesh::mat_identity(),
+            wireframe: false,
+            tint: [1.0; 4],
+            sort_z: 0.0,
+            cast_shadow: false,
+            paint: [1.0; 3],
+            neon: [0.0; 3],
+            skin_palettes: palette.clone(),
+            prev_transform: None,
+        };
+        let gpu_img = renderer
+            .render_frame(&[], &[gpu_draw], Some(camera), &lights, 320, 240)
+            .expect("gpu skin render");
+        assert_eq!(renderer.frame_stats().gpu_skinned_submeshes, 1);
+        // CPU reference: skin vertices with anim::skin_vertex.
+        let mut cpu_model = model.clone();
+        for m in cpu_model.meshes.iter_mut() {
+            for (vi, v) in m.vertices.iter_mut().enumerate() {
+                let (p, n) = crate::anim::skin_vertex(
+                    v.pos,
+                    v.normal,
+                    m.joints[vi],
+                    m.joint_weights[vi],
+                    &palette[0],
+                );
+                v.pos = p;
+                v.normal = n;
+            }
+            m.dynamic = false;
+        }
+        let cpu_draw = MeshDraw {
+            model: &cpu_model,
+            cache_key: 0,
+            transform: crate::mesh::mat_identity(),
+            wireframe: false,
+            tint: [1.0; 4],
+            sort_z: 0.0,
+            cast_shadow: false,
+            paint: [1.0; 3],
+            neon: [0.0; 3],
+            skin_palettes: Vec::new(),
+            prev_transform: None,
+        };
+        let cpu_img = renderer
+            .render_frame(&[], &[cpu_draw], Some(camera), &lights, 320, 240)
+            .expect("cpu skin render");
+        let mut diff = 0f32;
+        for (a, b) in gpu_img.iter().zip(cpu_img.iter()) {
+            diff += (*a as f32 - *b as f32).abs();
+        }
+        let mean_diff = diff / gpu_img.len() as f32;
+        eprintln!("gpu vs cpu skin mean abs diff {mean_diff:.3}");
+        assert!(mean_diff < 2.0, "GPU skinning matches CPU: {mean_diff}");
+        // And it actually moved: bind pose differs.
+        let bind_draw = MeshDraw {
+            model: &model,
+            cache_key: 0,
+            transform: crate::mesh::mat_identity(),
+            wireframe: false,
+            tint: [1.0; 4],
+            sort_z: 0.0,
+            cast_shadow: false,
+            paint: [1.0; 3],
+            neon: [0.0; 3],
+            skin_palettes: Vec::new(),
+            prev_transform: None,
+        };
+        let bind_img = renderer
+            .render_frame(&[], &[bind_draw], Some(camera), &lights, 320, 240)
+            .expect("bind render");
+        let mut bind_diff = 0f32;
+        for (a, b) in gpu_img.iter().zip(bind_img.iter()) {
+            bind_diff += (*a as f32 - *b as f32).abs();
+        }
+        assert!(
+            bind_diff / gpu_img.len() as f32 > 1.0,
+            "skinned pose differs from bind pose"
         );
     }
 }

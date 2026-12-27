@@ -605,7 +605,9 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
         }
     }
     if let Some(points) = l.get("points").and_then(|v| v.as_arr()) {
-        if points.len() > crate::light::MAX_POINT_SPOT {
+        // Clustered forward (increment 2): up to
+        // MAX_CLUSTER_LIGHTS point+spot combined.
+        if points.len() > crate::light::MAX_CLUSTER_LIGHTS {
             return Err(format!("too many point lights ({})", points.len()));
         }
         lights.points = points
@@ -626,7 +628,7 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
             .collect();
     }
     if let Some(spots) = l.get("spots").and_then(|v| v.as_arr()) {
-        if spots.len() > crate::light::MAX_POINT_SPOT {
+        if spots.len() + lights.points.len() > crate::light::MAX_CLUSTER_LIGHTS {
             return Err(format!("too many spot lights ({})", spots.len()));
         }
         lights.spots = spots
@@ -710,6 +712,25 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
         if let Some(v) = q.get("taaHistoryWeight").and_then(|v| v.as_f64()) {
             quality.taa_history_weight = v as f32;
         }
+        // Increment 2 knobs.
+        if let Some(v) = q.get("clustered").and_then(|v| v.as_bool()) {
+            quality.clustered_enabled = v;
+        }
+        if let Some(v) = q.get("maxClusterLights").and_then(|v| v.as_f64()) {
+            quality.max_cluster_lights = v.clamp(0.0, 256.0) as u32;
+        }
+        if let Some(v) = q.get("shadowAtlasSize").and_then(|v| v.as_f64()) {
+            quality.shadow_atlas_size = v.clamp(0.0, 8192.0) as u32;
+        }
+        if let Some(v) = q.get("probeGi").and_then(|v| v.as_bool()) {
+            quality.probe_gi_enabled = v;
+        }
+        if let Some(v) = q.get("ssrScale").and_then(|v| v.as_f64()) {
+            quality.ssr_scale = v as f32;
+        }
+        if let Some(v) = q.get("ssrSteps").and_then(|v| v.as_f64()) {
+            quality.ssr_steps = v.clamp(0.0, 256.0) as u32;
+        }
         lights.quality = quality.clamped();
     }
     if let Some(y) = l.get("groundY").and_then(|v| v.as_f64()) {
@@ -762,6 +783,12 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
     }
     if let Some(t) = l.get("time").and_then(|v| v.as_f64()) {
         lights.time = t as f32;
+    }
+    if let Some(v) = l.get("probeGiStrength").and_then(|v| v.as_f64()) {
+        lights.probe_gi_strength = (v as f32).clamp(0.0, 2.0);
+    }
+    if let Some(v) = l.get("ssrStrength").and_then(|v| v.as_f64()) {
+        lights.ssr_strength = (v as f32).clamp(0.0, 1.0);
     }
     if let Some(id) = l.get("sceneId").and_then(|v| v.as_str()) {
         // Bounded: scene ids key DRS memory, not content.

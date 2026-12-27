@@ -300,6 +300,84 @@ impl Model {
             })
             .collect()
     }
+
+    /// GPU-skinning pair (increment 2): bind-pose meshes
+    /// (morph deltas applied CPU-side in bind space, node
+    /// transform applied to unskinned dynamic meshes) plus
+    /// per-skin joint palettes for MeshDraw.skin_palettes.
+    /// Skinned vertices stay bind-space; the vertex shader
+    /// skins them (wgpu_backend bone_palette). Poses come
+    /// from the mixer; use evaluate_samples + a mixer built
+    /// from graph samples for state-machine driven poses.
+    pub fn gpu_skin_meshes(
+        &self,
+        mixer: &crate::anim::AnimationMixer,
+        extra_morph: Option<&[f32]>,
+    ) -> (Vec<DrawMesh>, Vec<Vec<Mat4>>) {
+        let rest = self.rest_poses();
+        let rest_w = self.rest_weights();
+        let (poses, mut weights) = mixer.evaluate(&self.animations, &rest, &rest_w);
+        if let Some(extra) = extra_morph {
+            for w in weights.iter_mut() {
+                for (i, v) in extra.iter().enumerate() {
+                    if i < w.len() {
+                        w[i] = *v;
+                    }
+                }
+            }
+        }
+        let world = crate::anim::world_matrices(&poses, &self.parents());
+        let palettes: Vec<Vec<Mat4>> = self
+            .skins
+            .iter()
+            .map(|skin| crate::anim::joint_matrices(skin, &world))
+            .collect();
+        let meshes = self
+            .meshes
+            .iter()
+            .map(|mesh| {
+                if !mesh.dynamic {
+                    return mesh.clone();
+                }
+                let mut posed = mesh.clone();
+                let node_weights: &[f32] =
+                    weights.get(mesh.node).map(|w| w.as_slice()).unwrap_or(&[]);
+                let node_world = world.get(mesh.node).copied().unwrap_or_else(mat_identity);
+                for (vi, vertex) in posed.vertices.iter_mut().enumerate() {
+                    let mut pos = vertex.pos;
+                    let mut normal = vertex.normal;
+                    for (ti, target) in mesh.morph_targets.iter().enumerate() {
+                        let w = node_weights.get(ti).copied().unwrap_or(0.0);
+                        if w == 0.0 {
+                            continue;
+                        }
+                        if let Some(d) = target.pos_deltas.get(vi) {
+                            pos = [pos[0] + d[0] * w, pos[1] + d[1] * w, pos[2] + d[2] * w];
+                        }
+                        if let Some(d) = target.normal_deltas.get(vi) {
+                            normal = [
+                                normal[0] + d[0] * w,
+                                normal[1] + d[1] * w,
+                                normal[2] + d[2] * w,
+                            ];
+                        }
+                    }
+                    normal = normalize(normal);
+                    if mesh.is_skinned() {
+                        // Bind space; GPU palette does the rest.
+                        vertex.pos = pos;
+                        vertex.normal = normal;
+                    } else {
+                        vertex.pos = mat_transform_point(&node_world, pos);
+                        vertex.normal = mat_transform_dir(&node_world, normal);
+                    }
+                }
+                posed.dynamic = false;
+                posed
+            })
+            .collect();
+        (meshes, palettes)
+    }
 }
 
 // ---------------------------------------------------------------------

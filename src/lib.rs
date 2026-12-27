@@ -16,17 +16,27 @@
 
 pub mod adaptive;
 pub mod anim;
+pub mod anim_graph;
 pub mod audio;
+pub mod avoidance;
+pub mod behavior;
 pub mod city;
+pub mod clustered;
 pub mod cook;
 pub mod gltf;
+pub mod ik;
 pub mod instance;
 pub mod json;
 pub mod light;
+pub mod math3;
 pub mod mesh;
+pub mod nav;
+pub mod navmesh;
 pub mod net;
+pub mod perception;
 pub mod physics;
 pub mod png;
+pub mod probe_gi;
 #[cfg(feature = "wgpu")]
 pub mod postfx;
 #[cfg(feature = "wgpu")]
@@ -38,6 +48,9 @@ pub mod rigid;
 pub mod runner;
 pub mod sha256;
 pub mod showcase;
+pub mod skinning;
+pub mod spatial_audio;
+pub mod ssr;
 pub mod streaming;
 pub mod temporal;
 pub mod texture;

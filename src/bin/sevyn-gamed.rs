@@ -295,7 +295,7 @@ impl Daemon {
                     stats.drs_saturated_low,
                 );
                 let effective = format!(
-                    "{{\"tier\":{},\"ssaoScale\":{},\"motionBlurSamples\":{},\"planarScale\":{},\"volumetricSteps\":{},\"volumetricScale\":{},\"shadowMapSize\":{},\"spotShadowCount\":{},\"spotShadowSize\":{},\"renderScale\":{},\"taa\":{},\"taaHistoryWeight\":{}}}",
+                    "{{\"tier\":{},\"ssaoScale\":{},\"motionBlurSamples\":{},\"planarScale\":{},\"volumetricSteps\":{},\"volumetricScale\":{},\"shadowMapSize\":{},\"spotShadowCount\":{},\"spotShadowSize\":{},\"renderScale\":{},\"taa\":{},\"taaHistoryWeight\":{},\"clustered\":{},\"maxClusterLights\":{},\"shadowAtlasSize\":{},\"probeGi\":{},\"ssrScale\":{},\"ssrSteps\":{}}}",
                     q.tier,
                     q.ssao_scale,
                     q.motion_blur_samples,
@@ -308,13 +308,29 @@ impl Daemon {
                     q.render_scale,
                     q.taa_enabled,
                     q.taa_history_weight,
+                    q.clustered_enabled,
+                    q.max_cluster_lights,
+                    q.shadow_atlas_size,
+                    q.probe_gi_enabled,
+                    q.ssr_scale,
+                    q.ssr_steps,
                 );
                 let temporal = format!(
                     "{{\"taaActive\":{},\"taaHistoryValid\":{},\"taaFramesSinceReset\":{}}}",
                     stats.taa_active, stats.taa_history_valid, stats.taa_frames_since_reset,
                 );
+                let increment2 = format!(
+                    "{{\"clusterLights\":{},\"clusterOverflow\":{},\"spotShadowsActive\":{},\"atlasEvictions\":{},\"probeGiActive\":{},\"ssrActive\":{},\"gpuSkinnedSubmeshes\":{}}}",
+                    stats.cluster_lights,
+                    stats.cluster_overflow,
+                    stats.spot_shadows_active,
+                    stats.atlas_evictions,
+                    stats.probe_gi_active,
+                    stats.ssr_active,
+                    stats.gpu_skinned_submeshes,
+                );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -333,6 +349,7 @@ impl Daemon {
                     adaptive,
                     effective,
                     temporal,
+                    increment2,
                     std::process::id(),
                     self.present_label()
                 )
@@ -906,9 +923,12 @@ impl Daemon {
                     }
                 }
             }
-            // Pose animated instances (CPU skinning/morph in
-            // the daemon); static instances keep GPU cache keys.
-            let mut posed_models: Vec<Option<Model>> = Vec::new();
+            // Pose animated instances: GPU skinning when the
+            // model has skins (increment 2 — bind-pose meshes
+            // + palettes, vertex shader skins), CPU posed
+            // meshes otherwise (morph-only / unskinned).
+            // Static instances keep GPU cache keys.
+            let mut posed_models: Vec<Option<(Model, Vec<Vec<[f32; 16]>>)>> = Vec::new();
             for (req, (_, model)) in frame.meshes.iter().zip(loaded.iter()) {
                 if req.anim.is_some() || !req.morph.is_empty() {
                     let mut mixer = AnimationMixer::new();
@@ -923,16 +943,21 @@ impl Daemon {
                             };
                         }
                     }
+                    let morph = if req.morph.is_empty() {
+                        None
+                    } else {
+                        Some(req.morph.as_slice())
+                    };
                     let mut posed = (**model).clone();
-                    posed.meshes = model.posed_meshes(
-                        &mixer,
-                        if req.morph.is_empty() {
-                            None
-                        } else {
-                            Some(&req.morph)
-                        },
-                    );
-                    posed_models.push(Some(posed));
+                    let palettes = if model.skins.is_empty() {
+                        posed.meshes = model.posed_meshes(&mixer, morph);
+                        Vec::new()
+                    } else {
+                        let (meshes, palettes) = model.gpu_skin_meshes(&mixer, morph);
+                        posed.meshes = meshes;
+                        palettes
+                    };
+                    posed_models.push(Some((posed, palettes)));
                 } else {
                     posed_models.push(None);
                 }
@@ -943,7 +968,7 @@ impl Daemon {
                 .zip(loaded.iter())
                 .zip(posed_models.iter())
                 .map(|((req, (key, model)), posed)| MeshDraw {
-                    model: posed.as_ref().unwrap_or(model),
+                    model: posed.as_ref().map(|(m, _)| m).unwrap_or(model),
                     cache_key: if posed.is_some() { 0 } else { *key },
                     transform: mat_instance_scale3(
                         req.pos,
@@ -958,6 +983,10 @@ impl Daemon {
                     cast_shadow: req.cast_shadow,
                     paint: req.paint.unwrap_or([1.0, 1.0, 1.0]),
                     neon: req.neon.unwrap_or([0.0, 0.0, 0.0]),
+                    skin_palettes: posed
+                        .as_ref()
+                        .map(|(_, p)| p.clone())
+                        .unwrap_or_default(),
                     // Velocity buffer: previous instance
                     // transform when the sender supplied prevPos
                     // (rotations default to current, scale is
@@ -1257,6 +1286,7 @@ fn selftest() -> i32 {
                 cast_shadow: true,
                 paint: [1.0, 1.0, 1.0],
                 neon: [0.0, 0.0, 0.0],
+                skin_palettes: Vec::new(),
                 prev_transform: None,
             }];
             match renderer.render_frame(

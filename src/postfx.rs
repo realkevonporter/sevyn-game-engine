@@ -71,6 +71,12 @@ pub struct PostFxSettings {
     pub shutter_scale: f32,
     /// Velocity clamp in NDC units (teleport/cut guard).
     pub motion_blur_max_ndc: f32,
+    /// SSR strength ceiling 0..1 (SceneLights.ssr_strength
+    /// feeds this per frame).
+    pub ssr_strength: f32,
+    /// SSR depth thickness (metres): how far behind a
+    /// surface the ray may pass and still count as a hit.
+    pub ssr_thickness: f32,
 }
 
 impl Default for PostFxSettings {
@@ -81,6 +87,8 @@ impl Default for PostFxSettings {
             ssao_strength: 0.9,
             shutter_scale: 0.5,
             motion_blur_max_ndc: 0.35,
+            ssr_strength: 0.85,
+            ssr_thickness: 0.6,
         }
     }
 }
@@ -417,6 +425,140 @@ fn fs_motion_gather(in: PostOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+// SSR (increment 2): view-space ray march over the linear
+// depth attachment. CPU reference + confidence policy in
+// ssr.rs (hit_confidence mirrored below). Output rgb =
+// reflected HDR colour, a = confidence; apply blends
+// additively over the planar/env reflection already in
+// HDR, weighted by confidence x strength x (1-roughness).
+// Miss = confidence 0 = fallback untouched, never black.
+const SSR_SHADER: &str = r#"
+struct SsrUniforms {
+  inv_proj: mat4x4<f32>,
+  proj: mat4x4<f32>,
+  view: mat4x4<f32>,
+  // x steps, y thickness (m), z max distance (m), w unused
+  params: vec4<f32>,
+  // xy full size, zw ssr size
+  size: vec4<f32>,
+};
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var depth_tex: texture_2d<f32>;
+@group(0) @binding(2) var normal_tex: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var<uniform> u: SsrUniforms;
+
+fn view_pos(uv: vec2<f32>, view_dist: f32) -> vec3<f32> {
+  let ndc = vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0);
+  let v = u.inv_proj * vec4<f32>(ndc, 1.0);
+  let ray = v.xyz / v.w;
+  return ray * (view_dist / max(length(ray), 0.0001));
+}
+fn hit_confidence(uv: vec2<f32>, roughness: f32, travel: f32) -> f32 {
+  let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  let edge_fade = smoothstep(0.0, 0.08, edge);
+  let rough_fade = 1.0 - smoothstep(0.35, 0.7, roughness);
+  let travel_fade = 1.0 - 0.4 * smoothstep(0.2, 0.8, travel);
+  return clamp(edge_fade * rough_fade * travel_fade, 0.0, 1.0);
+}
+
+@fragment
+fn fs_ssr(in: PostOut) -> @location(0) vec4<f32> {
+  let full_coord = vec2<i32>(clamp(in.uv * u.size.xy,
+    vec2<f32>(0.0), u.size.xy - vec2<f32>(1.0)));
+  let depth = textureLoad(depth_tex, full_coord, 0).r;
+  if (depth > 10000.0) { return vec4<f32>(0.0); }
+  let nr = textureSample(normal_tex, samp, in.uv);
+  if (length(nr.xyz) < 0.1) { return vec4<f32>(0.0); }
+  let roughness = clamp(nr.w, 0.0, 1.0);
+  if (roughness > 0.7) { return vec4<f32>(0.0); }
+  let origin = view_pos(in.uv, depth);
+  let n = normalize((u.view * vec4<f32>(normalize(nr.xyz), 0.0)).xyz);
+  let view_dir = normalize(origin);
+  let refl = reflect(view_dir, n);
+  if (refl.z > 0.2) { return vec4<f32>(0.0); } // toward camera: no data
+  let steps = i32(u.params.x + 0.5);
+  var step_len = 0.08;
+  var traveled = 0.0;
+  var prev = origin + n * 0.03;
+  var pos = prev;
+  for (var i = 0; i < 128; i++) {
+    if (i >= steps) { break; }
+    traveled += step_len;
+    step_len *= 1.12;
+    if (traveled > u.params.z) { break; }
+    pos = origin + n * 0.03 + refl * traveled;
+    let clip = u.proj * vec4<f32>(pos, 1.0);
+    if (clip.w <= 0.0) { break; }
+    let ndc = clip.xyz / clip.w;
+    let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) { break; }
+    let s_coord = vec2<i32>(clamp(suv * u.size.xy,
+      vec2<f32>(0.0), u.size.xy - vec2<f32>(1.0)));
+    let s_depth = textureLoad(depth_tex, s_coord, 0).r;
+    if (s_depth > 10000.0) { prev = pos; continue; }
+    let s_pos = view_pos(suv, s_depth);
+    // View z negative in front: ray behind the surface when
+    // its z is more negative than the surface z.
+    let behind = s_pos.z - pos.z;
+    if (behind > 0.0) {
+      // Binary refinement between prev (in front) and pos.
+      var lo = prev;
+      var hi = pos;
+      var hit_uv = suv;
+      for (var r = 0; r < 5; r++) {
+        let mid = (lo + hi) * 0.5;
+        let mclip = u.proj * vec4<f32>(mid, 1.0);
+        if (mclip.w <= 0.0) { break; }
+        let mndc = mclip.xyz / mclip.w;
+        let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+        let m_coord = vec2<i32>(clamp(muv * u.size.xy,
+          vec2<f32>(0.0), u.size.xy - vec2<f32>(1.0)));
+        let m_depth = textureLoad(depth_tex, m_coord, 0).r;
+        if (m_depth > 10000.0) { lo = mid; continue; }
+        let m_pos = view_pos(muv, m_depth);
+        if (m_pos.z - mid.z > 0.0) { hi = mid; hit_uv = muv; }
+        else { lo = mid; }
+      }
+      let h_coord = vec2<i32>(clamp(hit_uv * u.size.xy,
+        vec2<f32>(0.0), u.size.xy - vec2<f32>(1.0)));
+      let h_depth = textureLoad(depth_tex, h_coord, 0).r;
+      if (h_depth > 10000.0) { prev = pos; continue; }
+      let h_pos = view_pos(hit_uv, h_depth);
+      if (abs(h_pos.z - hi.z) <= u.params.y) {
+        let conf = hit_confidence(hit_uv, roughness, traveled / u.params.z);
+        let reflected = textureSample(hdr_tex, samp, hit_uv).rgb;
+        return vec4<f32>(reflected, conf);
+      }
+      // Behind a thin object: keep marching.
+    }
+    prev = pos;
+  }
+  return vec4<f32>(0.0);
+}
+"#;
+
+const SSR_APPLY_SHADER: &str = r#"
+struct SsrApplyUniforms {
+  // x strength, y unused...
+  params: vec4<f32>,
+};
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var ssr_tex: texture_2d<f32>;
+@group(0) @binding(2) var normal_tex: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var<uniform> u: SsrApplyUniforms;
+
+@fragment
+fn fs_ssr_apply(in: PostOut) -> @location(0) vec4<f32> {
+  let hdr = textureSample(hdr_tex, samp, in.uv);
+  let ssr = textureSample(ssr_tex, samp, in.uv);
+  let roughness = clamp(textureSample(normal_tex, samp, in.uv).w, 0.0, 1.0);
+  let weight = ssr.a * u.params.x * (1.0 - roughness * 0.7);
+  return vec4<f32>(hdr.rgb + ssr.rgb * weight, hdr.a);
+}
+"#;
+
 const TAA_SHADER: &str = r#"
 struct TaaUniforms {
   // xy frame size, z history weight (warmup already folded
@@ -562,6 +704,8 @@ pub struct PostFx {
     tile_layout: wgpu::BindGroupLayout,
     gather_layout: wgpu::BindGroupLayout,
     taa_layout: wgpu::BindGroupLayout,
+    ssr_layout: wgpu::BindGroupLayout,
+    ssr_apply_layout: wgpu::BindGroupLayout,
     ssao_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     apply_pipeline: wgpu::RenderPipeline,
@@ -569,6 +713,8 @@ pub struct PostFx {
     neighbor_pipeline: wgpu::RenderPipeline,
     gather_pipeline: wgpu::RenderPipeline,
     taa_pipeline: wgpu::RenderPipeline,
+    ssr_pipeline: wgpu::RenderPipeline,
+    ssr_apply_pipeline: wgpu::RenderPipeline,
 }
 
 impl PostFx {
@@ -585,6 +731,8 @@ impl PostFx {
         let tile_shader = module("postfx-motion-tile", TILE_SHADER);
         let gather_shader = module("postfx-motion-gather", GATHER_SHADER);
         let taa_shader = module("postfx-taa", TAA_SHADER);
+        let ssr_shader = module("postfx-ssr", SSR_SHADER);
+        let ssr_apply_shader = module("postfx-ssr-apply", SSR_APPLY_SHADER);
         let layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -628,6 +776,26 @@ impl PostFx {
                 tex_entry(3),
                 sampler_entry(4),
                 uniform_entry(5),
+            ],
+        );
+        let ssr_layout = layout(
+            "postfx-ssr-bind",
+            &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                sampler_entry(3),
+                uniform_entry(4),
+            ],
+        );
+        let ssr_apply_layout = layout(
+            "postfx-ssr-apply-bind",
+            &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                sampler_entry(3),
+                uniform_entry(4),
             ],
         );
         let taa_layout = layout(
@@ -736,6 +904,22 @@ impl PostFx {
                 &taa_layout,
                 wgpu::TextureFormat::Rgba16Float,
             ),
+            ssr_pipeline: pipeline(
+                "postfx-ssr",
+                &ssr_shader,
+                "fs_ssr",
+                &ssr_layout,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            ssr_apply_pipeline: pipeline(
+                "postfx-ssr-apply",
+                &ssr_apply_shader,
+                "fs_ssr_apply",
+                &ssr_apply_layout,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            ssr_layout,
+            ssr_apply_layout,
             ssao_layout,
             blur_layout,
             apply_layout,
@@ -988,6 +1172,129 @@ impl PostFx {
         // Scratch textures/uniforms drop here; wgpu keeps them
         // alive until the submitted work referencing them ends
         // (same pattern as the existing bloom path).
+        true
+    }
+
+    /// SSR (increment 2): march at quality.ssr_scale, then
+    /// confidence-blend into HDR. Call after volumetrics,
+    /// before TAA (temporal accumulation smooths it).
+    /// Returns false when disabled; hdr_in stays current.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_ssr(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr_in: &wgpu::TextureView,
+        hdr_out: &wgpu::TextureView,
+        linear_depth: &wgpu::TextureView,
+        normal: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        camera: &Camera3d,
+        quality: &RenderQuality,
+        settings: &PostFxSettings,
+    ) -> bool {
+        if quality.ssr_scale <= 0.0
+            || quality.ssr_steps == 0
+            || settings.ssr_strength <= 0.0
+            || width == 0
+            || height == 0
+        {
+            return false;
+        }
+        let (ssr_w, ssr_h) = ssao_size(width, height, quality.ssr_scale);
+        let (_ssr_tex, ssr_view) = self.scratch(
+            device,
+            "postfx-ssr",
+            ssr_w,
+            ssr_h,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let aspect = width as f32 / height as f32;
+        let proj: Mat4 = camera.proj_matrix(aspect);
+        let inv_proj = mat_inverse(&proj);
+        let view = camera.view_matrix();
+        let mut data: Vec<f32> = Vec::with_capacity(16 * 3 + 8);
+        data.extend_from_slice(&inv_proj);
+        data.extend_from_slice(&proj);
+        data.extend_from_slice(&view);
+        data.extend_from_slice(&[
+            quality.ssr_steps as f32,
+            settings.ssr_thickness.max(0.05),
+            60.0, // max march distance, metres
+            0.0,
+            width as f32,
+            height as f32,
+            ssr_w as f32,
+            ssr_h as f32,
+        ]);
+        let uniform = self.uniform_buffer(device, queue, &data);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postfx-ssr-bind"),
+            layout: &self.ssr_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(hdr_in),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(linear_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(normal),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        self.pass(encoder, "postfx-ssr", &self.ssr_pipeline, &bind, &ssr_view);
+        let apply_uniform = self.uniform_buffer(
+            device,
+            queue,
+            &[settings.ssr_strength.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+        );
+        let apply_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postfx-ssr-apply-bind"),
+            layout: &self.ssr_apply_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(hdr_in),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&ssr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(normal),
+                    },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: apply_uniform.as_entire_binding(),
+                },
+            ],
+        });
+        self.pass(
+            encoder,
+            "postfx-ssr-apply",
+            &self.ssr_apply_pipeline,
+            &apply_bind,
+            hdr_out,
+        );
         true
     }
 

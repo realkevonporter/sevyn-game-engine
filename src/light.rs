@@ -25,11 +25,17 @@
 
 use crate::mesh::{cross, mat_look_at, mat_mul, mat_perspective, normalize, sub, Mat4};
 
+/// Legacy uniform-array light cap, kept for the non-clustered
+/// fallback path (quality.clustered_enabled = false).
 pub const MAX_POINT_SPOT: usize = 8;
-/// Hard cap on spot shadow maps (uniform array size in the
-/// mesh shader). Quality tiers ask for 1/2/4; protocol
-/// overrides clamp to this.
-pub const MAX_SPOT_SHADOWS: usize = 4;
+/// Clustered-forward light cap (increment 2): point+spot
+/// lights in the storage buffer; per-cluster lists cap at
+/// quality.max_cluster_lights with counted overflow.
+pub const MAX_CLUSTER_LIGHTS: usize = 256;
+/// Hard cap on spot shadow maps in the shadow atlas
+/// (increment 2; was 4 array layers). Quality tiers ask
+/// for 2/4/8; protocol overrides clamp to this.
+pub const MAX_SPOT_SHADOWS: usize = 8;
 
 /// Render quality tier + the per-feature scales the frame
 /// graph sizes its passes from. Slice A consumes shadow_map_size
@@ -68,6 +74,26 @@ pub struct RenderQuality {
     /// Steady-state TAA history weight 0..0.98 (higher =
     /// smoother, more ghost risk on disocclusion).
     pub taa_history_weight: f32,
+    /// Clustered forward lighting (clustered.rs): storage-
+    /// buffer lights (up to MAX_CLUSTER_LIGHTS) assigned to
+    /// frustum clusters on CPU each frame. false = legacy
+    /// 8+8 uniform path (deterministic comparison / fallback).
+    pub clustered_enabled: bool,
+    /// Per-cluster light-list cap (overflow counted in
+    /// FrameStats, never silent).
+    pub max_cluster_lights: u32,
+    /// Spot shadow atlas edge (px); spot_shadow_size rects
+    /// shelf-pack into it, importance eviction declared.
+    pub shadow_atlas_size: u32,
+    /// Probe GI (probe_gi.rs): irradiance probe grid baked
+    /// from scene lights, validity-weighted trilinear in
+    /// the mesh shader. false = hemisphere ambient only.
+    pub probe_gi_enabled: bool,
+    /// Screen-space reflections (ssr.rs/postfx.rs): march
+    /// over linear depth, confidence-blended over the
+    /// planar/env fallback. ssr_scale 0 = off.
+    pub ssr_scale: f32,
+    pub ssr_steps: u32,
 }
 
 impl RenderQuality {
@@ -87,11 +113,17 @@ impl RenderQuality {
                 volumetric_steps: 16,
                 volumetric_scale: 0.5,
                 shadow_map_size: 1024,
-                spot_shadow_count: 1,
+                spot_shadow_count: 2,
                 spot_shadow_size: 512,
                 render_scale: 1.0,
                 taa_enabled: true,
                 taa_history_weight: 0.88,
+                clustered_enabled: true,
+                max_cluster_lights: 16,
+                shadow_atlas_size: 1024,
+                probe_gi_enabled: true,
+                ssr_scale: 0.5,
+                ssr_steps: 24,
             },
             2 => RenderQuality {
                 tier: 2,
@@ -101,11 +133,17 @@ impl RenderQuality {
                 volumetric_steps: 40,
                 volumetric_scale: 0.5,
                 shadow_map_size: 2048,
-                spot_shadow_count: 4,
+                spot_shadow_count: 8,
                 spot_shadow_size: 1024,
                 render_scale: 1.0,
                 taa_enabled: true,
                 taa_history_weight: 0.95,
+                clustered_enabled: true,
+                max_cluster_lights: 64,
+                shadow_atlas_size: 4096,
+                probe_gi_enabled: true,
+                ssr_scale: 1.0,
+                ssr_steps: 64,
             },
             // 1 and anything unknown = default tier.
             _ => RenderQuality {
@@ -116,11 +154,17 @@ impl RenderQuality {
                 volumetric_steps: 24,
                 volumetric_scale: 0.5,
                 shadow_map_size: 2048,
-                spot_shadow_count: 2,
+                spot_shadow_count: 4,
                 spot_shadow_size: 1024,
                 render_scale: 1.0,
                 taa_enabled: true,
                 taa_history_weight: 0.92,
+                clustered_enabled: true,
+                max_cluster_lights: 32,
+                shadow_atlas_size: 2048,
+                probe_gi_enabled: true,
+                ssr_scale: 0.5,
+                ssr_steps: 48,
             },
         }
     }
@@ -165,6 +209,12 @@ impl RenderQuality {
         } else {
             0.92
         };
+        self.max_cluster_lights = self.max_cluster_lights.clamp(1, 128);
+        self.shadow_atlas_size = self.shadow_atlas_size.clamp(512, 4096);
+        self.ssr_scale = scale(self.ssr_scale);
+        if self.ssr_steps > 0 {
+            self.ssr_steps = self.ssr_steps.clamp(4, 128);
+        }
         self
     }
 }
@@ -326,6 +376,15 @@ pub struct SceneLights {
     /// (temporal.rs). Senders set it per level/district;
     /// "default" is one implicit scene.
     pub scene_id: String,
+    /// Probe GI strength 0..2 (0 = hemisphere only even when
+    /// quality.probe_gi_enabled). Grid bounds derive from
+    /// shadow_center/shadow_radius each frame; probes bake
+    /// analytically from this frame's lights (probe_gi.rs
+    /// bake_from_scene — direct-light irradiance + ground
+    /// bounce approximation, labeled, not path-traced GI).
+    pub probe_gi_strength: f32,
+    /// SSR strength 0..1 (confidence blend ceiling).
+    pub ssr_strength: f32,
 }
 
 impl Default for SceneLights {
@@ -364,6 +423,8 @@ impl Default for SceneLights {
             volumetric_strength: 1.0,
             adaptive: AdaptiveConfig::default(),
             scene_id: "default".to_string(),
+            probe_gi_strength: 1.0,
+            ssr_strength: 0.85,
         }
     }
 }
@@ -658,18 +719,18 @@ mod tests {
     fn quality_tiers_match_spec() {
         let low = RenderQuality::for_tier(0);
         assert_eq!(low.shadow_map_size, 1024);
-        assert_eq!(low.spot_shadow_count, 1);
+        assert_eq!(low.spot_shadow_count, 2);
         assert_eq!(low.volumetric_steps, 16);
         assert_eq!(low.motion_blur_samples, 8);
         assert!(low.ssao_scale > 0.0, "tier0 SSAO is quarter-res, not off");
         let mid = RenderQuality::for_tier(1);
         assert_eq!(mid.shadow_map_size, 2048);
-        assert_eq!(mid.spot_shadow_count, 2);
+        assert_eq!(mid.spot_shadow_count, 4);
         assert_eq!(mid.spot_shadow_size, 1024);
         assert_eq!(mid.volumetric_steps, 24);
         assert_eq!(mid.motion_blur_samples, 12);
         let high = RenderQuality::for_tier(2);
-        assert_eq!(high.spot_shadow_count, 4);
+        assert_eq!(high.spot_shadow_count, 8);
         assert_eq!(high.volumetric_steps, 40);
         assert_eq!(high.ssao_scale, 1.0);
         assert_eq!(high.planar_scale, 1.0);
@@ -805,12 +866,13 @@ mod tests {
             spots: vec![spot(false), spot(true), spot(true), spot(true)],
             ..SceneLights::default()
         };
-        // Tier 1 = 2 maps, first casters in list order.
-        assert_eq!(lights.spot_shadow_indices(), vec![1, 2]);
+        // Tier 1 = 4 atlas slots (increment 2), first
+        // casters in list order.
+        assert_eq!(lights.spot_shadow_indices(), vec![1, 2, 3]);
         lights.quality = RenderQuality::for_tier(2);
         assert_eq!(lights.spot_shadow_indices(), vec![1, 2, 3]);
         lights.quality = RenderQuality::for_tier(0);
-        assert_eq!(lights.spot_shadow_indices(), vec![1]);
+        assert_eq!(lights.spot_shadow_indices(), vec![1, 2]);
         // Shadow camera: ground under the lamp is centre-frame,
         // nearer the lamp = smaller z.
         let vp = spot_shadow_view_proj(&spot(true));

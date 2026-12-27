@@ -325,9 +325,10 @@ struct VolUniforms {
   counts: vec4<f32>,       // x points, y spots, zw unused
   points: array<PointLight, 8>,
   spots: array<SpotLight, 8>,
-  // Spot shadow view-projections, indexed by cone.y layer
-  // (-1 = no map; slice A shadow array).
-  spot_vps: array<mat4x4<f32>, 4>,
+  // Spot shadow view-projections, indexed by cone.y atlas
+  // slot (-1 = no map; increment 2 shadow atlas).
+  spot_vps: array<mat4x4<f32>, 8>,
+  spot_rects: array<vec4<f32>, 8>,
 };
 @group(0) @binding(0) var<uniform> u: VolUniforms;
 // Shared linear-depth attachment written by fs_mesh (MRT
@@ -340,7 +341,7 @@ struct VolUniforms {
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_samp: sampler_comparison;
 @group(0) @binding(4) var depth_samp: sampler;
-@group(0) @binding(5) var spot_shadow_maps: texture_depth_2d_array;
+@group(0) @binding(5) var spot_shadow_atlas: texture_depth_2d;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -400,7 +401,9 @@ fn spot_shadow(pos: vec3<f32>, layer: f32) -> f32 {
       || ndc.z < 0.0 || ndc.z > 1.0) {
     return 1.0;
   }
-  return textureSampleCompare(spot_shadow_maps, shadow_samp, uv, idx, ndc.z - 0.002);
+  let rect = u.spot_rects[idx];
+  return textureSampleCompare(spot_shadow_atlas, shadow_samp,
+                              rect.xy + uv * rect.zw, ndc.z - 0.002);
 }
 fn hash(p: vec2<f32>) -> f32 {
   return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
@@ -629,6 +632,8 @@ mod gpu {
         /// view-projection. Empty = no spot shadows.
         pub spot_shadow_indices: &'a [usize],
         pub spot_vps: &'a [Mat4],
+        /// Atlas UV rects aligned with spot_shadow_indices.
+        pub spot_rects: &'a [Option<[f32; 4]>],
     }
 
     /// Pipelines/layouts for slice C passes, created once per
@@ -785,7 +790,7 @@ mod gpu {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },
                         count: None,
@@ -1109,11 +1114,12 @@ mod gpu {
                 }
             }
             for i in 0..MAX_POINT_SPOT {
-                // Shadow-array layer for this spot, -1 = none.
+                // Shadow atlas slot for this spot, -1 = none.
                 let layer = frame
                     .spot_shadow_indices
                     .iter()
                     .position(|&idx| idx == i)
+                    .filter(|&pos| frame.spot_rects.get(pos).copied().flatten().is_some())
                     .map(|layer| layer as f32)
                     .unwrap_or(-1.0);
                 match lights.spots.get(i) {
@@ -1145,7 +1151,7 @@ mod gpu {
                     }
                 }
             }
-            for layer in 0..4 {
+            for layer in 0..crate::light::MAX_SPOT_SHADOWS {
                 match frame.spot_vps.get(layer) {
                     Some(vp) => push_mat(&mut data, vp),
                     None => {
@@ -1154,6 +1160,15 @@ mod gpu {
                         }
                     }
                 }
+            }
+            for slot in 0..crate::light::MAX_SPOT_SHADOWS {
+                let rect = frame
+                    .spot_rects
+                    .get(slot)
+                    .copied()
+                    .flatten()
+                    .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                push4(&mut data, rect);
             }
             data
         }

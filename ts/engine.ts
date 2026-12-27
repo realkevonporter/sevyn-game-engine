@@ -1750,6 +1750,19 @@ export interface RenderQuality {
   taa?: boolean;
   /** Steady-state TAA history weight 0..0.98. */
   taaHistoryWeight?: number;
+  /** Clustered forward lighting (increment 2): up to 256
+   * point+spot lights, frustum-cluster assignment.
+   * false = legacy 8+8 uniform path. */
+  clustered?: boolean;
+  /** Per-cluster light-list cap (overflow counted). */
+  maxClusterLights?: number;
+  /** Spot shadow atlas edge px (rects shelf-pack). */
+  shadowAtlasSize?: number;
+  /** Probe GI irradiance grid (hemisphere fallback). */
+  probeGi?: boolean;
+  /** SSR resolution scale (0 = off) + march steps. */
+  ssrScale?: number;
+  ssrSteps?: number;
 }
 
 /** Adaptive quality (adaptive.rs mirror): the sent quality
@@ -1776,21 +1789,27 @@ export function renderQualityForTier(tier: number): Required<RenderQuality> {
     return {
       tier: 0, ssaoScale: 0.25, motionBlurSamples: 8, planarScale: 0.5,
       volumetricSteps: 16, volumetricScale: 0.5, shadowMapSize: 1024,
-      spotShadowCount: 1, spotShadowSize: 512, renderScale: 1,
+      spotShadowCount: 2, spotShadowSize: 512, renderScale: 1,
       taa: true, taaHistoryWeight: 0.88,
+      clustered: true, maxClusterLights: 16, shadowAtlasSize: 1024,
+      probeGi: true, ssrScale: 0.5, ssrSteps: 24,
     };
   if (tier >= 2)
     return {
       tier: 2, ssaoScale: 1, motionBlurSamples: 16, planarScale: 1,
       volumetricSteps: 40, volumetricScale: 0.5, shadowMapSize: 2048,
-      spotShadowCount: 4, spotShadowSize: 1024, renderScale: 1,
+      spotShadowCount: 8, spotShadowSize: 1024, renderScale: 1,
       taa: true, taaHistoryWeight: 0.95,
+      clustered: true, maxClusterLights: 64, shadowAtlasSize: 4096,
+      probeGi: true, ssrScale: 1, ssrSteps: 64,
     };
   return {
     tier: 1, ssaoScale: 0.5, motionBlurSamples: 12, planarScale: 0.5,
     volumetricSteps: 24, volumetricScale: 0.5, shadowMapSize: 2048,
-    spotShadowCount: 2, spotShadowSize: 1024, renderScale: 1,
+    spotShadowCount: 4, spotShadowSize: 1024, renderScale: 1,
     taa: true, taaHistoryWeight: 0.92,
+    clustered: true, maxClusterLights: 32, shadowAtlasSize: 2048,
+    probeGi: true, ssrScale: 0.5, ssrSteps: 48,
   };
 }
 
@@ -1842,6 +1861,10 @@ export interface SceneLights {
   adaptive?: AdaptiveQuality;
   /** Stable scene/area id for per-scene DRS memory. */
   sceneId?: string;
+  /** Probe GI strength 0..2 (0 = hemisphere only). */
+  probeGiStrength?: number;
+  /** SSR strength 0..1 (confidence blend ceiling). */
+  ssrStrength?: number;
 }
 
 /** Runner daytime rig with the shadow cascade fitted around
@@ -3584,3 +3607,171 @@ export class StreamingWorld {
     return stats;
   }
 }
+
+// ------------------------------------------------------------------
+// Increment 2 systems (v0.12.0): animation graph, nav/AI,
+// spatial audio — TS shapes mirroring the Rust modules
+// (anim_graph.rs / ik.rs / nav.rs / spatial_audio.rs).
+// The native daemon owns simulation; these types + pure
+// helpers let RN code author graphs/worlds and predict
+// parameters identically.
+// ------------------------------------------------------------------
+
+/** One weighted clip sample from the animation graph
+ * (StateMachine.update / blend spaces in anim_graph.rs). */
+export interface AnimSample {
+  clip: number;
+  /** Clip-local seconds (loop-wrapped by the graph). */
+  time: number;
+  weight: number;
+}
+
+export type AnimCondition =
+  | { kind: "bool"; name: string; value: boolean }
+  | { kind: "floatGreater"; name: string; value: number }
+  | { kind: "floatLess"; name: string; value: number }
+  | { kind: "trigger"; name: string };
+
+export interface AnimTransition {
+  /** Source state index, or -1 for ANY state. */
+  from: number;
+  to: number;
+  conditions: AnimCondition[];
+  /** Crossfade seconds. */
+  fadeSeconds: number;
+  /** Normalized exit time 0..1, or null = immediate. */
+  exitTime: number | null;
+  priority: number;
+}
+
+export interface AnimStateDef {
+  name: string;
+  clip: number;
+  /** Clip duration seconds (graph clock). */
+  duration: number;
+  looping: boolean;
+  speed: number;
+}
+
+/** 1D blend-space weights (anim_graph.rs BlendSpace1D
+ * mirror): points sorted by param, linear between
+ * neighbours, clamped at the ends. */
+export function blendSpace1DWeights(
+  points: { param: number; clip: number }[],
+  param: number,
+): { clip: number; weight: number }[] {
+  if (points.length === 0) return [];
+  const sorted = [...points].sort((a, b) => a.param - b.param);
+  if (param <= sorted[0].param) return [{ clip: sorted[0].clip, weight: 1 }];
+  const last = sorted[sorted.length - 1];
+  if (param >= last.param) return [{ clip: last.clip, weight: 1 }];
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (param >= a.param && param <= b.param) {
+      const t = (param - a.param) / Math.max(b.param - a.param, 1e-6);
+      return [
+        { clip: a.clip, weight: 1 - t },
+        { clip: b.clip, weight: t },
+      ].filter((w) => w.weight > 0);
+    }
+  }
+  return [{ clip: last.clip, weight: 1 }];
+}
+
+/** Navmesh polygon (navmesh.rs): convex verts in XZ plane
+ * as [x, z] pairs; adjacency derives from shared edges. */
+export interface NavPolygonDef {
+  verts: [number, number][];
+}
+
+export interface AgentDef {
+  pos: [number, number];
+  radius: number;
+  maxSpeed: number;
+  goal?: [number, number];
+}
+
+/** Behavior-tree node (behavior.rs mirror; leaves are
+ * named actions/conditions the game resolves). */
+export type BehaviorNode =
+  | { kind: "sequence"; children: BehaviorNode[] }
+  | { kind: "reactiveSequence"; children: BehaviorNode[] }
+  | { kind: "selector"; children: BehaviorNode[] }
+  | { kind: "parallel"; children: BehaviorNode[]; successThreshold: number; failureThreshold: number }
+  | { kind: "inverter"; child: BehaviorNode }
+  | { kind: "succeeder"; child: BehaviorNode }
+  | { kind: "repeater"; child: BehaviorNode; count: number | null }
+  | { kind: "blackboardGate"; key: string; child: BehaviorNode }
+  | { kind: "action"; name: string }
+  | { kind: "condition"; name: string };
+
+export interface SpatialAudioSource {
+  /** Sound name (audio.rs Sound). */
+  sound: string;
+  pos: [number, number, number];
+  velocity?: [number, number, number];
+  volume?: number;
+  /** Raycast blockers (thickness m, absorption 0..1). */
+  blockers?: { thickness: number; absorption: number }[];
+}
+
+export interface SpatialAudioParams {
+  distance: number;
+  azimuthRad: number;
+  leftGain: number;
+  rightGain: number;
+  /** Inverse-distance attenuation (ref 1 m). */
+  attenuation: number;
+}
+
+/** Spatialization parameters (spatial_audio.rs spatialize
+ * + inverse attenuation mirror): equal-power pan, ILD
+ * head-shadow half-applied, rear damping. ITD/occlusion/
+ * doppler resolve in the native renderer. */
+export function spatialAudioParams(
+  listenerPos: [number, number, number],
+  listenerForward: [number, number, number],
+  sourcePos: [number, number, number],
+): SpatialAudioParams {
+  const to: [number, number, number] = [
+    sourcePos[0] - listenerPos[0],
+    sourcePos[1] - listenerPos[1],
+    sourcePos[2] - listenerPos[2],
+  ];
+  const distance = Math.hypot(to[0], to[1], to[2]);
+  const fl = Math.hypot(...listenerForward) || 1;
+  const fwd: [number, number, number] = [
+    listenerForward[0] / fl,
+    listenerForward[1] / fl,
+    listenerForward[2] / fl,
+  ];
+  // right = forward x up(0,1,0)
+  const right: [number, number, number] = [-fwd[2], 0, fwd[0]];
+  const dir: [number, number, number] =
+    distance < 1e-6 ? fwd : [to[0] / distance, to[1] / distance, to[2] / distance];
+  const f = dir[0] * fwd[0] + dir[1] * fwd[1] + dir[2] * fwd[2];
+  const r = dir[0] * right[0] + dir[1] * right[1] + dir[2] * right[2];
+  const azimuth = Math.atan2(r, f);
+  const pan = Math.sin(azimuth);
+  const angle = ((pan + 1) * Math.PI) / 4;
+  let left = Math.cos(angle);
+  let rightGain = Math.sin(angle);
+  const ildDb = 14 * Math.sin(Math.max(-Math.PI / 2, Math.min(Math.PI / 2, azimuth)));
+  const shadow = Math.pow(10, (-Math.abs(ildDb) * 0.5) / 20);
+  if (azimuth > 0) left *= shadow;
+  else rightGain *= shadow;
+  const rearDamping = 1 - 0.35 * Math.max(0, Math.min(1, -f));
+  const dc = Math.max(1, Math.min(distance, 200));
+  return {
+    distance,
+    azimuthRad: azimuth,
+    leftGain: left * rearDamping,
+    rightGain: rightGain * rearDamping,
+    attenuation: 1 / dc,
+  };
+}
+
+/** Clustered-forward caps (light.rs mirror). */
+export const MAX_CLUSTER_LIGHTS = 256;
+export const MAX_SPOT_SHADOWS = 8;

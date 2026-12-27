@@ -356,6 +356,36 @@ impl AnimationMixer {
             .retain(|a| a.weight > 0.0 || a.target_weight > 0.0);
     }
 
+    /// Evaluate weighted clip samples from the animation
+    /// graph (anim_graph.rs StateMachine / blend spaces
+    /// return (clip, local_time, weight) triples). Same
+    /// blending as evaluate(); local_time is clip-local
+    /// seconds (already loop-wrapped by the graph).
+    pub fn evaluate_samples(
+        samples: &[(usize, f32, f32)],
+        clips: &[AnimationClip],
+        rest: &[NodePose],
+        rest_weights: &[Vec<f32>],
+    ) -> (Vec<NodePose>, Vec<Vec<f32>>) {
+        let mixer = AnimationMixer {
+            actions: samples
+                .iter()
+                .map(|&(clip, time, weight)| Action {
+                    clip,
+                    time,
+                    time_scale: 1.0,
+                    weight,
+                    loop_mode: LoopMode::Once,
+                    playing: true,
+                    finished: false,
+                    target_weight: weight,
+                    fade_rate: 0.0,
+                })
+                .collect(),
+        };
+        mixer.evaluate(clips, rest, rest_weights)
+    }
+
     /// Evaluate the blended pose for every node + morph weights.
     /// `rest` is the model's node rest poses; `rest_weights` the
     /// per-node default morph weights. Returns (poses, weights).
