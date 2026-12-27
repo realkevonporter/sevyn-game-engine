@@ -13,12 +13,21 @@
 //! vertex indices it touches; the shared vertex buffer itself
 //! is resident separately and is not paged here.
 //!
-//! Simplification honesty: vertex clustering with boundary
-//! vertices pinned (vertices on edges shared with a cluster
-//! outside the group, or on the mesh boundary, are never
-//! merged). That reduces LOD cracks but is not the locked-
-//! boundary / edge-collapse simplification of a production
-//! Nanite-class cooker. Geometric error is measured
+//! Simplification (v0.14.0): two cookers. Edge-collapse
+//! QEM (Garland-Heckbert quadrics, half-edge collapse to
+//! original vertices so parent triangles still reference
+//! the source buffer, pinned boundary vertices never
+//! removed, fold-over rejection) is the default at tiers
+//! 1+; vertex clustering is the tier-0 / fallback cooker
+//! when QEM cannot reach the cluster cap. Boundary
+//! vertices are pinned in both (vertices on edges shared
+//! with a cluster outside the group, or on the mesh
+//! boundary, are never merged), which reduces LOD cracks.
+//! Remaining honesty: half-edge collapse cannot place the
+//! surviving vertex at the quadric optimum (that would
+//! need new vertex data in the page payload), and there
+//! is no attribute (UV/normal) error term — geometric
+//! error is measured
 //! directly at every level as the max distance from the
 //! subtree's original vertices to the simplified surface
 //! (one-sided Hausdorff-style; the reverse direction is
@@ -38,6 +47,16 @@ pub const MAX_MESHLET_TRIANGLES: usize = 128;
 /// Default streaming page size estimate, bytes.
 pub const DEFAULT_PAGE_BYTES: u64 = 64 * 1024;
 
+/// Cook simplification strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Simplifier {
+    /// Grid vertex clustering (fast cook, higher error).
+    VertexClustering,
+    /// Quadric-error-metric edge collapse (slower cook,
+    /// lower error at the same triangle budget).
+    EdgeCollapseQem,
+}
+
 /// Cook/runtime knobs. `for_tier` maps the engine's adaptive
 /// quality tiers onto them: weaker devices get smaller
 /// clusters, a looser pixel-error threshold (coarser cut,
@@ -53,6 +72,7 @@ pub struct VirtualGeometryConfig {
     /// error stays under this many pixels is drawn.
     pub error_threshold_px: f32,
     pub residency_budget_bytes: u64,
+    pub simplifier: Simplifier,
 }
 
 impl Default for VirtualGeometryConfig {
@@ -71,6 +91,7 @@ impl VirtualGeometryConfig {
                 page_bytes: 32 * 1024,
                 error_threshold_px: 2.0,
                 residency_budget_bytes: 8 * 1024 * 1024,
+                simplifier: Simplifier::VertexClustering,
             },
             1 => Self {
                 max_triangles_per_cluster: MAX_MESHLET_TRIANGLES,
@@ -79,6 +100,7 @@ impl VirtualGeometryConfig {
                 page_bytes: DEFAULT_PAGE_BYTES,
                 error_threshold_px: 1.0,
                 residency_budget_bytes: 32 * 1024 * 1024,
+                simplifier: Simplifier::EdgeCollapseQem,
             },
             2 => Self {
                 max_triangles_per_cluster: MAX_MESHLET_TRIANGLES,
@@ -87,6 +109,7 @@ impl VirtualGeometryConfig {
                 page_bytes: 128 * 1024,
                 error_threshold_px: 0.75,
                 residency_budget_bytes: 128 * 1024 * 1024,
+                simplifier: Simplifier::EdgeCollapseQem,
             },
             _ => Self {
                 max_triangles_per_cluster: MAX_MESHLET_TRIANGLES,
@@ -95,6 +118,7 @@ impl VirtualGeometryConfig {
                 page_bytes: 128 * 1024,
                 error_threshold_px: 0.5,
                 residency_budget_bytes: 256 * 1024 * 1024,
+                simplifier: Simplifier::EdgeCollapseQem,
             },
         }
     }
@@ -114,6 +138,7 @@ impl VirtualGeometryConfig {
                 1.0
             },
             residency_budget_bytes: self.residency_budget_bytes.max(self.page_bytes),
+            simplifier: self.simplifier,
         }
     }
 }
@@ -477,6 +502,291 @@ fn simplify(
     None
 }
 
+/// Symmetric 4x4 quadric stored as 10 coefficients
+/// (xx xy xz xw / yy yz yw / zz zw / ww).
+#[derive(Clone, Copy, Default)]
+struct Quadric([f64; 10]);
+
+impl Quadric {
+    fn from_plane(n: Vec3, d: f32, weight: f64) -> Self {
+        let (a, b, c, d) = (n.x as f64, n.y as f64, n.z as f64, d as f64);
+        Self([
+            weight * a * a,
+            weight * a * b,
+            weight * a * c,
+            weight * a * d,
+            weight * b * b,
+            weight * b * c,
+            weight * b * d,
+            weight * c * c,
+            weight * c * d,
+            weight * d * d,
+        ])
+    }
+    fn add(&self, other: &Quadric) -> Quadric {
+        let mut out = [0.0; 10];
+        for i in 0..10 {
+            out[i] = self.0[i] + other.0[i];
+        }
+        Quadric(out)
+    }
+    fn evaluate(&self, p: Vec3) -> f64 {
+        let (x, y, z) = (p.x as f64, p.y as f64, p.z as f64);
+        let q = &self.0;
+        q[0] * x * x
+            + 2.0 * q[1] * x * y
+            + 2.0 * q[2] * x * z
+            + 2.0 * q[3] * x
+            + q[4] * y * y
+            + 2.0 * q[5] * y * z
+            + 2.0 * q[6] * y
+            + q[7] * z * z
+            + 2.0 * q[8] * z
+            + q[9]
+    }
+}
+
+/// QEM edge-collapse simplification (Garland-Heckbert):
+/// repeatedly collapse the lowest-quadric-cost edge,
+/// half-edge style (survivor keeps its original position,
+/// so output triangles reference the source vertex
+/// buffer). Pinned vertices are never removed; collapses
+/// that would flip a triangle's orientation or create a
+/// degenerate are rejected. Returns simplified triangles
+/// + measured surface deviation, or `None` when no legal
+/// collapse remains above `target`.
+pub fn simplify_edge_collapse(
+    positions: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    pinned: &HashSet<u32>,
+    target: usize,
+    original_verts: &[u32],
+) -> Option<(Vec<[u32; 3]>, f32)> {
+    // Dedupe + drop degenerates (same as clustering path).
+    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    let mut current: Vec<[u32; 3]> = Vec::new();
+    for tri in tris {
+        let mut key = *tri;
+        key.sort_unstable();
+        if key[0] == key[1] || key[1] == key[2] {
+            continue;
+        }
+        if seen.insert(key) {
+            current.push(*tri);
+        }
+    }
+    if current.len() <= target {
+        return Some((current, 0.0));
+    }
+    let pos = |v: u32| Vec3::from_array(positions[v as usize]);
+    // Per-vertex quadrics from incident face planes,
+    // area-weighted.
+    let mut quadrics: Vec<Quadric> = vec![Quadric::default(); positions.len()];
+    for tri in &current {
+        let (a, b, c) = (pos(tri[0]), pos(tri[1]), pos(tri[2]));
+        let normal = (b - a).cross(c - a);
+        let area2 = normal.length();
+        if area2 < 1e-12 {
+            continue;
+        }
+        let n = normal * (1.0 / area2);
+        let q = Quadric::from_plane(n, -n.dot(a), (area2 * 0.5) as f64);
+        for &v in tri {
+            quadrics[v as usize] = quadrics[v as usize].add(&q);
+        }
+    }
+    // Incremental collapse loop: incident-triangle lists,
+    // edge refcounts and the alive-triangle key set are
+    // maintained across collapses (rebuilding them per
+    // collapse made cook-time QEM quadratic in hash work:
+    // 14 s for 4.6k tris in release). Determinism comes
+    // from an explicit (cost, survivor, gone) tie-break,
+    // not iteration order.
+    let mut tris_alive: Vec<Option<[u32; 3]>> =
+        current.iter().map(|t| Some(*t)).collect();
+    let mut alive = current.len();
+    let mut incident: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut edge_refs: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut tri_keys: HashSet<[u32; 3]> = HashSet::new();
+    let edge_key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+    for (ti, tri) in current.iter().enumerate() {
+        let mut key = *tri;
+        key.sort_unstable();
+        tri_keys.insert(key);
+        for &v in tri {
+            incident.entry(v).or_default().push(ti);
+        }
+        for e in 0..3 {
+            *edge_refs.entry(edge_key(tri[e], tri[(e + 1) % 3])).or_default() += 1;
+        }
+    }
+    // Batched greedy: each scan ranks every legal directed
+    // edge by QEM cost, then applies a vertex-disjoint
+    // subset (cheapest first), rechecking fold legality at
+    // apply time. One-at-a-time rescans made cook QEM
+    // O(collapses * edges) with a large constant (14 s ->
+    // 2.7 s incremental -> batched); batching keeps the
+    // same cost ordering approximately and determinism via
+    // (cost, survivor, gone) sort.
+    let fold_legal = |tris_alive: &[Option<[u32; 3]>],
+                      incident: &HashMap<u32, Vec<usize>>,
+                      survivor: u32,
+                      gone: u32|
+     -> bool {
+        if let Some(list) = incident.get(&gone) {
+            for &ti in list {
+                let Some(tri) = tris_alive[ti] else { continue };
+                if tri.contains(&survivor) {
+                    continue;
+                }
+                let mapped: [u32; 3] =
+                    tri.map(|v| if v == gone { survivor } else { v });
+                let old_n = (pos(tri[1]) - pos(tri[0])).cross(pos(tri[2]) - pos(tri[0]));
+                let new_n =
+                    (pos(mapped[1]) - pos(mapped[0])).cross(pos(mapped[2]) - pos(mapped[0]));
+                if new_n.length_sq() < 1e-14 || old_n.dot(new_n) <= 0.0 {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    while alive > target {
+        let mut candidates: Vec<(f64, u32, u32)> = Vec::new();
+        for &(a, b) in edge_refs.keys() {
+            for (survivor, gone) in [(a, b), (b, a)] {
+                if pinned.contains(&gone) {
+                    continue;
+                }
+                let cost = quadrics[survivor as usize]
+                    .add(&quadrics[gone as usize])
+                    .evaluate(pos(survivor))
+                    .max(0.0);
+                candidates.push((cost, survivor, gone));
+            }
+        }
+        candidates.sort_by(|x, y| {
+            x.0.partial_cmp(&y.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then((x.1, x.2).cmp(&(y.1, y.2)))
+        });
+        let batch_cap = (alive / 8).clamp(16, 512);
+        let mut used: HashSet<u32> = HashSet::new();
+        let mut applied = 0usize;
+        for (_, survivor, gone) in candidates {
+            if alive <= target || applied >= batch_cap {
+                break;
+            }
+            if used.contains(&survivor) || used.contains(&gone) {
+                continue;
+            }
+            if !fold_legal(&tris_alive, &incident, survivor, gone) {
+                continue;
+            }
+            used.insert(survivor);
+            used.insert(gone);
+            applied += 1;
+            let qg = quadrics[gone as usize];
+            quadrics[survivor as usize] = quadrics[survivor as usize].add(&qg);
+            let affected = incident.remove(&gone).unwrap_or_default();
+            for ti in affected {
+                let Some(tri) = tris_alive[ti] else { continue };
+                let mut old_key = tri;
+                old_key.sort_unstable();
+                tri_keys.remove(&old_key);
+                for e in 0..3 {
+                    let k = edge_key(tri[e], tri[(e + 1) % 3]);
+                    if let Some(r) = edge_refs.get_mut(&k) {
+                        *r -= 1;
+                        if *r == 0 {
+                            edge_refs.remove(&k);
+                        }
+                    }
+                }
+                for &v in &tri {
+                    if v != gone {
+                        if let Some(list) = incident.get_mut(&v) {
+                            list.retain(|&x| x != ti);
+                        }
+                    }
+                }
+                let mapped = tri.map(|v| if v == gone { survivor } else { v });
+                let mut key = mapped;
+                key.sort_unstable();
+                if key[0] == key[1] || key[1] == key[2] || !tri_keys.insert(key) {
+                    tris_alive[ti] = None;
+                    alive -= 1;
+                    continue;
+                }
+                tris_alive[ti] = Some(mapped);
+                for &v in &mapped {
+                    incident.entry(v).or_default().push(ti);
+                }
+                for e in 0..3 {
+                    *edge_refs
+                        .entry(edge_key(mapped[e], mapped[(e + 1) % 3]))
+                        .or_default() += 1;
+                }
+            }
+        }
+        if applied == 0 {
+            return None;
+        }
+    }
+    let current: Vec<[u32; 3]> = tris_alive.into_iter().flatten().collect();
+    let deviation = surface_deviation(positions, original_verts, &current);
+    Some((current, deviation))
+}
+
+/// Vertex-clustering simplification, public for cook
+/// comparison/benchmarks. `original_verts` defaults to the
+/// vertices referenced by `tris` when empty.
+pub fn simplify_vertex_clustering(
+    positions: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    pinned: &HashSet<u32>,
+    target: usize,
+    original_verts: &[u32],
+) -> Option<(Vec<[u32; 3]>, f32)> {
+    if original_verts.is_empty() {
+        let mut verts: HashSet<u32> = HashSet::new();
+        for tri in tris {
+            verts.extend(tri.iter().copied());
+        }
+        let verts: Vec<u32> = verts.into_iter().collect();
+        simplify(positions, tris, pinned, target, &verts)
+    } else {
+        simplify(positions, tris, pinned, target, original_verts)
+    }
+}
+
+/// Dispatch on the configured simplifier; QEM falls back
+/// to vertex clustering when it cannot reach the cap
+/// (declared in the module docs — a forest DAG is worse
+/// than a clustered parent).
+fn simplify_with(
+    simplifier: Simplifier,
+    positions: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    pinned: &HashSet<u32>,
+    target: usize,
+    original_verts: &[u32],
+) -> Option<(Vec<[u32; 3]>, f32)> {
+    match simplifier {
+        Simplifier::VertexClustering => {
+            simplify(positions, tris, pinned, target, original_verts)
+        }
+        Simplifier::EdgeCollapseQem => simplify_edge_collapse(
+            positions,
+            tris,
+            pinned,
+            target,
+            original_verts,
+        )
+        .or_else(|| simplify(positions, tris, pinned, target, original_verts)),
+    }
+}
+
 /// Build the cluster DAG for one indexed triangle mesh.
 /// Deterministic: Morton-ordered meshlets and groups, stable
 /// tie-breaks everywhere.
@@ -624,7 +934,16 @@ pub fn build_cluster_dag(
         let mut parents: Vec<Cluster> = Vec::new();
         let mut parent_verts: Vec<Vec<u32>> = Vec::new();
         let mut failed = false;
-        for group in &groups {
+        // Worklist: a group whose pinned boundary cannot
+        // simplify to the cluster cap splits in half and
+        // retries (Nanite re-splits simplified groups; our
+        // one-parent-per-group model splits before simplify
+        // instead). Only a lone cluster failing simplification
+        // leaves a forest.
+        let mut worklist: std::collections::VecDeque<Vec<u32>> =
+            groups.into_iter().collect();
+        while let Some(group) = worklist.pop_front() {
+            let group = &group;
             let group_set: HashSet<u32> = group.iter().copied().collect();
             let mut merged: Vec<[u32; 3]> = Vec::new();
             let mut child_error = 0.0f32;
@@ -667,13 +986,25 @@ pub fn build_cluster_dag(
             }
             let mut original_verts: Vec<u32> = original_verts.into_iter().collect();
             original_verts.sort_unstable();
-            match simplify(
-                positions,
-                &merged,
-                &pinned,
-                config.max_triangles_per_cluster,
-                &original_verts,
-            ) {
+            // Pinned-boundary feasibility: every pinned
+            // vertex survives into the parent, so a group
+            // with more pinned vertices than the triangle
+            // cap cannot simplify to one parent — split
+            // without burning a doomed simplify attempt.
+            let simplified =
+                if group.len() > 1 && pinned.len() > config.max_triangles_per_cluster {
+                    None
+                } else {
+                    simplify_with(
+                        config.simplifier,
+                        positions,
+                        &merged,
+                        &pinned,
+                        config.max_triangles_per_cluster,
+                        &original_verts,
+                    )
+                };
+            match simplified {
                 Some((parent_tris, displacement)) => {
                     // Bounds: union of child spheres (parent must
                     // cover children for culling correctness).
@@ -714,8 +1045,15 @@ pub fn build_cluster_dag(
                     parent_verts.push(original_verts);
                 }
                 None => {
-                    failed = true;
-                    break;
+                    if group.len() > 1 {
+                        let mid = group.len() / 2;
+                        let (a, b) = group.split_at(mid);
+                        worklist.push_front(b.to_vec());
+                        worklist.push_front(a.to_vec());
+                    } else {
+                        failed = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1101,20 +1439,29 @@ pub fn ensure_cut_resident(dag: &ClusterDag, cut: &LodCut, cache: &mut PageCache
     failed
 }
 
-/// GPU cluster culling WGSL (frustum + projected-error gate
-/// -> indirect draw list). Integration: the wgpu backend
-/// dispatches this over the cut's clusters before drawing;
-/// CPU [`select_lod_cut`] decides the cut, this culls within
+/// GPU cluster culling WGSL (frustum + projected-error +
+/// Hi-Z occlusion -> indirect draw list). Dispatched for
+/// real by `gpu_virtual::ClusterCullPass` (v0.14.0); CPU
+/// [`select_lod_cut`] decides the cut, this culls within
 /// it. The clip-space radius expansion is an approximation,
 /// named as such — exact plane tests stay on the CPU path.
+/// Hi-Z: `hiz` is the max-depth pyramid (binding 4, R32F,
+/// mip 0 = previous frame depth); a cluster whose nearest
+/// depth is farther than every occluder texel under its
+/// screen rect is culled, matching the CPU
+/// `streaming_maturity::DepthPyramid` semantics. Disabled
+/// (`hiz_enabled = 0`) binds a 1x1 texture and skips.
 pub const CLUSTER_CULL_WGSL: &str = r#"
-// Sevyn virtual geometry: GPU cluster frustum culling -> indirect draws.
+// Sevyn virtual geometry: GPU cluster culling -> indirect draws.
 struct CullParams {
     view_proj: mat4x4<f32>,
     camera_pos: vec3<f32>,
     error_threshold_px: f32,
     proj_factor: f32,
     cluster_count: u32,
+    screen_size: vec2<f32>,
+    hiz_levels: u32,
+    hiz_enabled: u32,
     _pad: vec2<f32>,
 };
 struct GpuCluster {
@@ -1129,6 +1476,7 @@ struct GpuCluster {
 @group(0) @binding(1) var<storage, read> clusters: array<GpuCluster>;
 @group(0) @binding(2) var<storage, read_write> draw_list: array<u32>;
 @group(0) @binding(3) var<storage, read_write> draw_count: atomic<u32>;
+@group(0) @binding(4) var hiz: texture_2d<f32>;
 
 @compute @workgroup_size(64)
 fn cluster_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1146,6 +1494,28 @@ fn cluster_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r_ndc = c.bounds_radius / dist;
     if (any(abs(ndc.xy) > vec2<f32>(1.0 + r_ndc)) || ndc.z < -r_ndc || ndc.z > 1.0 + r_ndc) {
         return;
+    }
+    if (params.hiz_enabled != 0u && params.hiz_levels > 0u) {
+        // Screen rect of the cluster (NDC y up -> uv y down).
+        let uv_center = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let rect_px = max(r_ndc * params.screen_size, vec2<f32>(1.0));
+        let mip_f = floor(log2(max(rect_px.x, rect_px.y)));
+        let mip = u32(clamp(mip_f, 0.0, f32(params.hiz_levels - 1u)));
+        let mip_size = vec2<f32>(textureDimensions(hiz, i32(mip)));
+        let half_uv = r_ndc * 0.5;
+        let lo = clamp(uv_center - half_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+        let hi = clamp(uv_center + half_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+        let tlo = vec2<i32>(lo * mip_size);
+        let thi = vec2<i32>(min(hi * mip_size, mip_size - vec2<f32>(1.0)));
+        var farthest = 0.0;
+        farthest = max(farthest, textureLoad(hiz, tlo, i32(mip)).r);
+        farthest = max(farthest, textureLoad(hiz, vec2<i32>(thi.x, tlo.y), i32(mip)).r);
+        farthest = max(farthest, textureLoad(hiz, vec2<i32>(tlo.x, thi.y), i32(mip)).r);
+        farthest = max(farthest, textureLoad(hiz, thi, i32(mip)).r);
+        // Nearest cluster depth, approximated from the
+        // centre depth minus half the clip radius.
+        let nearest = ndc.z - r_ndc * 0.5;
+        if (nearest > farthest + 0.001) { return; }
     }
     let slot = atomicAdd(&draw_count, 1u);
     draw_list[slot] = i;
@@ -1381,5 +1751,61 @@ mod tests {
     fn wgsl_has_entry_point() {
         assert!(CLUSTER_CULL_WGSL.contains("fn cluster_cull"));
         assert!(CLUSTER_CULL_WGSL.contains("error_threshold_px"));
+    }
+
+    #[test]
+    fn qem_edge_collapse_beats_or_matches_clustering_error() {
+        let (pos, idx) = bumpy_grid(32);
+        let tris: Vec<[u32; 3]> = idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+        // Pin the boundary ring like the DAG builder does.
+        let mut pinned = HashSet::new();
+        for (i, p) in pos.iter().enumerate() {
+            if p[0] == 0.0 || p[0] == 32.0 || p[2] == 0.0 || p[2] == 32.0 {
+                pinned.insert(i as u32);
+            }
+        }
+        let (qem_tris, qem_err) =
+            simplify_edge_collapse(&pos, &tris, &pinned, 256, &[]).expect("qem simplifies");
+        assert!(qem_tris.len() <= 256, "qem tris {}", qem_tris.len());
+        let (clu_tris, clu_err) =
+            simplify_vertex_clustering(&pos, &tris, &pinned, 256, &[]).expect("clustering");
+        assert!(clu_tris.len() <= 256);
+        assert!(
+            qem_err <= clu_err * 1.05,
+            "qem error {qem_err} vs clustering {clu_err} at same budget"
+        );
+        // Pinned boundary vertices survive in QEM output.
+        let used: HashSet<u32> = qem_tris.iter().flat_map(|t| t.iter().copied()).collect();
+        for v in &pinned {
+            assert!(used.contains(v), "pinned vertex {v} removed");
+        }
+        // Deterministic: same input, same output.
+        let (again, _) = simplify_edge_collapse(&pos, &tris, &pinned, 256, &[]).unwrap();
+        assert_eq!(again, qem_tris);
+    }
+
+    #[test]
+    fn qem_dag_builds_and_tier_selects_simplifier() {
+        assert_eq!(
+            VirtualGeometryConfig::for_tier(0).simplifier,
+            Simplifier::VertexClustering
+        );
+        assert_eq!(
+            VirtualGeometryConfig::for_tier(1).simplifier,
+            Simplifier::EdgeCollapseQem
+        );
+        let (pos, idx) = bumpy_grid(24);
+        for tier in [0u8, 1, 2] {
+            let dag = build_cluster_dag(&pos, &idx, VirtualGeometryConfig::for_tier(tier))
+                .unwrap();
+            dag.validate().unwrap();
+            if tier >= 1 { assert!(dag.max_level() >= 1, "tier {tier} parents"); }
+            let root_tris: usize = dag
+                .roots
+                .iter()
+                .map(|id| dag.get(*id).unwrap().triangle_count())
+                .sum();
+            if tier >= 1 { assert!(root_tris < dag.source_triangles / 2, "tier {tier} root {root_tris}"); }
+        }
     }
 }

@@ -44,6 +44,8 @@ pub mod perception;
 pub mod physics;
 pub mod png;
 #[cfg(feature = "wgpu")]
+pub mod gpu_virtual;
+#[cfg(feature = "wgpu")]
 pub mod postfx;
 #[cfg(feature = "wgpu")]
 pub mod present;

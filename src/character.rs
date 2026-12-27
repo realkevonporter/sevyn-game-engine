@@ -19,12 +19,21 @@
 //! into `velocity` on jump (inheritance), so standing on a
 //! platform never contaminates air control.
 //!
-//! Honest limits: colliders are AABBs and planes only (no
-//! OBB / triangle mesh sweep — that belongs to `rigid.rs`
-//! narrowphase); step-up lifts as soon as the capsule radius
-//! reaches a steppable ledge, which reads as stepping up a
-//! fraction early at large radii; there is no crouch /
-//! capsule resize and no pushing of dynamic bodies.
+//! Colliders (v0.14.0): AABB, plane, sphere and capsule
+//! primitives in [`Collider`], plus triangle-mesh colliders
+//! ([`MeshCollider`], capsule-vs-triangle manifolds, two-
+//! sided surface — the mesh is a shell, not a solid, so a
+//! capsule already past a triangle is pushed back along
+//! the face normal; the substep sweep (radius/2 steps) is
+//! what prevents tunnelling). Mesh step-up is not special-
+//! cased: ramps resolve through contact normals, ledges in
+//! a mesh depenetrate instead of lifting. Remaining honest
+//! limits: no OBB primitive (use a mesh or `rigid.rs`
+//! narrowphase), step-up lifts as soon as the capsule
+//! radius reaches a steppable ledge, which reads as
+//! stepping up a fraction early at large radii; there is
+//! no crouch / capsule resize and no pushing of dynamic
+//! bodies.
 
 use crate::math3::{clamp, clamp01, Vec3};
 
@@ -154,6 +163,16 @@ pub enum ColliderShape {
         normal: Vec3,
         d: f32,
     },
+    Sphere {
+        centre: Vec3,
+        radius: f32,
+    },
+    /// Capsule around segment `a`-`b` (rails, pipes, limbs).
+    Capsule {
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+    },
 }
 
 /// One static or kinematic (moving-platform) collider.
@@ -192,6 +211,27 @@ impl Collider {
     pub fn ground(id: u32, y: f32) -> Self {
         Self::plane(id, Vec3::UP, y)
     }
+    pub fn sphere(id: u32, centre: Vec3, radius: f32) -> Self {
+        Self {
+            id,
+            shape: ColliderShape::Sphere {
+                centre,
+                radius: radius.max(0.0),
+            },
+            velocity: Vec3::ZERO,
+        }
+    }
+    pub fn capsule(id: u32, a: Vec3, b: Vec3, radius: f32) -> Self {
+        Self {
+            id,
+            shape: ColliderShape::Capsule {
+                a,
+                b,
+                radius: radius.max(0.0),
+            },
+            velocity: Vec3::ZERO,
+        }
+    }
     pub fn with_velocity(mut self, velocity: Vec3) -> Self {
         self.velocity = velocity;
         self
@@ -201,6 +241,8 @@ impl Collider {
         match self.shape {
             ColliderShape::Aabb { max, .. } => Some(max.y),
             ColliderShape::Plane { .. } => None,
+            ColliderShape::Sphere { centre, radius } => Some(centre.y + radius),
+            ColliderShape::Capsule { a, b, radius } => Some(a.y.max(b.y) + radius),
         }
     }
     /// Approximate distance from a point to the collider
@@ -209,6 +251,10 @@ impl Collider {
         match self.shape {
             ColliderShape::Aabb { min, max } => p.distance(p.clamp(min, max)),
             ColliderShape::Plane { normal, d } => (normal.dot(p) - d).abs(),
+            ColliderShape::Sphere { centre, radius } => (p.distance(centre) - radius).max(0.0),
+            ColliderShape::Capsule { a, b, radius } => {
+                (p.distance(closest_on_segment(p, a, b)) - radius).max(0.0)
+            }
         }
     }
 }
@@ -233,6 +279,217 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     }
     let t = clamp((p - a).dot(ab) / denom, 0.0, 1.0);
     a + ab * t
+}
+
+/// Closest points between segments p1-q1 and p2-q2
+/// (Ericson RTCD 5.1.9). Returns (point on first, point on
+/// second).
+fn closest_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (mut s, mut t);
+    if a <= 1e-12 && e <= 1e-12 {
+        return (p1, p2);
+    } else if a <= 1e-12 {
+        s = 0.0;
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-12 {
+            t = 0.0;
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            s = if denom > 1e-12 {
+                clamp((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = clamp(-c / a, 0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+/// Closest point on triangle `a,b,c` to `p` (Ericson RTCD
+/// 5.1.5 region tests).
+pub fn closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    a + ab * (vb * denom) + ac * (vc * denom)
+}
+
+/// Triangle-mesh collider: a two-sided surface shell in
+/// world space (host transforms cook geometry once; moving
+/// meshes rebuild or offset via `velocity` platform carry
+/// only — positions are not re-transformed per step).
+#[derive(Clone, Debug)]
+pub struct MeshCollider {
+    pub id: u32,
+    pub triangles: Vec<[Vec3; 3]>,
+    pub velocity: Vec3,
+    /// World AABB of the triangles (broadphase reject).
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+}
+
+impl MeshCollider {
+    pub fn new(id: u32, triangles: Vec<[Vec3; 3]>) -> Self {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for tri in &triangles {
+            for v in tri {
+                min = min.component_min(*v);
+                max = max.component_max(*v);
+            }
+        }
+        if triangles.is_empty() {
+            min = Vec3::ZERO;
+            max = Vec3::ZERO;
+        }
+        Self {
+            id,
+            triangles,
+            velocity: Vec3::ZERO,
+            bounds_min: min,
+            bounds_max: max,
+        }
+    }
+    pub fn with_velocity(mut self, velocity: Vec3) -> Self {
+        self.velocity = velocity;
+        self
+    }
+    /// Build from an indexed mesh (positions + triangle
+    /// indices), the shape cook/import produce.
+    pub fn from_indexed(id: u32, positions: &[[f32; 3]], indices: &[u32]) -> Self {
+        let triangles = indices
+            .chunks_exact(3)
+            .filter_map(|t| {
+                let a = positions.get(t[0] as usize)?;
+                let b = positions.get(t[1] as usize)?;
+                let c = positions.get(t[2] as usize)?;
+                Some([
+                    Vec3::from_array(*a),
+                    Vec3::from_array(*b),
+                    Vec3::from_array(*c),
+                ])
+            })
+            .collect();
+        Self::new(id, triangles)
+    }
+}
+
+/// Capsule-vs-mesh contacts: one manifold per penetrating
+/// triangle (deepest-first ordering is the caller's job;
+/// the controller depenetrates iteratively). Alternating
+/// projection between the capsule segment and the triangle
+/// finds the closest pair; a segment already crossing the
+/// triangle plane resolves along the face normal oriented
+/// toward the capsule's lower centre.
+pub fn capsule_mesh_contacts(
+    feet: Vec3,
+    cfg: &CapsuleConfig,
+    mesh: &MeshCollider,
+) -> Vec<Contact> {
+    let a = cfg.lower_sphere_centre(feet);
+    let b = cfg.upper_sphere_centre(feet);
+    let r = cfg.radius;
+    // Broadphase: capsule AABB vs mesh AABB.
+    let lo = a.component_min(b) - Vec3::splat(r);
+    let hi = a.component_max(b) + Vec3::splat(r);
+    if hi.x < mesh.bounds_min.x
+        || lo.x > mesh.bounds_max.x
+        || hi.y < mesh.bounds_min.y
+        || lo.y > mesh.bounds_max.y
+        || hi.z < mesh.bounds_min.z
+        || lo.z > mesh.bounds_max.z
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tri in &mesh.triangles {
+        // Per-triangle AABB reject before the projection.
+        let tmin = tri[0].component_min(tri[1]).component_min(tri[2]);
+        let tmax = tri[0].component_max(tri[1]).component_max(tri[2]);
+        if hi.x < tmin.x || lo.x > tmax.x || hi.y < tmin.y || lo.y > tmax.y || hi.z < tmin.z || lo.z > tmax.z {
+            continue;
+        }
+        let mut seg = a;
+        let mut tri_pt = closest_point_triangle(seg, tri[0], tri[1], tri[2]);
+        for _ in 0..8 {
+            seg = closest_on_segment(tri_pt, a, b);
+            tri_pt = closest_point_triangle(seg, tri[0], tri[1], tri[2]);
+        }
+        let delta = seg - tri_pt;
+        let dist = delta.length();
+        let (normal, penetration) = if dist > 1e-8 {
+            if dist >= r {
+                continue;
+            }
+            (delta * (1.0 / dist), r - dist)
+        } else {
+            // Segment crosses the triangle: push back along
+            // the face normal facing the capsule.
+            let face = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalized();
+            if face.length_sq() < 0.5 {
+                continue; // degenerate triangle
+            }
+            let n = if face.dot(a - tri_pt) < 0.0 { face * -1.0 } else { face };
+            (n, r)
+        };
+        out.push(Contact {
+            collider: mesh.id,
+            point: tri_pt,
+            normal,
+            penetration,
+            platform_velocity: mesh.velocity,
+            walkable: cfg.is_walkable_normal(normal),
+        });
+    }
+    out
 }
 
 /// Capsule-vs-collider contact, if penetrating. The capsule
@@ -296,6 +553,37 @@ fn capsule_contact(feet: Vec3, cfg: &CapsuleConfig, collider: &Collider) -> Opti
                 (box_pt, normal, r + exit.max(0.0))
             }
         }
+        ColliderShape::Sphere { centre, radius: sr } => {
+            let seg = closest_on_segment(centre, a, b);
+            let delta = seg - centre;
+            let dist = delta.length();
+            if dist > 1e-8 {
+                if dist >= r + sr {
+                    return None;
+                }
+                (centre + delta * (sr / dist), delta * (1.0 / dist), r + sr - dist)
+            } else {
+                // Segment through the centre: exit upward.
+                (centre + Vec3::UP * sr, Vec3::UP, r + sr)
+            }
+        }
+        ColliderShape::Capsule {
+            a: ca,
+            b: cb,
+            radius: cr,
+        } => {
+            let (seg, other) = closest_segment_segment(a, b, ca, cb);
+            let delta = seg - other;
+            let dist = delta.length();
+            if dist > 1e-8 {
+                if dist >= r + cr {
+                    return None;
+                }
+                (other + delta * (cr / dist), delta * (1.0 / dist), r + cr - dist)
+            } else {
+                (other + Vec3::UP * cr, Vec3::UP, r + cr)
+            }
+        }
     };
     Some(Contact {
         collider: collider.id,
@@ -315,6 +603,21 @@ pub fn capsule_contacts(feet: Vec3, cfg: &CapsuleConfig, colliders: &[Collider])
         .iter()
         .filter_map(|c| capsule_contact(feet, cfg, c))
         .collect()
+}
+
+/// Primitive + mesh manifolds in one list (host queries and
+/// the controller's `step_with_meshes` share this shape).
+pub fn capsule_contacts_with_meshes(
+    feet: Vec3,
+    cfg: &CapsuleConfig,
+    colliders: &[Collider],
+    meshes: &[MeshCollider],
+) -> Vec<Contact> {
+    let mut out = capsule_contacts(feet, cfg, colliders);
+    for mesh in meshes {
+        out.extend(capsule_mesh_contacts(feet, cfg, mesh));
+    }
+    out
 }
 
 /// Slide `velocity` along every contact normal in turn
@@ -386,6 +689,8 @@ pub struct CharacterCost {
     pub slide_iterations: u64,
     pub step_ups: u64,
     pub ground_snaps: u64,
+    pub mesh_triangles_tested: u64,
+    pub mesh_contacts: u64,
 }
 
 // ---------------------------------------------------------------- controller
@@ -504,13 +809,14 @@ impl CharacterController {
 
     /// Highest walkable support at or below the feet within
     /// snap range: (support feet-y, normal, collider).
-    fn ground_probe<'a>(
+    fn ground_probe(
         &self,
         feet: Vec3,
-        colliders: &[&'a Collider],
-    ) -> Option<(f32, Vec3, &'a Collider)> {
+        colliders: &[&Collider],
+        meshes: &[MeshCollider],
+    ) -> Option<(f32, Vec3, u32, Vec3)> {
         let cfg = &self.config;
-        let mut best: Option<(f32, Vec3, &Collider)> = None;
+        let mut best: Option<(f32, Vec3, u32, Vec3)> = None;
         for c in colliders {
             let candidate = match c.shape {
                 ColliderShape::Aabb { min, max } => {
@@ -532,12 +838,99 @@ impl CharacterController {
                         Some((y, n))
                     }
                 }
+                ColliderShape::Sphere { centre, radius } => {
+                    // Support height on the sphere's upper
+                    // hemisphere within the capsule footprint.
+                    let dx = feet.x - centre.x;
+                    let dz = feet.z - centre.z;
+                    let horiz = (dx * dx + dz * dz).sqrt();
+                    let reach = radius + cfg.radius;
+                    if horiz >= reach {
+                        None
+                    } else {
+                        let y = centre.y + (reach * reach - horiz * horiz).sqrt() - cfg.radius;
+                        let normal = Vec3::new(dx, y + cfg.radius - centre.y, dz).normalized();
+                        if cfg.is_walkable_normal(normal) {
+                            Some((y, normal))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                ColliderShape::Capsule { a, b, radius } => {
+                    let axis_pt = closest_on_segment(feet, a, b);
+                    let dx = feet.x - axis_pt.x;
+                    let dz = feet.z - axis_pt.z;
+                    let horiz = (dx * dx + dz * dz).sqrt();
+                    let reach = radius + cfg.radius;
+                    if horiz >= reach {
+                        None
+                    } else {
+                        let y = axis_pt.y + (reach * reach - horiz * horiz).sqrt() - cfg.radius;
+                        let normal = Vec3::new(dx, y + cfg.radius - axis_pt.y, dz).normalized();
+                        if cfg.is_walkable_normal(normal) {
+                            Some((y, normal))
+                        } else {
+                            None
+                        }
+                    }
+                }
             };
             if let Some((y, normal)) = candidate {
                 let drop = feet.y - y;
                 if drop >= -1e-4 && drop <= cfg.ground_snap_distance {
-                    if best.map_or(true, |(by, _, _)| y > by) {
-                        best = Some((y, normal, c));
+                    if best.map_or(true, |(by, _, _, _)| y > by) {
+                        best = Some((y, normal, c.id, c.velocity));
+                    }
+                }
+            }
+        }
+        // Mesh support: walkable triangle whose XZ projection
+        // contains the feet axis; support height is the
+        // triangle plane height there (capsule radius is
+        // already accounted by the contact path when
+        // touching — snap only bridges the downhill gap).
+        for mesh in meshes {
+            if feet.x < mesh.bounds_min.x - cfg.radius
+                || feet.x > mesh.bounds_max.x + cfg.radius
+                || feet.z < mesh.bounds_min.z - cfg.radius
+                || feet.z > mesh.bounds_max.z + cfg.radius
+            {
+                continue;
+            }
+            for tri in &mesh.triangles {
+                let face = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+                let area2 = face.length();
+                if area2 < 1e-10 {
+                    continue;
+                }
+                let mut normal = face * (1.0 / area2);
+                if normal.y < 0.0 {
+                    normal = normal * -1.0;
+                }
+                if !cfg.is_walkable_normal(normal) {
+                    continue;
+                }
+                // Barycentric in XZ.
+                let (ax, az) = (tri[0].x, tri[0].z);
+                let (bx, bz) = (tri[1].x - ax, tri[1].z - az);
+                let (cx, cz) = (tri[2].x - ax, tri[2].z - az);
+                let denom = bx * cz - bz * cx;
+                if denom.abs() < 1e-10 {
+                    continue;
+                }
+                let px = feet.x - ax;
+                let pz = feet.z - az;
+                let u = (px * cz - pz * cx) / denom;
+                let v = (bx * pz - bz * px) / denom;
+                if u < -0.05 || v < -0.05 || u + v > 1.05 {
+                    continue;
+                }
+                let y = tri[0].y + u * (tri[1].y - tri[0].y) + v * (tri[2].y - tri[0].y);
+                let drop = feet.y - y;
+                if drop >= -1e-4 && drop <= cfg.ground_snap_distance {
+                    if best.map_or(true, |(by, _, _, _)| y > by) {
+                        best = Some((y, normal, mesh.id, mesh.velocity));
                     }
                 }
             }
@@ -549,6 +942,19 @@ impl CharacterController {
     /// kinematic world near the character (host broadphase
     /// may pre-filter; the tier cap also applies).
     pub fn step(&mut self, input: CharacterInput, colliders: &[Collider], dt: f32) -> MoveReport {
+        self.step_with_meshes(input, colliders, &[], dt)
+    }
+
+    /// [`Self::step`] plus triangle-mesh colliders. Mesh
+    /// manifolds join the same collide-and-slide iterations;
+    /// cost counters record triangles tested / contacts.
+    pub fn step_with_meshes(
+        &mut self,
+        input: CharacterInput,
+        colliders: &[Collider],
+        meshes: &[MeshCollider],
+        dt: f32,
+    ) -> MoveReport {
         let cfg = self.config;
         let dt = dt.max(0.0);
         self.cost.steps += 1;
@@ -665,10 +1071,16 @@ impl CharacterController {
             pos = pos + step_disp;
             for _ in 0..self.knobs.slide_iterations.max(1) {
                 self.cost.slide_iterations += 1;
-                let found: Vec<Contact> = active
+                let mut found: Vec<Contact> = active
                     .iter()
                     .filter_map(|c| capsule_contact(pos, &cfg, c))
                     .collect();
+                for mesh in meshes {
+                    self.cost.mesh_triangles_tested += mesh.triangles.len() as u64;
+                    let mesh_contacts = capsule_mesh_contacts(pos, &cfg, mesh);
+                    self.cost.mesh_contacts += mesh_contacts.len() as u64;
+                    found.extend(mesh_contacts);
+                }
                 if found.is_empty() {
                     break;
                 }
@@ -703,6 +1115,10 @@ impl CharacterController {
                         let obstructed = active.iter().any(|c| {
                             capsule_contact(lifted, &cfg, c)
                                 .map_or(false, |lc| lc.penetration > cfg.skin_width)
+                        }) || meshes.iter().any(|m| {
+                            capsule_mesh_contacts(lifted, &cfg, m)
+                                .iter()
+                                .any(|lc| lc.penetration > cfg.skin_width)
                         });
                         if obstructed {
                             continue;
@@ -760,7 +1176,9 @@ impl CharacterController {
         // ---- ground snap ---------------------------------------------
         let mut snapped_down = 0.0f32;
         if !grounded && !jumped {
-            if let Some((support_y, normal, collider)) = self.ground_probe(pos, &active) {
+            if let Some((support_y, normal, collider_id, collider_velocity)) =
+                self.ground_probe(pos, &active, meshes)
+            {
                 if let Some(delta) =
                     ground_snap_delta(pos.y, support_y, was_grounded, self.velocity.y, &cfg)
                 {
@@ -768,8 +1186,8 @@ impl CharacterController {
                     snapped_down = -delta;
                     grounded = true;
                     ground_normal = normal;
-                    ground_collider = Some(collider.id);
-                    platform_velocity = collider.velocity;
+                    ground_collider = Some(collider_id);
+                    platform_velocity = collider_velocity;
                     self.cost.ground_snaps += 1;
                 }
             }
@@ -1182,5 +1600,138 @@ mod tests {
         let contacts = capsule_contacts(Vec3::new(0.0, -0.1, 0.0), &cfg, &ground());
         assert_eq!(contacts.len(), 1);
         assert!(contacts[0].walkable && contacts[0].penetration > 0.09);
+    }
+
+    #[test]
+    fn sphere_collider_blocks_and_supports() {
+        // Big sphere as a boulder: character lands on top.
+        let cols = vec![Collider::sphere(3, Vec3::new(0.0, 0.0, 0.0), 2.0)];
+        let mut c = CharacterController::new(Vec3::new(0.0, 4.0, 0.0));
+        let r = run(&mut c, CharacterInput::default(), &cols, 180);
+        assert!(r.grounded, "resting on sphere top");
+        assert!((r.position.y - 2.0).abs() < 0.05, "feet {}", r.position.y);
+        assert_eq!(r.ground_collider, Some(3));
+        // Side approach is blocked, not tunnelled.
+        let cols = vec![
+            Collider::ground(1, 0.0),
+            Collider::sphere(4, Vec3::new(2.0, 0.9, 0.0), 0.9),
+        ];
+        let mut c = CharacterController::new(Vec3::new(0.0, 0.0, 0.0));
+        let r = run(&mut c, walk_x(), &cols, 240);
+        assert!(r.position.x < 1.2, "blocked by sphere at {}", r.position.x);
+        assert!(r.hit_wall || r.position.x > 0.5);
+    }
+
+    #[test]
+    fn capsule_collider_rail_blocks_and_carries() {
+        // Horizontal rail across the path at waist height.
+        let cols = vec![
+            Collider::ground(1, 0.0),
+            Collider::capsule(
+                5,
+                Vec3::new(2.0, 0.9, -3.0),
+                Vec3::new(2.0, 0.9, 3.0),
+                0.25,
+            ),
+        ];
+        let mut c = CharacterController::new(Vec3::new(0.0, 0.0, 0.0));
+        let r = run(&mut c, walk_x(), &cols, 240);
+        assert!(r.position.x < 1.75, "rail blocks at {}", r.position.x);
+        assert!(r.grounded);
+        // Manifold query: capsule vs capsule normal is -X.
+        let cfg = CapsuleConfig::default();
+        let contacts = capsule_contacts(Vec3::new(1.5, 0.0, 0.0), &cfg, &cols[1..]);
+        assert_eq!(contacts.len(), 1);
+        assert!(contacts[0].normal.x < -0.9, "{:?}", contacts[0].normal);
+        assert!(!contacts[0].walkable);
+    }
+
+    fn ramp_mesh() -> MeshCollider {
+        // Ramp rising +X: from (0,0) to (4,2), width z -2..2,
+        // then a flat top to x=8. Two quads = 4 triangles.
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        MeshCollider::new(
+            9,
+            vec![
+                [v(0.0, 0.0, -2.0), v(4.0, 2.0, -2.0), v(4.0, 2.0, 2.0)],
+                [v(0.0, 0.0, -2.0), v(4.0, 2.0, 2.0), v(0.0, 0.0, 2.0)],
+                [v(4.0, 2.0, -2.0), v(8.0, 2.0, -2.0), v(8.0, 2.0, 2.0)],
+                [v(4.0, 2.0, -2.0), v(8.0, 2.0, 2.0), v(4.0, 2.0, 2.0)],
+            ],
+        )
+    }
+
+    #[test]
+    fn mesh_ramp_walk_up_and_snap_down() {
+        let meshes = vec![ramp_mesh()];
+        let cols = ground();
+        let mut c = CharacterController::new(Vec3::new(-1.0, 0.0, 0.0));
+        let mut r = c.step_with_meshes(walk_x(), &cols, &meshes, DT);
+        for _ in 0..600 {
+            r = c.step_with_meshes(walk_x(), &cols, &meshes, DT);
+            if r.position.x > 6.0 {
+                break;
+            }
+        }
+        assert!(r.position.x > 6.0, "climbed ramp to {}", r.position.x);
+        assert!((r.position.y - 2.0).abs() < 0.1, "on top y={}", r.position.y);
+        assert!(r.grounded);
+        assert!(c.cost.mesh_triangles_tested > 0 && c.cost.mesh_contacts > 0);
+        // Walk back down: ground snap keeps contact on slope.
+        let back = CharacterInput {
+            wish_dir: Vec3::new(-1.0, 0.0, 0.0),
+            wish_speed: 3.0,
+            jump_pressed: false,
+        };
+        let mut grounded_frames = 0;
+        let mut total_frames = 0;
+        for _ in 0..300 {
+            r = c.step_with_meshes(back, &cols, &meshes, DT);
+            total_frames += 1;
+            if r.grounded {
+                grounded_frames += 1;
+            }
+            if r.position.x < 1.0 {
+                break;
+            }
+        }
+        assert!(r.position.x < 1.0, "descended to {}", r.position.x);
+        assert!(grounded_frames * 5 > total_frames * 4, "stayed grounded {grounded_frames}/{total_frames}");
+    }
+
+    #[test]
+    fn mesh_wall_blocks_and_contacts_query() {
+        // Vertical wall quad at x=2 facing -X.
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let wall = MeshCollider::new(
+            10,
+            vec![
+                [v(2.0, 0.0, -2.0), v(2.0, 3.0, -2.0), v(2.0, 3.0, 2.0)],
+                [v(2.0, 0.0, -2.0), v(2.0, 3.0, 2.0), v(2.0, 0.0, 2.0)],
+            ],
+        );
+        let cfg = CapsuleConfig::default();
+        let contacts = capsule_mesh_contacts(Vec3::new(1.8, 0.0, 0.0), &cfg, &wall);
+        assert!(!contacts.is_empty());
+        assert!(contacts[0].normal.x < -0.9);
+        assert!(!contacts[0].walkable);
+        // Far away: broadphase rejects.
+        assert!(capsule_mesh_contacts(Vec3::new(-5.0, 0.0, 0.0), &cfg, &wall).is_empty());
+        let meshes = vec![wall];
+        let mut c = CharacterController::new(Vec3::new(0.0, 0.0, 0.0));
+        let mut r = c.step_with_meshes(walk_x(), &ground(), &meshes, DT);
+        for _ in 0..240 {
+            r = c.step_with_meshes(walk_x(), &ground(), &meshes, DT);
+        }
+        assert!(r.position.x < 1.75, "mesh wall blocks at {}", r.position.x);
+        assert!(r.hit_wall);
+        // Indexed construction agrees.
+        let indexed = MeshCollider::from_indexed(
+            11,
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[0, 1, 2],
+        );
+        assert_eq!(indexed.triangles.len(), 1);
+        assert_eq!(indexed.bounds_max.x, 1.0);
     }
 }

@@ -461,6 +461,15 @@ pub struct FrameStats {
     pub probe_gi_active: bool,
     pub ssr_active: bool,
     pub gpu_skinned_submeshes: u32,
+    /// Virtualized frame graph (gpu_virtual.rs, v0.14.0):
+    /// cumulative counters mirrored after each
+    /// encode_virtualized_frame. Zero until first use.
+    pub virtualized_frames: u64,
+    pub virtualized_clusters_in_cut: u64,
+    pub virtualized_pages_requested: u64,
+    pub virtualized_pages_uploaded: u64,
+    pub virtualized_vt_feedback_pages: u64,
+    pub virtualized_hiz_occluded_cells: u64,
 }
 
 impl FrameStats {
@@ -546,6 +555,11 @@ pub struct WgpuRenderer {
     /// from the adapter type at construction.
     adaptive: Mutex<AdaptiveQuality>,
     taa_history: Mutex<Option<TaaHistory>>,
+    /// Lazily-created virtualized frame graph
+    /// (gpu_virtual.rs): VG cluster cull + VT resolve.
+    /// Created on first encode_virtualized_frame at the
+    /// adaptive seed tier.
+    virtualized: Mutex<Option<crate::gpu_virtual::VirtualizedFrameGraph>>,
     /// 1x1 black HDR texture bound as the planar target when
     /// the pass is off (shader gates on lights.misc.w).
     black_hdr_texture: wgpu::TextureView,
@@ -1857,6 +1871,7 @@ impl WgpuRenderer {
                 &info.device_type,
             ))),
             taa_history: Mutex::new(None),
+            virtualized: Mutex::new(None),
             device,
             queue,
             quad_shader,
@@ -1893,6 +1908,69 @@ impl WgpuRenderer {
     }
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Encode one virtualized frame (gpu_virtual.rs):
+    /// CPU LOD/streaming/HLOD/Hi-Z policy + GPU cluster
+    /// cull with indirect compaction + VT resolve, into
+    /// the caller's encoder. The graph is created lazily
+    /// at the adaptive seed tier (default tier 1) and
+    /// persists across frames (residency, hysteresis).
+    /// Counters mirror into FrameStats. The render_ops
+    /// hot path is unchanged; hosts opt in per frame.
+    pub fn encode_virtualized_frame(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &crate::gpu_virtual::FrameInput,
+    ) -> (
+        crate::gpu_virtual::FramePlan,
+        crate::gpu_virtual::CullBuffers,
+        Vec<crate::gpu_virtual::ResolveBuffers>,
+    ) {
+        let mut slot = self.virtualized.lock().unwrap();
+        if slot.is_none() {
+            let tier = self
+                .stats
+                .lock()
+                .unwrap()
+                .adaptive_seed_tier
+                .unwrap_or(1);
+            *slot = Some(crate::gpu_virtual::VirtualizedFrameGraph::new(
+                &self.device,
+                tier,
+            ));
+        }
+        let graph = slot.as_mut().unwrap();
+        let result = graph.encode_frame(&self.device, &self.queue, encoder, input);
+        let g = graph.stats;
+        drop(slot);
+        let mut stats = self.stats.lock().unwrap();
+        stats.virtualized_frames = g.frames;
+        stats.virtualized_clusters_in_cut = g.clusters_in_cut;
+        stats.virtualized_pages_requested = g.pages_requested;
+        stats.virtualized_pages_uploaded = g.pages_uploaded;
+        stats.virtualized_vt_feedback_pages = g.vt_feedback_pages;
+        stats.virtualized_hiz_occluded_cells = g.hiz_occluded_cells;
+        result
+    }
+
+    /// Access the virtualized frame graph for texture
+    /// registration / page provision / feedback servicing,
+    /// creating it at `tier` if absent. (If it already
+    /// exists the tier argument is ignored.)
+    pub fn with_virtualized_graph<R>(
+        &self,
+        tier: u8,
+        f: impl FnOnce(&mut crate::gpu_virtual::VirtualizedFrameGraph) -> R,
+    ) -> R {
+        let mut slot = self.virtualized.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(crate::gpu_virtual::VirtualizedFrameGraph::new(
+                &self.device,
+                tier,
+            ));
+        }
+        f(slot.as_mut().unwrap())
     }
 
     /// Frame-time EMA stats (CPU submit + pass groups).
