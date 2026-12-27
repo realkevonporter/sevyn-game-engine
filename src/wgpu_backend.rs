@@ -5681,8 +5681,13 @@ mod tests {
         lights.fog_height_falloff = 0.25;
         // Same 30 m distance, low vs high fragment.
         let render_at = |pos: [f32; 3], lights: &SceneLights| {
+            // Eye translates with the quad: identical view
+            // geometry/lighting at both altitudes, so only
+            // fog altitude can differ. (Fixed eye made the
+            // flat-fog control differ by lighting angle on
+            // llvmpipe: 488 vs 511 — first real-adapter CI.)
             let camera = Camera3d {
-                eye: [0.0, 2.0, 10.0],
+                eye: [pos[0], pos[1] + 1.0, pos[2] + 30.0],
                 target: pos,
                 fov_degrees: 50.0,
                 near: 0.1,
