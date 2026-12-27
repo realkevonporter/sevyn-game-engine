@@ -1043,6 +1043,7 @@ fn build_model(
                         color,
                         intensity,
                         range,
+                        cast_shadow: false,
                     }),
                     "spot" => {
                         let spot = def.get("spot");
@@ -1062,6 +1063,7 @@ fn build_model(
                                 .and_then(|v| v.as_f64())
                                 .map(|r| (r as f32).to_degrees())
                                 .unwrap_or(45.0),
+                            cast_shadow: false,
                         });
                     }
                     other => warnings.push(format!("light type {other:?} skipped")),

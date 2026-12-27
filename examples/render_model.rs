@@ -57,6 +57,8 @@ fn main() {
         fov_degrees: 50.0,
         near: 0.01,
         far: dist * 10.0,
+        prev_eye: None,
+        prev_target: None,
     };
     let draws = vec![MeshDraw {
         model: &model,
@@ -68,6 +70,7 @@ fn main() {
         cast_shadow: true,
         paint: [1.0, 1.0, 1.0],
         neon: [0.0, 0.0, 0.0],
+        prev_transform: None,
     }];
     let (w, h) = (480u32, 360u32);
     let rgba = renderer

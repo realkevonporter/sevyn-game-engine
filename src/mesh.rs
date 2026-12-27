@@ -525,6 +525,18 @@ pub fn orbit_eye(target: [f32; 3], yaw: f32, pitch: f32, distance: f32) -> [f32;
 /// Camera description carried on the wire for mesh rendering.
 /// Matches the Runner follow camera by default so glTF coins sit
 /// in the same world as the draw-list track.
+/// Camera description carried on the wire for mesh rendering.
+/// Matches the Runner follow camera by default so glTF coins sit
+/// in the same world as the draw-list track.
+///
+/// Slice B decision (velocity buffer): previous-frame camera
+/// lives ON Camera3d as `prev_eye`/`prev_target` (both None =
+/// static camera, prev view-proj == current). FOV/near/far are
+/// shared with the previous frame (a one-frame FOV kick smearing
+/// is negligible and the wire format stays small). Old callers
+/// keep compiling via `Camera3d::new(..)` / `..Default::default()`
+/// / `with_prev(..)`; struct literals must name the new fields
+/// or use one of those helpers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera3d {
     pub eye: [f32; 3],
@@ -532,9 +544,44 @@ pub struct Camera3d {
     pub fov_degrees: f32,
     pub near: f32,
     pub far: f32,
+    /// Previous frame eye (velocity buffer); None = same as eye.
+    pub prev_eye: Option<[f32; 3]>,
+    /// Previous frame target; None = same as target.
+    pub prev_target: Option<[f32; 3]>,
+}
+
+impl Default for Camera3d {
+    fn default() -> Self {
+        Camera3d {
+            eye: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 62.0,
+            near: 0.1,
+            far: 400.0,
+            prev_eye: None,
+            prev_target: None,
+        }
+    }
 }
 
 impl Camera3d {
+    pub fn new(eye: [f32; 3], target: [f32; 3], fov_degrees: f32) -> Self {
+        Camera3d {
+            eye,
+            target,
+            fov_degrees,
+            ..Default::default()
+        }
+    }
+
+    /// Same camera with previous-frame eye/target attached
+    /// (motion-blur velocity). Pass last frame's eye/target.
+    pub fn with_prev(mut self, prev_eye: [f32; 3], prev_target: [f32; 3]) -> Self {
+        self.prev_eye = Some(prev_eye);
+        self.prev_target = Some(prev_target);
+        self
+    }
+
     /// Runner follow camera: behind/above the player looking
     /// down -Z, FOV from the sim (speed kick included by caller).
     pub fn runner(player_x: f32, fov_degrees: f32) -> Self {
@@ -544,13 +591,60 @@ impl Camera3d {
             fov_degrees,
             near: 0.1,
             far: 220.0,
+            prev_eye: None,
+            prev_target: None,
         }
     }
-    pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = mat_look_at(self.eye, self.target, [0.0, 1.0, 0.0]);
-        let proj = mat_perspective(self.fov_degrees.to_radians(), aspect, self.near, self.far);
-        mat_mul(&proj, &view)
+    pub fn view_matrix(&self) -> Mat4 {
+        mat_look_at(self.eye, self.target, [0.0, 1.0, 0.0])
     }
+    pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
+        mat_perspective(self.fov_degrees.to_radians(), aspect, self.near, self.far)
+    }
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        mat_mul(&self.proj_matrix(aspect), &self.view_matrix())
+    }
+    /// Previous frame view-projection (prev eye/target, same
+    /// projection). Equals view_proj when no prev was supplied,
+    /// so static objects get exactly camera-motion velocity and
+    /// a fully static scene gets exactly zero.
+    pub fn prev_view_proj(&self, aspect: f32) -> Mat4 {
+        let eye = self.prev_eye.unwrap_or(self.eye);
+        let target = self.prev_target.unwrap_or(self.target);
+        let view = mat_look_at(eye, target, [0.0, 1.0, 0.0]);
+        mat_mul(&self.proj_matrix(aspect), &view)
+    }
+    pub fn has_prev(&self) -> bool {
+        self.prev_eye.is_some() || self.prev_target.is_some()
+    }
+}
+
+/// Homogeneous clip-space point: m * (p, 1), no w divide.
+/// Velocity buffer math needs both clip positions raw.
+pub fn mat_clip_point(m: &Mat4, p: [f32; 3]) -> [f32; 4] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+        m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+    ]
+}
+
+/// Screen-space velocity in NDC units: current NDC xy minus
+/// previous NDC xy (SPEC velocity attachment, Rg16Float).
+/// Exactly zero when current == previous (static object +
+/// static camera); camera-motion-only when the object is static
+/// but the camera moved. Previous position behind the camera
+/// (w <= 0) yields zero rather than a mirrored smear. The
+/// fs_mesh shader mirrors this formula exactly.
+pub fn velocity_ndc(cur_clip: [f32; 4], prev_clip: [f32; 4]) -> [f32; 2] {
+    if cur_clip[3] <= 1e-6 || prev_clip[3] <= 1e-6 {
+        return [0.0, 0.0];
+    }
+    [
+        cur_clip[0] / cur_clip[3] - prev_clip[0] / prev_clip[3],
+        cur_clip[1] / cur_clip[3] - prev_clip[1] / prev_clip[3],
+    ]
 }
 
 /// General 4x4 inverse (adjugate). Used for inverse bind
@@ -647,6 +741,8 @@ mod tests {
             fov_degrees: 60.0,
             near: 0.1,
             far: 100.0,
+            prev_eye: None,
+            prev_target: None,
         };
         let vp = cam.view_proj(1.0);
         // Project origin manually with w divide.
@@ -666,6 +762,58 @@ mod tests {
         // A point above centre projects to +Y in NDC.
         let up = mat_transform_point(&vp, [0.0, 1.0, 0.0]);
         assert!(up[1] > 0.0);
+    }
+
+    #[test]
+    fn prev_view_proj_defaults_to_current() {
+        let cam = Camera3d::new([0.0, 1.0, 6.0], [0.0, 0.0, 0.0], 60.0);
+        assert!(!cam.has_prev());
+        assert_eq!(cam.prev_view_proj(1.5), cam.view_proj(1.5));
+        let moved = cam.with_prev([1.0, 1.0, 6.0], [1.0, 0.0, 0.0]);
+        assert!(moved.has_prev());
+        assert_ne!(moved.prev_view_proj(1.5), moved.view_proj(1.5));
+        // A world point straight ahead of the prev camera sits
+        // left of centre in the current (right-shifted) frame.
+        let p = mat_transform_point(&moved.view_proj(1.0), [1.0, 0.0, 0.0]);
+        assert!(p[0] > 0.0, "point right of new centre: {p:?}");
+    }
+
+    #[test]
+    fn velocity_zero_static_nonzero_moving() {
+        let cam = Camera3d::new([0.0, 1.0, 8.0], [0.0, 0.0, 0.0], 60.0);
+        let vp = cam.view_proj(1.5);
+        let at = |pos: [f32; 3]| {
+            mat_clip_point(
+                &mat_mul(&vp, &mat_instance(pos, 0.0, 0.0, 1.0)),
+                [0.0, 0.0, 0.0],
+            )
+        };
+        // Static object + static camera: exactly zero.
+        assert_eq!(
+            velocity_ndc(at([0.0, 0.0, 0.0]), at([0.0, 0.0, 0.0])),
+            [0.0, 0.0]
+        );
+        // Object moved +X: positive NDC x velocity, ~no y.
+        let v = velocity_ndc(at([0.5, 0.0, 0.0]), at([0.0, 0.0, 0.0]));
+        assert!(v[0] > 0.02 && v[1].abs() < 0.01, "moving +X velocity {v:?}");
+        // Static object, camera moved +X: world appears to move
+        // -X on screen (camera-motion velocity, correct sign).
+        let moved_cam = cam.with_prev([-0.5, 1.0, 8.0], [-0.5, 0.0, 0.0]);
+        let cur = mat_clip_point(&moved_cam.view_proj(1.5), [0.0, 0.0, 0.0]);
+        let prev = mat_clip_point(&moved_cam.prev_view_proj(1.5), [0.0, 0.0, 0.0]);
+        let v = velocity_ndc(cur, prev);
+        assert!(v[0] < -0.02, "camera-motion velocity {v:?}");
+        // Object moving WITH the camera (player car): prev world
+        // pos shifted by the same -0.5 the camera came from, so
+        // screen velocity cancels to ~zero — car sharp, world
+        // smears, from per-object velocity alone.
+        let car_cur = mat_clip_point(&moved_cam.view_proj(1.5), [0.0, 0.0, 0.0]);
+        let car_prev = mat_clip_point(&moved_cam.prev_view_proj(1.5), [-0.5, 0.0, 0.0]);
+        let v = velocity_ndc(car_cur, car_prev);
+        assert!(
+            v[0].abs() < 0.005 && v[1].abs() < 0.005,
+            "car-relative velocity {v:?}"
+        );
     }
 
     #[test]

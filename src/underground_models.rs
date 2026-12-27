@@ -838,12 +838,16 @@ fn road_maps_uncached() -> SurfaceMaps {
         }
         let idx = (y * w + x) as usize;
         height[idx] = agg * 0.35 + speckle * 0.12 - puddle * 0.5 - crack * 0.3;
+        // Dry bake (slice D): asphalt 0.85 (217), worn paint
+        // 0.65 (166), puddle mask 0.05 (13). The shader lerps
+        // dry->wet (0.2..0.55) by scene wetness; standing
+        // water stays near-mirror via the mask.
         rough[idx] = if puddle > 0.5 {
-            14
+            13
         } else if edge || centre || dash {
-            78
+            (166.0 - puddle * 120.0) as u8
         } else {
-            (150.0 - puddle * 110.0 - oil * 50.0) as u8
+            (217.0 - puddle * puddle * 190.0 - oil * 55.0) as u8
         };
         [col[0], col[1], col[2], 255]
     });
@@ -894,11 +898,11 @@ fn intersection_maps() -> SurfaceMaps {
         let idx = (y * w + x) as usize;
         height[idx] = agg * 0.35 + speckle * 0.12 - puddle * 0.5;
         rough[idx] = if puddle > 0.5 {
-            14
-        } else if cross {
-            80
+            13
+        } else if cross || stop {
+            166
         } else {
-            148
+            (217.0 - puddle * puddle * 190.0) as u8
         };
         [col[0], col[1], col[2], 255]
     });
@@ -949,7 +953,7 @@ fn concrete_maps_uncached(name: &str, seed: u32) -> SurfaceMaps {
         }
         let idx = (y * w + x) as usize;
         height[idx] = grain * 0.5 + speckle * 0.3 - if joint { 0.9 } else { 0.0 } - puddle * 0.5;
-        rough[idx] = if puddle > 0.5 { 26 } else { 128 };
+        rough[idx] = if puddle > 0.5 { 20 } else { 230 }; // dry pavement 0.90, puddle ~0.08
         [col[0], col[1], col[2], 255]
     });
     let mr = tex(w, h, |x, y| [0, rough[(y * w + x) as usize], 0, 255]);
@@ -991,7 +995,7 @@ fn plaza_maps() -> SurfaceMaps {
         }
         let idx = (y * w + x) as usize;
         height[idx] = grain * 0.5 - if joint { 0.8 } else { 0.0 } - puddle * 0.5;
-        rough[idx] = if puddle > 0.5 { 18 } else { 104 };
+        rough[idx] = if puddle > 0.5 { 16 } else { 204 }; // dry plaza stone 0.80, puddle ~0.06
         [col[0], col[1], col[2], 255]
     });
     let mr = tex(w, h, |x, y| [0, rough[(y * w + x) as usize], 0, 255]);
@@ -2376,47 +2380,113 @@ fn cabin_profile(w: f32, base: f32, top: f32) -> Vec<(f32, f32)> {
     ]
 }
 
+/// Subdivide a half-profile polyline (shape preserved, smooth
+/// normals get more samples — hero LOD panel curvature).
+fn subdivide_profile(profile: &[(f32, f32)], subdiv: usize) -> Vec<(f32, f32)> {
+    if subdiv <= 1 {
+        return profile.to_vec();
+    }
+    let mut out = Vec::new();
+    for pair in profile.windows(2) {
+        for i in 0..subdiv {
+            let t = i as f32 / subdiv as f32;
+            out.push((
+                pair[0].0 + (pair[1].0 - pair[0].0) * t,
+                pair[0].1 + (pair[1].1 - pair[0].1) * t,
+            ));
+        }
+    }
+    out.push(*profile.last().unwrap());
+    out
+}
+
+/// Densify loft sections for a LOD: hero interpolates a
+/// midpoint section between every authored pair and subdivides
+/// profiles; far keeps a section subset (arch stations kept).
+fn lod_sections(sections: Vec<(f32, Vec<(f32, f32)>)>, lod: u8) -> Vec<(f32, Vec<(f32, f32)>)> {
+    match lod {
+        0 => {
+            let mut out = Vec::new();
+            for pair in sections.windows(2) {
+                out.push((pair[0].0, subdivide_profile(&pair[0].1, 2)));
+                let mid_profile: Vec<(f32, f32)> = pair[0]
+                    .1
+                    .iter()
+                    .zip(pair[1].1.iter())
+                    .map(|(a, b)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0))
+                    .collect();
+                out.push((
+                    (pair[0].0 + pair[1].0) / 2.0,
+                    subdivide_profile(&mid_profile, 2),
+                ));
+            }
+            let last = sections.last().unwrap();
+            out.push((last.0, subdivide_profile(&last.1, 2)));
+            out
+        }
+        2 => {
+            let last = sections.len() - 1;
+            sections
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0 || *i == last)
+                .map(|(_, sec)| sec)
+                .collect()
+        }
+        _ => sections,
+    }
+}
+
 /// Shared car construction; `style`: 0 hatch, 1 coupe, 2 sedan.
-fn car_glb(style: u8) -> Vec<u8> {
+/// `lod`: 0 hero (player/garage, 8-12k tris: densified lofts,
+/// panel-gap geometry, light/grille/interior/underbody detail),
+/// 1 traffic mid (the previous production detail, ~2.2k),
+/// 2 far (silhouette + lights/neon, ~1k). Original design.
+fn car_glb(style: u8, lod: u8) -> Vec<u8> {
+    let hero = lod == 0;
+    let far = lod == 2;
     let mut b = Builder::default();
 
     // --- Interior first (drawn before the glass prim) ---
+    // Far LOD: tinted glass over a dark tub only.
     b.box_part(M_INTERIOR, [0.0, 0.52, -0.1], [1.44, 0.10, 2.5]); // floor tub
-    b.box_taper(
-        M_INTERIOR,
-        [0.0, 0.86, 0.78],
-        [1.42, 0.34, 0.42],
-        [0.92, 0.7],
-    ); // dash
-    b.box_part(M_DARK, [0.0, 0.94, 0.62], [0.44, 0.20, 0.05]); // dash screen
-    b.box_part(M_INTERIOR, [0.0, 0.62, 0.05], [0.30, 0.24, 1.1]); // console
-    for sx in [-0.38f32, 0.38] {
+    if !far {
         b.box_taper(
             M_INTERIOR,
-            [sx, 0.62, -0.18],
-            [0.56, 0.16, 0.58],
-            [0.85, 0.85],
-        );
-        b.box_rot(
-            M_INTERIOR,
-            [sx, 0.92, -0.52],
-            [0.56, 0.72, 0.16],
-            [-0.30, 0.0, 0.0],
-        );
-        b.box_part(M_INTERIOR, [sx, 1.24, -0.66], [0.30, 0.16, 0.12]); // headrest
+            [0.0, 0.86, 0.78],
+            [1.42, 0.34, 0.42],
+            [0.92, 0.7],
+        ); // dash
+        b.box_part(M_DARK, [0.0, 0.94, 0.62], [0.44, 0.20, 0.05]); // dash screen
+        b.box_part(M_INTERIOR, [0.0, 0.62, 0.05], [0.30, 0.24, 1.1]); // console
+        for sx in [-0.38f32, 0.38] {
+            b.box_taper(
+                M_INTERIOR,
+                [sx, 0.62, -0.18],
+                [0.56, 0.16, 0.58],
+                [0.85, 0.85],
+            );
+            b.box_rot(
+                M_INTERIOR,
+                [sx, 0.92, -0.52],
+                [0.56, 0.72, 0.16],
+                [-0.30, 0.0, 0.0],
+            );
+            b.box_part(M_INTERIOR, [sx, 1.24, -0.66], [0.30, 0.16, 0.12]); // headrest
+        }
+        b.box_part(M_INTERIOR, [0.0, 0.66, -1.02], [1.36, 0.34, 0.42]); // rear bench
+                                                                        // Steering wheel: ring of small boxes, left-hand drive.
+        for i in 0..12 {
+            let a = i as f32 / 12.0 * std::f32::consts::TAU;
+            b.box_rot(
+                M_DARK,
+                [-0.38 + a.cos() * 0.19, 0.96 + a.sin() * 0.19, 0.48],
+                [0.045, 0.10, 0.045],
+                [0.0, 0.0, a],
+            );
+        }
+        b.cylinder_z(M_DARK, [-0.38, 0.96, 0.56], 0.035, 0.22, 8);
     }
-    b.box_part(M_INTERIOR, [0.0, 0.66, -1.02], [1.36, 0.34, 0.42]); // rear bench
-                                                                    // Steering wheel: ring of small boxes, left-hand drive.
-    for i in 0..12 {
-        let a = i as f32 / 12.0 * std::f32::consts::TAU;
-        b.box_rot(
-            M_DARK,
-            [-0.38 + a.cos() * 0.19, 0.96 + a.sin() * 0.19, 0.48],
-            [0.045, 0.10, 0.045],
-            [0.0, 0.0, a],
-        );
-    }
-    b.cylinder_z(M_DARK, [-0.38, 0.96, 0.56], 0.035, 0.22, 8);
 
     // --- Lofted lower body with wheel arches ---
     // (z, half_w, bottom, shoulder, top, top_half)
@@ -2443,7 +2513,7 @@ fn car_glb(style: u8) -> Vec<u8> {
     .iter()
     .map(|(z, w, bot, sh, top, th)| (*z, body_profile(*w, *bot, *sh, *top, *th)))
     .collect();
-    b.loft(M_PAINT, &sections);
+    b.loft(M_PAINT, &lod_sections(sections, lod));
     // Underbody + arch tubs (dark, behind wheels).
     b.box_part(M_DARK, [0.0, 0.20, 0.0], [1.55, 0.22, 3.9]);
     for (x, z) in [
@@ -2457,8 +2527,15 @@ fn car_glb(style: u8) -> Vec<u8> {
     // Fender flares: segmented arc trim over each arch.
     for sx in [-1.0f32, 1.0] {
         for az in [1.325f32, -1.325] {
-            for i in 0..7 {
-                let a = (i as f32 / 6.0) * std::f32::consts::PI;
+            let flare_steps = if hero {
+                13
+            } else if far {
+                5
+            } else {
+                7
+            };
+            for i in 0..flare_steps {
+                let a = (i as f32 / (flare_steps - 1) as f32) * std::f32::consts::PI;
                 b.box_rot(
                     M_PAINT,
                     [sx * 0.95, 0.34 + a.sin() * 0.45, az + a.cos() * 0.45],
@@ -2507,7 +2584,7 @@ fn car_glb(style: u8) -> Vec<u8> {
         )
     })
     .collect();
-    b.loft(M_PAINT, &roof_sections);
+    b.loft(M_PAINT, &lod_sections(roof_sections, lod));
     // A-pillars + C-pillars (paint) over the glass edges.
     for sx in [-1.0f32, 1.0] {
         b.box_rot(
@@ -2554,6 +2631,9 @@ fn car_glb(style: u8) -> Vec<u8> {
     }
     // Hood vents.
     for sx in [-1.0f32, 1.0] {
+        if far {
+            break;
+        }
         b.box_rot(
             M_DARK,
             [sx * 0.42, 0.905, 1.52],
@@ -2572,7 +2652,7 @@ fn car_glb(style: u8) -> Vec<u8> {
 
     // --- Rear ---
     b.box_taper(M_TRIM, [0.0, 0.24, -2.14], [1.72, 0.30, 0.30], [0.96, 0.7]); // diffuser
-    for i in 0..5 {
+    for i in 0..if far { 0 } else { 5 } {
         b.box_part(
             M_DARK,
             [-0.56 + i as f32 * 0.28, 0.20, -2.26],
@@ -2657,24 +2737,450 @@ fn car_glb(style: u8) -> Vec<u8> {
     // Underglow neon sheet (slot colour).
     b.box_part(M_NEON, [0.0, 0.06, 0.0], [2.02, 0.04, 3.95]);
 
-    // --- Glass last (blend prim draws after interior/paint) ---
-    b.loft(M_GLASS, &cabin_sections);
+    if hero {
+        car_hero_detail(&mut b, style, cabin_z0, cabin_z1, roof_y, cabin_w);
+    }
 
-    let name = ["car-hatch", "car-coupe", "car-sedan"][style as usize];
-    b.finish(name, car_materials())
+    // --- Glass last (blend prim draws after interior/paint) ---
+    b.loft(M_GLASS, &lod_sections(cabin_sections, lod));
+
+    let base = ["car-hatch", "car-coupe", "car-sedan"][style as usize];
+    let name = match lod {
+        0 => base.to_string(),
+        1 => format!("{base}-lod1"),
+        _ => format!("{base}-lod2"),
+    };
+    b.finish(&name, car_materials())
+}
+
+/// Hero-LOD detail geometry (slice D): panel gaps as recessed
+/// dark geometry (not a texture trick), segmented character
+/// crease, grille/intake slats, projector + DRL + LED light
+/// geometry, mirror/handle/exhaust detail, full interior
+/// (bolstered seats, vents, door cards, controls) and a real
+/// underbody (floor panels, subframes, suspension, exhaust
+/// routing). All original procedural design.
+#[allow(clippy::too_many_arguments)]
+fn car_hero_detail(
+    b: &mut Builder,
+    style: u8,
+    cabin_z0: f32,
+    cabin_z1: f32,
+    roof_y: f32,
+    cabin_w: f32,
+) {
+    // --- Panel gaps: door shut lines (segmented to follow the
+    // body side), hood/trunk/bumper seams. Thin dark boxes sit
+    // a hair proud of the paint; at night they read as gaps.
+    for sx in [-1.0f32, 1.0] {
+        let x = sx * 0.952;
+        // Front + rear door vertical shut lines.
+        let door_rear_z = if style == 2 { -1.28 } else { -0.62 };
+        for z in [0.72f32, door_rear_z] {
+            for i in 0..8 {
+                let y = 0.34 + i as f32 * 0.072;
+                b.box_part(M_DARK, [x, y, z], [0.018, 0.075, 0.022]);
+            }
+        }
+        if style == 2 {
+            for i in 0..8 {
+                let y = 0.34 + i as f32 * 0.072;
+                b.box_part(M_DARK, [x, y, -0.30], [0.018, 0.075, 0.022]);
+            }
+        }
+        // Door bottom seam + sill crease, segmented along z.
+        for i in 0..14 {
+            let z = 0.68 - i as f32 * 0.135;
+            b.box_part(M_DARK, [x, 0.315, z], [0.018, 0.02, 0.14]);
+        }
+        // Character crease through the door handles.
+        for i in 0..26 {
+            let z = 1.72 - i as f32 * 0.135;
+            let y = 0.72 + (z.abs() * 0.012);
+            b.box_part(M_PAINT, [sx * 0.958, y, z], [0.02, 0.028, 0.14]);
+        }
+        // Hood side seams following the fender top.
+        for i in 0..12 {
+            let z = 0.86 + i as f32 * 0.105;
+            let y = 0.905 - i as f32 * 0.016;
+            b.box_part(M_DARK, [sx * 0.66, y, z], [0.022, 0.018, 0.11]);
+        }
+        // Trunk/hatch side seams.
+        for i in 0..8 {
+            let z = -1.30 - i as f32 * 0.105;
+            let y = 0.97 - i as f32 * 0.02;
+            b.box_part(M_DARK, [sx * 0.68, y, z], [0.022, 0.018, 0.11]);
+        }
+        // Handle recesses under the chrome levers.
+        b.box_part(M_DARK, [sx * 0.948, 0.715, -0.28], [0.02, 0.07, 0.30]);
+        if style == 2 {
+            b.box_part(M_DARK, [sx * 0.948, 0.715, -1.02], [0.02, 0.07, 0.30]);
+        }
+        // Mirror detail: cap seam, indicator strip, glass inset,
+        // two-segment stalk.
+        b.box_part(M_DARK, [sx * 1.02, 1.105, 0.76], [0.19, 0.018, 0.23]);
+        b.box_part(M_HEAD, [sx * 1.115, 1.02, 0.76], [0.015, 0.03, 0.18]);
+        b.box_part(M_GLASS, [sx * 1.02, 1.04, 0.632], [0.15, 0.09, 0.012]);
+        b.box_rot(
+            M_DARK,
+            [sx * 0.94, 0.94, 0.80],
+            [0.10, 0.035, 0.045],
+            [0.0, 0.0, sx * 0.5],
+        );
+        // B-pillar + window frame segments.
+        b.box_part(
+            M_DARK,
+            [sx * (cabin_w + 0.01), (0.92 + roof_y) / 2.0, -0.18],
+            [0.03, roof_y - 0.86, 0.07],
+        );
+        for i in 0..10 {
+            let z = cabin_z0 + 0.25 + i as f32 * ((cabin_z1 - cabin_z0 - 0.5) / 9.0);
+            b.box_part(
+                M_DARK,
+                [sx * (cabin_w + 0.008), 0.925, z],
+                [0.024, 0.03, 0.16],
+            );
+        }
+    }
+    // Hood front seam + trunk rear seam + bumper seams,
+    // segmented across the width so they follow the crown.
+    for i in 0..12 {
+        let x = -0.66 + i as f32 * 0.12;
+        let crown = 0.02 * (1.0 - (x / 0.72).powi(2));
+        b.box_part(M_DARK, [x, 0.715 + crown, 2.06], [0.125, 0.018, 0.022]);
+        b.box_part(M_DARK, [x, 0.865 + crown, -2.08], [0.125, 0.018, 0.022]);
+        b.box_part(M_DARK, [x * 1.25, 0.40, 2.205], [0.15, 0.02, 0.02]);
+        b.box_part(M_DARK, [x * 1.25, 0.42, -2.205], [0.15, 0.02, 0.02]);
+    }
+    // Fuel flap ring (segmented) on the right rear fender.
+    for i in 0..12 {
+        let a = i as f32 / 12.0 * std::f32::consts::TAU;
+        b.box_rot(
+            M_DARK,
+            [0.952, 0.78 + a.sin() * 0.075, -1.72 + a.cos() * 0.075],
+            [0.016, 0.045, 0.02],
+            [-a, 0.0, 0.0],
+        );
+    }
+
+    // --- Grille + intake slat geometry ---
+    for i in 0..21 {
+        let x = -0.50 + i as f32 * 0.05;
+        b.box_part(M_CHROME, [x, 0.52, 2.235], [0.018, 0.24, 0.015]);
+    }
+    for i in 0..4 {
+        b.box_part(
+            M_DARK,
+            [0.0, 0.43 + i as f32 * 0.06, 2.24],
+            [1.04, 0.016, 0.015],
+        );
+    }
+    for sx in [-1.0f32, 1.0] {
+        for i in 0..9 {
+            b.box_part(
+                M_TRIM,
+                [sx * 0.68 + (i as f32 - 4.0) * 0.045, 0.34, 2.235],
+                [0.016, 0.18, 0.015],
+            );
+        }
+        for i in 0..3 {
+            b.box_part(
+                M_DARK,
+                [sx * 0.68, 0.28 + i as f32 * 0.06, 2.24],
+                [0.42, 0.014, 0.015],
+            );
+        }
+        // Brake duct + tow-eye cover + parking sensors.
+        b.box_part(M_DARK, [sx * 0.86, 0.30, 2.20], [0.16, 0.14, 0.04]);
+        for dx in [0.30f32, 0.62] {
+            b.cylinder_z(M_DARK, [sx * dx, 0.46, 2.225], 0.021, 0.02, 10);
+            b.cylinder_z(M_DARK, [sx * dx, 0.48, -2.225], 0.021, 0.02, 10);
+        }
+    }
+
+    // --- Light geometry: triple projectors + segmented DRL
+    // per headlight, segmented LED taillight bar, plate lamps.
+    for sx in [-1.0f32, 1.0] {
+        for (dx, r) in [(0.40f32, 0.052f32), (0.58, 0.062), (0.75, 0.045)] {
+            b.cylinder_z(M_CHROME, [sx * dx, 0.68, 2.235], r + 0.014, 0.035, 20);
+            b.cylinder_z(M_HEAD, [sx * dx, 0.68, 2.255], r, 0.03, 20);
+        }
+        for i in 0..8 {
+            b.box_part(
+                M_HEAD,
+                [sx * (0.36 + i as f32 * 0.062), 0.775, 2.24],
+                [0.055, 0.022, 0.02],
+            );
+        }
+        b.box_part(M_HEAD, [sx * 0.30, 0.52, -2.225], [0.10, 0.025, 0.015]);
+    }
+    for i in 0..16 {
+        let x = -0.72 + i as f32 * 0.096;
+        b.box_part(M_TAIL, [x, 0.74, -2.215], [0.082, 0.075, 0.018]);
+    }
+
+    // --- Exhaust: muffler, routed pipes, twin-wall tips ---
+    b.box_taper(M_CHROME, [0.0, 0.24, -1.92], [0.92, 0.24, 0.42], [0.9, 0.9]);
+    b.cylinder_z(M_CHROME, [0.0, 0.24, -1.45], 0.045, 0.85, 14);
+    for sx in [-1.0f32, 1.0] {
+        b.cylinder_z(M_CHROME, [sx * 0.58, 0.28, -2.14], 0.042, 0.30, 14);
+        b.cylinder_z(M_CHROME, [sx * 0.58, 0.30, -2.30], 0.062, 0.10, 20);
+        b.cylinder_z(M_DARK, [sx * 0.58, 0.30, -2.345], 0.050, 0.025, 20);
+    }
+
+    // --- Interior detail ---
+    for sx in [-0.38f32, 0.38] {
+        // Seat cushion segments + bolsters (base and back).
+        for i in 0..3 {
+            b.box_taper(
+                M_INTERIOR,
+                [sx, 0.71, -0.36 + i as f32 * 0.19],
+                [0.50, 0.07, 0.17],
+                [0.92, 0.92],
+            );
+            b.box_rot(
+                M_INTERIOR,
+                [sx, 0.82 + i as f32 * 0.20, -0.50 - i as f32 * 0.062],
+                [0.50, 0.18, 0.07],
+                [-0.30, 0.0, 0.0],
+            );
+        }
+        for side in [-1.0f32, 1.0] {
+            b.box_rot(
+                M_INTERIOR,
+                [sx + side * 0.27, 0.70, -0.18],
+                [0.09, 0.16, 0.55],
+                [0.0, 0.0, side * 0.35],
+            );
+            b.box_rot(
+                M_INTERIOR,
+                [sx + side * 0.27, 0.96, -0.56],
+                [0.09, 0.62, 0.14],
+                [-0.30, 0.0, side * 0.30],
+            );
+            b.cylinder_y(
+                M_CHROME,
+                [sx + side * 0.09, 1.18, -0.64],
+                0.014,
+                0.014,
+                0.10,
+                8,
+            );
+        }
+        // Door card: panel, armrest, speaker, pull handle.
+        let dx = sx.signum() * 0.72;
+        b.box_part(M_INTERIOR, [dx, 0.72, 0.05], [0.05, 0.42, 1.35]);
+        b.box_part(
+            M_DARK,
+            [dx - sx.signum() * 0.05, 0.80, -0.05],
+            [0.07, 0.06, 0.55],
+        );
+        b.cylinder_x(
+            M_DARK,
+            [dx - sx.signum() * 0.04, 0.58, 0.42],
+            0.11,
+            0.04,
+            18,
+        );
+        b.box_part(
+            M_CHROME,
+            [dx - sx.signum() * 0.05, 0.90, -0.32],
+            [0.03, 0.03, 0.24],
+        );
+    }
+    // Rear bench cushions + backs.
+    for i in 0..3 {
+        let x = -0.44 + i as f32 * 0.44;
+        b.box_taper(
+            M_INTERIOR,
+            [x, 0.72, -1.00],
+            [0.42, 0.10, 0.40],
+            [0.92, 0.92],
+        );
+        b.box_rot(
+            M_INTERIOR,
+            [x, 0.96, -1.20],
+            [0.42, 0.42, 0.10],
+            [-0.22, 0.0, 0.0],
+        );
+    }
+    // Dash vents (slatted), cluster hood, glovebox seam,
+    // console buttons + shifter, pedals, mirror, visors.
+    for vx in [-0.58f32, -0.20, 0.20, 0.58] {
+        b.box_part(M_DARK, [vx, 0.98, 0.60], [0.20, 0.09, 0.04]);
+        for i in 0..4 {
+            b.box_part(
+                M_CHROME,
+                [vx, 0.955 + i as f32 * 0.018, 0.625],
+                [0.18, 0.008, 0.012],
+            );
+        }
+    }
+    b.box_taper(M_DARK, [-0.38, 1.02, 0.62], [0.42, 0.08, 0.24], [0.85, 0.8]);
+    b.box_part(M_DARK, [0.40, 0.80, 0.60], [0.52, 0.02, 0.03]);
+    for i in 0..12 {
+        let x = -0.09 + (i % 4) as f32 * 0.06;
+        let z = 0.28 - (i / 4) as f32 * 0.09;
+        b.box_part(M_CHROME, [x, 0.755, z], [0.04, 0.015, 0.05]);
+    }
+    b.cylinder_y(M_DARK, [0.0, 0.80, 0.02], 0.022, 0.022, 0.16, 10);
+    b.box_part(M_DARK, [0.0, 0.90, 0.02], [0.07, 0.07, 0.11]);
+    for px in [-0.50f32, -0.38, -0.24] {
+        b.box_rot(
+            M_CHROME,
+            [px, 0.60, 0.52],
+            [0.09, 0.16, 0.025],
+            [0.5, 0.0, 0.0],
+        );
+    }
+    // Steering spokes, hub, buttons.
+    b.box_part(M_DARK, [-0.38, 0.96, 0.50], [0.34, 0.045, 0.04]);
+    b.cylinder_z(M_DARK, [-0.38, 0.96, 0.50], 0.065, 0.06, 16);
+    for sx in [-1.0f32, 1.0] {
+        b.box_part(
+            M_CHROME,
+            [-0.38 + sx * 0.13, 0.96, 0.485],
+            [0.07, 0.035, 0.02],
+        );
+        b.box_rot(
+            M_INTERIOR,
+            [sx * 0.36, roof_y - 0.10, cabin_z1 - 0.42],
+            [0.42, 0.02, 0.18],
+            [0.35, 0.0, 0.0],
+        );
+    }
+    b.box_part(
+        M_DARK,
+        [0.0, roof_y - 0.14, cabin_z1 - 0.34],
+        [0.30, 0.10, 0.03],
+    );
+    b.box_part(
+        M_CHROME,
+        [0.0, roof_y - 0.14, cabin_z1 - 0.36],
+        [0.28, 0.085, 0.012],
+    );
+
+    // --- Underbody: floor panels, subframes, suspension,
+    // driveshaft + diff, heat shields ---
+    for i in 0..6 {
+        b.box_part(
+            M_DARK,
+            [0.0, 0.115, -1.55 + i as f32 * 0.62],
+            [1.42, 0.035, 0.58],
+        );
+    }
+    for sx in [-1.0f32, 1.0] {
+        b.box_part(M_DARK, [sx * 0.52, 0.20, 1.30], [0.12, 0.14, 0.85]);
+        b.box_part(M_DARK, [sx * 0.52, 0.20, -1.30], [0.12, 0.14, 0.85]);
+        for az in [1.325f32, -1.325] {
+            // Lower arm + damper + anti-roll link per corner.
+            b.box_rot(
+                M_DARK,
+                [sx * 0.62, 0.26, az],
+                [0.55, 0.06, 0.12],
+                [0.0, sx * 0.18, sx * 0.10],
+            );
+            b.cylinder_y(M_CHROME, [sx * 0.72, 0.48, az], 0.035, 0.045, 0.42, 12);
+            b.box_rot(
+                M_DARK,
+                [sx * 0.80, 0.34, az + 0.22],
+                [0.035, 0.30, 0.035],
+                [0.25, 0.0, sx * 0.2],
+            );
+        }
+    }
+    b.cylinder_z(M_CHROME, [0.0, 0.22, -0.55], 0.038, 1.55, 12);
+    b.box_taper(M_DARK, [0.0, 0.24, -1.325], [0.34, 0.26, 0.34], [0.8, 0.8]);
+    b.box_part(M_CHROME, [0.0, 0.16, -0.9], [0.55, 0.02, 1.1]);
+    // Wiper arms + blades segmented.
+    for sx in [-0.34f32, 0.34] {
+        for i in 0..4 {
+            b.box_rot(
+                M_DARK,
+                [
+                    sx + i as f32 * 0.03 * sx.signum(),
+                    0.99 + i as f32 * 0.035,
+                    cabin_z1 - 0.14 - i as f32 * 0.09,
+                ],
+                [0.028, 0.016, 0.13],
+                [0.55, sx * 0.4, 0.0],
+            );
+        }
+    }
+    let _ = cabin_z0;
 }
 
 /// Wheel: treaded tire + sidewall, twin-five-spoke rim in the
 /// paint slot (garage rim colour), drilled brake disc + caliper.
 /// Axis X, radius 0.34 (vehicle::WHEEL_RADIUS), width 0.27.
-fn wheel_glb(style: u8) -> Vec<u8> {
+/// `lod`: 0 hero (64-seg tire, tread blocks, vented disc,
+/// caliper pistons), 1 traffic (previous detail), 2 far.
+fn wheel_glb(style: u8, lod: u8) -> Vec<u8> {
+    let hero = lod == 0;
+    let far = lod == 2;
     let mut b = Builder::default();
     // 0 tread, 1 sidewall, 2 paint rim, 3 chrome, 4 brake, 5 caliper, 6 barrel
-    b.cylinder_x2(0, 1, [0.0, 0.0, 0.0], 0.34, 0.27, 36, 12.0);
-    b.cylinder_x2(6, 6, [0.0, 0.0, 0.0], 0.218, 0.23, 28, 1.0); // rim barrel
-    b.cylinder_x2(6, 4, [0.0, 0.0, 0.0], 0.185, 0.035, 28, 1.0); // brake disc
-    b.box_rot(5, [0.0, 0.10, -0.13], [0.09, 0.17, 0.10], [0.65, 0.0, 0.0]); // caliper
-    match style {
+    let tire_seg = if hero {
+        64
+    } else if far {
+        24
+    } else {
+        36
+    };
+    let rim_seg = if hero {
+        48
+    } else if far {
+        18
+    } else {
+        28
+    };
+    b.cylinder_x2(0, 1, [0.0, 0.0, 0.0], 0.34, 0.27, tire_seg, 12.0);
+    b.cylinder_x2(6, 6, [0.0, 0.0, 0.0], 0.218, 0.23, rim_seg, 1.0); // rim barrel
+    if !far {
+        b.cylinder_x2(6, 4, [0.0, 0.0, 0.0], 0.185, 0.035, rim_seg, 1.0); // brake disc
+        b.box_rot(5, [0.0, 0.10, -0.13], [0.09, 0.17, 0.10], [0.65, 0.0, 0.0]); // caliper
+    }
+    if hero {
+        // Tread blocks around the circumference (geometry, not
+        // just the tread normal map), sidewall shoulder rings,
+        // disc ventilation vanes, caliper pistons, valve stem.
+        for i in 0..40 {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            for side in [-0.085f32, 0.0, 0.085] {
+                b.box_rot(
+                    0,
+                    [side, a.sin() * 0.333, a.cos() * 0.333],
+                    [0.075, 0.045, 0.018],
+                    [-a + side * 1.4, 0.0, 0.0],
+                );
+            }
+        }
+        for sx in [-0.125f32, 0.125] {
+            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.315, 0.02, 48, 1.0);
+            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.255, 0.02, 48, 1.0);
+        }
+        for i in 0..24 {
+            let a = i as f32 / 24.0 * std::f32::consts::TAU;
+            b.box_rot(
+                4,
+                [0.0, a.sin() * 0.165, a.cos() * 0.165],
+                [0.045, 0.05, 0.016],
+                [-a, 0.0, 0.0],
+            );
+        }
+        for i in 0..3 {
+            let a = 0.65 + (i as f32 - 1.0) * 0.32;
+            b.cylinder_x(
+                3,
+                [0.055, a.sin() * 0.165, a.cos() * 0.165],
+                0.026,
+                0.03,
+                12,
+            );
+        }
+        b.cylinder_x(3, [0.10, 0.20, 0.08], 0.011, 0.07, 8); // valve
+    }
+    match if far { 3 } else { style } {
         0 => {
             // Twin five-spoke.
             for i in 0..5 {
@@ -2684,7 +3190,7 @@ fn wheel_glb(style: u8) -> Vec<u8> {
                     b.box_rot(
                         2,
                         [0.0, ang.sin() * 0.115, ang.cos() * 0.115],
-                        [0.26, 0.23, 0.052],
+                        [0.26, 0.23, 0.034],
                         [-ang, 0.0, 0.0],
                     );
                 }
@@ -2702,6 +3208,18 @@ fn wheel_glb(style: u8) -> Vec<u8> {
                 );
             }
         }
+        3 => {
+            // Far: plain five-spoke silhouette.
+            for i in 0..5 {
+                let a = i as f32 / 5.0 * std::f32::consts::TAU;
+                b.box_rot(
+                    2,
+                    [0.0, a.sin() * 0.115, a.cos() * 0.115],
+                    [0.24, 0.23, 0.07],
+                    [-a, 0.0, 0.0],
+                );
+            }
+        }
         _ => {
             // Dish with five windows.
             b.cylinder_x2(2, 2, [0.0, 0.0, 0.0], 0.205, 0.24, 28, 1.0);
@@ -2711,7 +3229,13 @@ fn wheel_glb(style: u8) -> Vec<u8> {
             }
         }
     }
-    b.cylinder_x(3, [0.0, 0.0, 0.0], 0.058, 0.28, 14); // hub
+    if hero {
+        // Polished rim lip rings both faces.
+        for sx in [-0.115f32, 0.115] {
+            b.cylinder_x2(3, 3, [sx, 0.0, 0.0], 0.222, 0.018, 48, 1.0);
+        }
+    }
+    b.cylinder_x(3, [0.0, 0.0, 0.0], 0.058, 0.28, if hero { 24 } else { 14 }); // hub
     for i in 0..5 {
         let a = i as f32 / 5.0 * std::f32::consts::TAU + 0.3;
         b.cylinder_x(3, [0.0, a.sin() * 0.038, a.cos() * 0.038], 0.013, 0.29, 8);
@@ -2734,7 +3258,12 @@ fn wheel_glb(style: u8) -> Vec<u8> {
         emissive_mat("caliper", [0.55, 0.04, 0.05, 1.0], [0.30, 0.02, 0.02]),
         mat("barrel", [0.10, 0.10, 0.12, 1.0], 0.7, 0.5),
     ];
-    b.finish(&format!("wheel-{style}"), materials)
+    let name = match lod {
+        0 => format!("wheel-{style}"),
+        1 => format!("wheel-{style}-lod1"),
+        _ => format!("wheel-{style}-lod2"),
+    };
+    b.finish(&name, materials)
 }
 
 /// Spoilers (garage body kit): 0 GT wing, 1 lip. Paint slot.
@@ -3850,12 +4379,27 @@ pub fn underground_models() -> Vec<(&'static str, Vec<u8>)> {
 
 fn underground_models_uncached() -> Vec<(&'static str, Vec<u8>)> {
     vec![
-        ("car-hatch.glb", car_glb(0)),
-        ("car-coupe.glb", car_glb(1)),
-        ("car-sedan.glb", car_glb(2)),
-        ("wheel-0.glb", wheel_glb(0)),
-        ("wheel-1.glb", wheel_glb(1)),
-        ("wheel-2.glb", wheel_glb(2)),
+        // Cars/wheels: hero (existing names) + traffic lod1 +
+        // far lod2. The game picks by distance; hero is the
+        // player/garage car, lod1 traffic, lod2 distant.
+        ("car-hatch.glb", car_glb(0, 0)),
+        ("car-coupe.glb", car_glb(1, 0)),
+        ("car-sedan.glb", car_glb(2, 0)),
+        ("car-hatch-lod1.glb", car_glb(0, 1)),
+        ("car-coupe-lod1.glb", car_glb(1, 1)),
+        ("car-sedan-lod1.glb", car_glb(2, 1)),
+        ("car-hatch-lod2.glb", car_glb(0, 2)),
+        ("car-coupe-lod2.glb", car_glb(1, 2)),
+        ("car-sedan-lod2.glb", car_glb(2, 2)),
+        ("wheel-0.glb", wheel_glb(0, 0)),
+        ("wheel-1.glb", wheel_glb(1, 0)),
+        ("wheel-2.glb", wheel_glb(2, 0)),
+        ("wheel-0-lod1.glb", wheel_glb(0, 1)),
+        ("wheel-1-lod1.glb", wheel_glb(1, 1)),
+        ("wheel-2-lod1.glb", wheel_glb(2, 1)),
+        ("wheel-0-lod2.glb", wheel_glb(0, 2)),
+        ("wheel-1-lod2.glb", wheel_glb(1, 2)),
+        ("wheel-2-lod2.glb", wheel_glb(2, 2)),
         ("spoiler-0.glb", spoiler_glb(0)),
         ("spoiler-1.glb", spoiler_glb(1)),
         ("building-0-0.glb", building_glb(0, 0)),
@@ -3920,8 +4464,8 @@ mod tests {
         let models = underground_models();
         assert_eq!(
             models.len(),
-            58,
-            "38 realism models - 4 buildings + 24 style/tier buildings"
+            70,
+            "58 realism models + 6 car LODs + 6 wheel LODs (slice D)"
         );
         for (name, bytes) in models {
             let model = crate::gltf::load_model_embedded(name, &bytes)
@@ -4165,5 +4709,124 @@ mod tests {
             );
         }
         assert!(model.triangle_count() > 300, "storefront tris");
+    }
+
+    #[test]
+    fn car_and_wheel_lods_hit_tri_budgets() {
+        // Slice D: hero 8-12k tris, traffic mid ~2.2k, far ~1k,
+        // strictly decreasing; wheels likewise. LOD files are
+        // separate models the game picks by distance.
+        let models = underground_models();
+        let tris = |name: &str| {
+            let bytes = &models.iter().find(|(n, _)| *n == name).unwrap().1;
+            crate::gltf::load_model_embedded(name, bytes)
+                .unwrap()
+                .triangle_count()
+        };
+        for style in ["hatch", "coupe", "sedan"] {
+            let hero = tris(&format!("car-{style}.glb"));
+            let mid = tris(&format!("car-{style}-lod1.glb"));
+            let far = tris(&format!("car-{style}-lod2.glb"));
+            assert!(
+                (8_000..=13_000).contains(&hero),
+                "car-{style} hero {hero} tris (target 8-12k)"
+            );
+            assert!(
+                (1_500..=3_000).contains(&mid),
+                "car-{style} lod1 {mid} tris"
+            );
+            assert!(far < mid && far <= 1_600, "car-{style} lod2 {far}");
+            // Every LOD keeps paint/neon slots + real size.
+            for suffix in ["", "-lod1", "-lod2"] {
+                let name = format!("car-{style}{suffix}.glb");
+                let bytes = &models.iter().find(|(n, _)| *n == name).unwrap().1;
+                let model = crate::gltf::load_model_embedded(&name, bytes).unwrap();
+                assert!(
+                    model.meshes.iter().any(|m| m.paint_slot == 1),
+                    "{name} paint"
+                );
+                assert!(
+                    model.meshes.iter().any(|m| m.paint_slot == 2),
+                    "{name} neon"
+                );
+                let size = model.bounds.size();
+                assert!(size[2] > 4.2 && size[2] < 4.9, "{name} length {}", size[2]);
+            }
+        }
+        for style in 0..3 {
+            let hero = tris(&format!("wheel-{style}.glb"));
+            let mid = tris(&format!("wheel-{style}-lod1.glb"));
+            let far = tris(&format!("wheel-{style}-lod2.glb"));
+            assert!(hero >= 1_600, "wheel-{style} hero {hero}");
+            assert!(mid < hero && far < mid, "wheel-{style} {hero}/{mid}/{far}");
+            assert!(far <= 700, "wheel-{style} lod2 {far}");
+        }
+    }
+
+    #[test]
+    fn bayview_roughness_is_dry_bake_with_puddle_mask() {
+        // Slice D spec: dry asphalt ~0.85, pavement ~0.90,
+        // plaza ~0.80 baked in MR G; puddle mask ~0.05. The
+        // shader lerps dry->wet by wetness (slice A), so a
+        // wet-looking mean here would double-darken.
+        let models = underground_models();
+        for (file, material, dry_lo) in [
+            ("road.glb", "road", 0.78f32),
+            ("intersection.glb", "intersection", 0.78),
+            ("block-base.glb", "sidewalk", 0.82),
+            ("plaza.glb", "plaza", 0.72),
+        ] {
+            let bytes = &models.iter().find(|(n, _)| *n == file).unwrap().1;
+            let model = crate::gltf::load_model_embedded(file, bytes).unwrap();
+            let mesh = model
+                .meshes
+                .iter()
+                .find(|m| m.material_name == material)
+                .unwrap_or_else(|| panic!("{file} {material} mesh"));
+            // Map presence is in the GLB bytes regardless of
+            // build features; decoded-value asserts below run
+            // when the texture decoder is compiled in (CI's
+            // wgpu test run), like pbr_maps_ride_the_glb.
+            let text = String::from_utf8_lossy(bytes);
+            assert!(text.contains("-mr.png"), "{file} embeds MR map");
+            assert!(text.contains("-normal.png"), "{file} embeds normal");
+            if !cfg!(feature = "textures") {
+                continue;
+            }
+            let mr = mesh
+                .metallic_roughness_texture
+                .as_ref()
+                .unwrap_or_else(|| panic!("{file} MR map decoded"));
+            assert!(mesh.normal_texture.is_some(), "{file} normal map");
+            assert!(mesh.texture.is_some(), "{file} albedo map");
+            let rough: Vec<f32> = mr
+                .rgba
+                .chunks_exact(4)
+                .map(|p| p[1] as f32 / 255.0)
+                .collect();
+            let mean = rough.iter().sum::<f32>() / rough.len() as f32;
+            let max = rough.iter().cloned().fold(0.0f32, f32::max);
+            // Dry value is the upper quartile (puddles/paint/
+            // oil legitimately drag the mean down).
+            let mut sorted = rough.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p75 = sorted[sorted.len() * 3 / 4];
+            let puddle = rough.iter().filter(|r| **r < 0.12).count();
+            assert!(
+                p75 > dry_lo,
+                "{file} dry p75 roughness {p75:.3} (mean {mean:.3})"
+            );
+            assert!(max > 0.78, "{file} dry max roughness {max:.3}");
+            assert!(
+                puddle > rough.len() / 100 && puddle < rough.len() / 3,
+                "{file} puddle mask {puddle}/{}",
+                rough.len()
+            );
+            // Metallic stays 0 on ground surfaces.
+            assert!(
+                mr.rgba.chunks_exact(4).all(|p| p[2] < 16),
+                "{file} non-metallic"
+            );
+        }
     }
 }

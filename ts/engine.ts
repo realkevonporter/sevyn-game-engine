@@ -1341,12 +1341,27 @@ export interface MeshInstance {
   /** Morph target weights (editor sliders / gameplay squash). */
   morph?: number[];
   castShadow?: boolean;
+  /** Previous-frame instance transform (velocity buffer /
+   * motion blur). Send for dynamic objects (cars); omit for
+   * static geometry — its velocity is then camera-motion
+   * only, which is correct. Missing prev rotations default
+   * to the current rotations in the daemon. */
+  prevPos?: [number, number, number];
+  prevRotY?: number;
+  prevRotX?: number;
+  prevRotZ?: number;
 }
 
 export interface Camera3d {
   eye: [number, number, number];
   target: [number, number, number];
   fov: number;
+  /** Previous-frame eye/target (velocity buffer). Send as a
+   * pair for motion blur; omit for a static camera. An object
+   * moving with the camera then stays sharp while the world
+   * smears, from per-object velocity alone. */
+  prevEye?: [number, number, number];
+  prevTarget?: [number, number, number];
 }
 
 /** Declarative 3D scene: camera + placed models (+ optional
@@ -1483,6 +1498,10 @@ export function frameJson(
       entry.anim = { clip: m.anim.clip, time: r3(m.anim.time), loop: m.anim.loop ?? true };
     if (m.morph && m.morph.length > 0) entry.morph = m.morph.map(r3);
     if (m.castShadow === false) entry.castShadow = false;
+    if (m.prevPos) entry.prevPos = m.prevPos.map(r3);
+    if (m.prevRotY !== undefined) entry.prevRotY = r3(m.prevRotY);
+    if (m.prevRotX !== undefined) entry.prevRotX = r3(m.prevRotX);
+    if (m.prevRotZ !== undefined) entry.prevRotZ = r3(m.prevRotZ);
     return entry;
   };
   if (meshes.length > 0 || staticScene || useStatic) {
@@ -1491,6 +1510,12 @@ export function frameJson(
       eye: camera.eye.map(r3),
       target: camera.target.map(r3),
       fov: r1(camera.fov),
+      ...(camera.prevEye && camera.prevTarget
+        ? {
+            prevEye: camera.prevEye.map(r3),
+            prevTarget: camera.prevTarget.map(r3),
+          }
+        : {}),
     };
     payload.meshes = meshes.map(meshEntry);
     if (staticScene) {
@@ -1679,6 +1704,10 @@ export interface PointLight {
   color?: [number, number, number];
   intensity?: number;
   range?: number;
+  /** Requested shadow. Honest limit: point cube shadows are
+   * not implemented yet — mark streetlights/headlights as
+   * spots for real shadow maps. */
+  shadow?: boolean;
 }
 
 export interface SpotLight {
@@ -1689,6 +1718,68 @@ export interface SpotLight {
   range?: number;
   inner?: number;
   outer?: number;
+  /** Cast a real perspective shadow map (re-aimed per frame).
+   * The first quality.spotShadowCount shadow spots in list
+   * order get maps — order nearest-first. */
+  shadow?: boolean;
+}
+
+/** Frame-graph quality (light.rs RenderQuality mirror).
+ * Tier picks the preset; explicit fields override it.
+ * SSAO is real at every tier (tier0 quarter-res);
+ * ssaoScale 0 / motionBlurSamples 0 / planarScale 0 /
+ * volumetricSteps 0 are the explicit off switches. */
+export interface RenderQuality {
+  /** 0 low, 1 default, 2 high. */
+  tier?: number;
+  ssaoScale?: number;
+  motionBlurSamples?: number;
+  planarScale?: number;
+  volumetricSteps?: number;
+  volumetricScale?: number;
+  shadowMapSize?: number;
+  spotShadowCount?: number;
+  spotShadowSize?: number;
+  /** Internal render resolution scale 0.5..1 (scene/post
+   * targets, composite upscales, HUD native). Tier presets
+   * keep 1 — adaptive quality lowers it under load. */
+  renderScale?: number;
+}
+
+/** Adaptive quality (adaptive.rs mirror): the sent quality
+ * is the CEILING. The renderer seeds effective quality from
+ * the adapter type (Cpu -> tier0 scales, Integrated ->
+ * tier1, Discrete -> ceiling) and walks it down/up against
+ * the frame-time EMA vs targetMs, in the order planar ->
+ * volumetric -> SSAO -> motion -> spot shadows -> render
+ * scale, never below tier0 floors, never disabling a
+ * feature. Enabled by default at a 33.3 ms (30 fps) target;
+ * disable for deterministic frames. STATUS exposes
+ * adaptive state + effectiveQuality. */
+export interface AdaptiveQuality {
+  enabled?: boolean;
+  targetMs?: number;
+}
+
+/** Tier presets, identical to RenderQuality::for_tier. */
+export function renderQualityForTier(tier: number): Required<RenderQuality> {
+  if (tier <= 0)
+    return {
+      tier: 0, ssaoScale: 0.25, motionBlurSamples: 8, planarScale: 0.5,
+      volumetricSteps: 16, volumetricScale: 0.5, shadowMapSize: 1024,
+      spotShadowCount: 1, spotShadowSize: 512, renderScale: 1,
+    };
+  if (tier >= 2)
+    return {
+      tier: 2, ssaoScale: 1, motionBlurSamples: 16, planarScale: 1,
+      volumetricSteps: 40, volumetricScale: 0.5, shadowMapSize: 2048,
+      spotShadowCount: 4, spotShadowSize: 1024, renderScale: 1,
+    };
+  return {
+    tier: 1, ssaoScale: 0.5, motionBlurSamples: 12, planarScale: 0.5,
+    volumetricSteps: 24, volumetricScale: 0.5, shadowMapSize: 2048,
+    spotShadowCount: 2, spotShadowSize: 1024, renderScale: 1,
+  };
 }
 
 export interface SceneLights {
@@ -1703,14 +1794,40 @@ export interface SceneLights {
   shadowCenter?: [number, number, number];
   shadowRadius?: number;
   exposure?: number;
-  /** Realism pass atmosphere (protocol.rs parse_lights). */
-  fog?: { color?: [number, number, number]; density?: number };
-  /** Wet-surface specular streak strength 0..1. */
+  /** Realism pass atmosphere (protocol.rs parse_lights).
+   * heightFalloff: fog density falls exp(-falloff * height
+   * above groundY), integrated along the view ray; 0 = flat. */
+  fog?: {
+    color?: [number, number, number];
+    density?: number;
+    heightFalloff?: number;
+  };
+  /** Wet-surface strength 0..1 (streaks + roughness lerp). */
   wetness?: number;
-  /** Bloom strength 0..1. */
+  /** HDR bloom strength 0..1 (bright-pass above ~1.0 linear). */
   bloom?: number;
   /** Scene time seconds (puddle shimmer phase). */
   time?: number;
+  /** HDR frame-graph quality tier/scales. Default tier 1. */
+  quality?: RenderQuality;
+  /** World Y of the ground plane (height fog / planar). */
+  groundY?: number;
+  /** Clearcoat lobe for paint-slot materials. */
+  clearcoat?: { amount?: number; roughness?: number };
+  /** Monotonic frame counter (temporal jitter phase). */
+  frameIndex?: number;
+  /** Motion-blur shutter: fraction of frame velocity
+   * integrated (default 0.5 = 180-degree shutter). */
+  motionBlurShutter?: number;
+  /** Planar reflection switch + frame-time EMA budget (ms)
+   * for auto-off. Still gated by wetness in the daemon. */
+  planar?: { enabled?: boolean; budgetMs?: number };
+  /** Volumetric raymarch strength 0..2 (0 = off). Still
+   * gated by fog density in the daemon. */
+  volumetric?: { strength?: number };
+  /** Adaptive quality ceiling walk (default enabled,
+   * 33.3 ms target). See AdaptiveQuality. */
+  adaptive?: AdaptiveQuality;
 }
 
 /** Runner daytime rig with the shadow cascade fitted around

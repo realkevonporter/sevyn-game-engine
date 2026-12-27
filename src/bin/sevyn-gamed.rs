@@ -269,16 +269,65 @@ impl Daemon {
                 std::process::id(),
                 self.present_label()
             ),
-            Some(Ok(r)) => format!(
-                "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"pid\":{},{}}}",
-                json_escape(&r.info.backend),
-                json_escape(&r.info.name),
-                json_escape(&r.info.device_type),
-                r.info.software,
-                self.frames,
-                std::process::id(),
-                self.present_label()
-            ),
+            Some(Ok(r)) => {
+                let stats = r.frame_stats();
+                let q = stats.effective_quality;
+                let adaptive = format!(
+                    "{{\"enabled\":{},\"targetMs\":{:.1},\"emaMs\":{},\"seedTier\":{},\"stepsDown\":{},\"stepsUp\":{},\"cooldownFrames\":{},\"lastStep\":{}}}",
+                    stats.adaptive_enabled,
+                    stats.adaptive_target_ms,
+                    stats
+                        .adaptive_ema_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".to_string()),
+                    stats
+                        .adaptive_seed_tier
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "null".to_string()),
+                    stats.adaptive_steps_down,
+                    stats.adaptive_steps_up,
+                    stats.adaptive_cooldown_frames,
+                    stats
+                        .adaptive_last_step
+                        .map(|v| format!("\"{v}\""))
+                        .unwrap_or_else(|| "null".to_string()),
+                );
+                let effective = format!(
+                    "{{\"tier\":{},\"ssaoScale\":{},\"motionBlurSamples\":{},\"planarScale\":{},\"volumetricSteps\":{},\"volumetricScale\":{},\"shadowMapSize\":{},\"spotShadowCount\":{},\"spotShadowSize\":{},\"renderScale\":{}}}",
+                    q.tier,
+                    q.ssao_scale,
+                    q.motion_blur_samples,
+                    q.planar_scale,
+                    q.volumetric_steps,
+                    q.volumetric_scale,
+                    q.shadow_map_size,
+                    q.spot_shadow_count,
+                    q.spot_shadow_size,
+                    q.render_scale,
+                );
+                format!(
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"pid\":{}, {}}}",
+                    json_escape(&r.info.backend),
+                    json_escape(&r.info.name),
+                    json_escape(&r.info.device_type),
+                    r.info.software,
+                    self.frames,
+                    stats.cpu_submit_ms_ema,
+                    stats.cpu_shadow_ms_ema,
+                    stats.cpu_scene_ms_ema,
+                    stats.cpu_post_ms_ema,
+                    stats.planar_auto_off,
+                    stats
+                        .planar_ema_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".to_string()),
+                    stats.planar_cooldown_frames,
+                    adaptive,
+                    effective,
+                    std::process::id(),
+                    self.present_label()
+                )
+            }
             Some(Err(e)) => format!(
                 "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"pid\":{},{}}}",
                 json_escape(e),
@@ -900,9 +949,27 @@ impl Daemon {
                     cast_shadow: req.cast_shadow,
                     paint: req.paint.unwrap_or([1.0, 1.0, 1.0]),
                     neon: req.neon.unwrap_or([0.0, 0.0, 0.0]),
+                    // Velocity buffer: previous instance
+                    // transform when the sender supplied prevPos
+                    // (rotations default to current, scale is
+                    // shared); None = static instance.
+                    prev_transform: req.prev_pos.map(|prev_pos| {
+                        mat_instance_scale3(
+                            prev_pos,
+                            req.prev_rot_y.unwrap_or(req.rot_y),
+                            req.prev_rot_x.unwrap_or(req.rot_x),
+                            req.prev_rot_z.unwrap_or(req.rot_z),
+                            req.scale3.unwrap_or([req.scale, req.scale, req.scale]),
+                        )
+                    }),
                 })
                 .collect();
-            let lights = frame.lights.clone().unwrap_or_default();
+            let mut lights = frame.lights.clone().unwrap_or_default();
+            if lights.frame_index == 0 {
+                // Temporal jitter phase for volumetrics/SSAO
+                // when the sender does not count frames.
+                lights.frame_index = self.frames;
+            }
             self.pump_net();
             // Direct swapchain when PRESENT is active: render
             // into the surface texture and present (vsync via
@@ -1181,6 +1248,7 @@ fn selftest() -> i32 {
                 cast_shadow: true,
                 paint: [1.0, 1.0, 1.0],
                 neon: [0.0, 0.0, 0.0],
+                prev_transform: None,
             }];
             match renderer.render_frame(
                 &quads,

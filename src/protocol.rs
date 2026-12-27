@@ -256,6 +256,14 @@ pub struct MeshInstanceReq {
     pub anim: Option<AnimReq>,
     pub morph: Vec<f32>,
     pub cast_shadow: bool,
+    /// Previous-frame instance transform (velocity buffer,
+    /// slice B): prevPos + optional prevRotY/X/Z (missing
+    /// rotations default to current in the daemon). None =
+    /// static instance (camera-motion velocity only).
+    pub prev_pos: Option<[f32; 3]>,
+    pub prev_rot_y: Option<f32>,
+    pub prev_rot_x: Option<f32>,
+    pub prev_rot_z: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -316,12 +324,31 @@ pub fn parse_frame(
         if !(10.0..=140.0).contains(&fov) {
             return Err(format!("camera3d.fov {fov} out of range"));
         }
+        // Previous-frame camera (velocity buffer, slice B):
+        // prevEye and prevTarget come as a pair; one without
+        // the other is a sender bug, rejected loudly.
+        let prev_eye = match cam.get("prevEye") {
+            Some(v) => Some(v.as_f32s::<3>().ok_or("camera3d.prevEye must be [x,y,z]")?),
+            None => None,
+        };
+        let prev_target = match cam.get("prevTarget") {
+            Some(v) => Some(
+                v.as_f32s::<3>()
+                    .ok_or("camera3d.prevTarget must be [x,y,z]")?,
+            ),
+            None => None,
+        };
+        if prev_eye.is_some() != prev_target.is_some() {
+            return Err("camera3d.prevEye/prevTarget must be sent as a pair".into());
+        }
         frame.camera = Some(Camera3d {
             eye,
             target,
             fov_degrees: fov,
             near: 0.1,
             far: 400.0,
+            prev_eye,
+            prev_target,
         });
     }
     if let Some(meshes) = root.get("meshes") {
@@ -426,6 +453,16 @@ fn parse_mesh_array(meshes: &crate::json::Json) -> Result<Vec<MeshInstanceReq>, 
                 .get("castShadow")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            prev_pos: match m.get("prevPos") {
+                Some(v) => Some(
+                    v.as_f32s::<3>()
+                        .ok_or_else(|| format!("meshes[{i}].prevPos must be [x,y,z]"))?,
+                ),
+                None => None,
+            },
+            prev_rot_y: m.get("prevRotY").and_then(|v| v.as_f64()).map(|f| f as f32),
+            prev_rot_x: m.get("prevRotX").and_then(|v| v.as_f64()).map(|f| f as f32),
+            prev_rot_z: m.get("prevRotZ").and_then(|v| v.as_f64()).map(|f| f as f32),
         });
     }
     Ok(out)
@@ -500,11 +537,31 @@ mod frame_tests {
 //             "shadowCenter":[x,y,z],"shadowRadius":26,"exposure":1,
 //             "fog":{"color":[r,g,b],"density":0.006},"wetness":0.9,
 //             "bloom":0.55,"time":12.3}
+// HDR pipeline (v0.10.0 slice A, all optional):
+//   lights.quality{"tier":1,"ssaoScale":0.5,"motionBlurSamples":12,
+//     "planarScale":0.5,"volumetricSteps":24,"volumetricScale":0.5,
+//     "shadowMapSize":2048,"spotShadowCount":2,"spotShadowSize":1024}
+//     (tier picks the preset, explicit fields override it)
+//   lights.groundY, lights.fog.heightFalloff,
+//   lights.clearcoat{"amount":1,"roughness":0.07},
+//   lights.frameIndex, spots[].shadow / points[].shadow bool.
+//   lights.adaptive{"enabled":true,"targetMs":33.3} +
+//   lights.quality.renderScale 0.5..1 (adaptive quality:
+//   sender quality is the ceiling, renderer seeds from the
+//   adapter and walks effective quality vs frame-time EMA;
+//   enabled by default, disable for deterministic frames),
+//   lights.motionBlurShutter (slice B, default 0.5),
+//   lights.planar{"enabled":true,"budgetMs":33.3} and
+//   lights.volumetric{"strength":1} (slice C).
+//   camera3d.prevEye/prevTarget pair + meshes[].prevPos /
+//   prevRotY/prevRotX/prevRotZ (slice B velocity buffer).
+//   Quality explicit-off: ssaoScale 0 / motionBlurSamples 0 /
+//   planarScale 0 / volumetricSteps 0 disable that pass.
 //   meshes[i] may add "anim":{"clip":"run","time":1.25,"loop":true},
 //   "morph":[0.5], "castShadow":false.
 // No "lights" = the default Runner daytime rig (sun+shadows).
 
-use crate::light::{DirectionalLight, PointLight, SceneLights, SpotLight};
+use crate::light::{DirectionalLight, PointLight, RenderQuality, SceneLights, SpotLight};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimReq {
@@ -564,6 +621,7 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
                     .unwrap_or([1.0; 3]),
                 intensity: p.get("intensity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 range: p.get("range").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                cast_shadow: p.get("shadow").and_then(|v| v.as_bool()).unwrap_or(false),
             })
             .collect();
     }
@@ -590,6 +648,7 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
                 range: p.get("range").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                 inner_cone_degrees: p.get("inner").and_then(|v| v.as_f64()).unwrap_or(15.0) as f32,
                 outer_cone_degrees: p.get("outer").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32,
+                cast_shadow: p.get("shadow").and_then(|v| v.as_bool()).unwrap_or(false),
             })
             .collect();
     }
@@ -609,6 +668,81 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
         }
         if let Some(d) = fog.get("density").and_then(|v| v.as_f64()) {
             lights.fog_density = (d as f32).clamp(0.0, 0.05);
+        }
+        if let Some(h) = fog.get("heightFalloff").and_then(|v| v.as_f64()) {
+            lights.fog_height_falloff = (h as f32).clamp(0.0, 2.0);
+        }
+    }
+    // HDR pipeline (v0.10.0 slice A, all optional, clamped).
+    if let Some(q) = l.get("quality") {
+        let tier = q.get("tier").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let mut quality = RenderQuality::for_tier(tier.clamp(0.0, 2.0) as u8);
+        if let Some(v) = q.get("ssaoScale").and_then(|v| v.as_f64()) {
+            quality.ssao_scale = v as f32;
+        }
+        if let Some(v) = q.get("motionBlurSamples").and_then(|v| v.as_f64()) {
+            quality.motion_blur_samples = v.clamp(0.0, 64.0) as u32;
+        }
+        if let Some(v) = q.get("planarScale").and_then(|v| v.as_f64()) {
+            quality.planar_scale = v as f32;
+        }
+        if let Some(v) = q.get("volumetricSteps").and_then(|v| v.as_f64()) {
+            quality.volumetric_steps = v.clamp(0.0, 128.0) as u32;
+        }
+        if let Some(v) = q.get("volumetricScale").and_then(|v| v.as_f64()) {
+            quality.volumetric_scale = v as f32;
+        }
+        if let Some(v) = q.get("shadowMapSize").and_then(|v| v.as_f64()) {
+            quality.shadow_map_size = v.clamp(0.0, 8192.0) as u32;
+        }
+        if let Some(v) = q.get("spotShadowCount").and_then(|v| v.as_f64()) {
+            quality.spot_shadow_count = v.clamp(0.0, 16.0) as u32;
+        }
+        if let Some(v) = q.get("spotShadowSize").and_then(|v| v.as_f64()) {
+            quality.spot_shadow_size = v.clamp(0.0, 4096.0) as u32;
+        }
+        if let Some(v) = q.get("renderScale").and_then(|v| v.as_f64()) {
+            quality.render_scale = v as f32;
+        }
+        lights.quality = quality.clamped();
+    }
+    if let Some(y) = l.get("groundY").and_then(|v| v.as_f64()) {
+        lights.ground_y = (y as f32).clamp(-100.0, 100.0);
+    }
+    if let Some(cc) = l.get("clearcoat") {
+        if let Some(a) = cc.get("amount").and_then(|v| v.as_f64()) {
+            lights.clearcoat = (a as f32).clamp(0.0, 2.0);
+        }
+        if let Some(r) = cc.get("roughness").and_then(|v| v.as_f64()) {
+            lights.clearcoat_roughness = (r as f32).clamp(0.01, 1.0);
+        }
+    }
+    if let Some(fi) = l.get("frameIndex").and_then(|v| v.as_f64()) {
+        lights.frame_index = fi.max(0.0) as u64;
+    }
+    if let Some(v) = l.get("motionBlurShutter").and_then(|v| v.as_f64()) {
+        lights.motion_blur_shutter = (v as f32).clamp(0.0, 2.0);
+    }
+    if let Some(pl) = l.get("planar") {
+        if let Some(e) = pl.get("enabled").and_then(|v| v.as_bool()) {
+            lights.planar_enabled = e;
+        }
+        if let Some(b) = pl.get("budgetMs").and_then(|v| v.as_f64()) {
+            lights.planar_budget_ms = (b as f32).clamp(4.0, 250.0);
+        }
+    }
+    if let Some(ad) = l.get("adaptive") {
+        if let Some(e) = ad.get("enabled").and_then(|v| v.as_bool()) {
+            lights.adaptive.enabled = e;
+        }
+        if let Some(t) = ad.get("targetMs").and_then(|v| v.as_f64()) {
+            lights.adaptive.target_ms = t as f32;
+        }
+        lights.adaptive = lights.adaptive.clamped();
+    }
+    if let Some(vo) = l.get("volumetric") {
+        if let Some(st) = vo.get("strength").and_then(|v| v.as_f64()) {
+            lights.volumetric_strength = (st as f32).clamp(0.0, 2.0);
         }
     }
     if let Some(w) = l.get("wetness").and_then(|v| v.as_f64()) {
@@ -659,6 +793,61 @@ mod lights_tests {
         let legacy = parse_frame(r##"{"w":10,"h":10,"quads":[]}"##, &mut intern).unwrap();
         assert!(legacy.lights.is_none());
     }
+
+    #[test]
+    fn parses_hdr_quality_clearcoat_shadow_flags() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,9],"target":[0,1,-12],"fov":62},
+                "lights":{"quality":{"tier":2,"spotShadowCount":3,
+                                     "volumetricSteps":999,"ssaoScale":7},
+                          "groundY":0.5,
+                          "fog":{"density":0.006,"heightFalloff":0.22},
+                          "clearcoat":{"amount":0.8,"roughness":0.12},
+                          "frameIndex":1234,
+                          "points":[{"pos":[1,2,3],"shadow":true}],
+                          "spots":[{"pos":[0,6,0],"dir":[0,-1,0],"shadow":true},
+                                   {"pos":[4,6,0],"dir":[0,-1,0]}]},
+                "meshes":[]}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let lights = frame.lights.expect("lights parsed");
+        // Tier 2 preset, explicit fields override, wild values clamp.
+        assert_eq!(lights.quality.tier, 2);
+        assert_eq!(lights.quality.shadow_map_size, 2048);
+        assert_eq!(lights.quality.spot_shadow_count, 3);
+        assert_eq!(lights.quality.volumetric_steps, 64, "clamped");
+        assert_eq!(lights.quality.ssao_scale, 1.0, "clamped");
+        assert_eq!(lights.ground_y, 0.5);
+        assert!((lights.fog_height_falloff - 0.22).abs() < 1e-6);
+        assert!((lights.clearcoat - 0.8).abs() < 1e-6);
+        assert!((lights.clearcoat_roughness - 0.12).abs() < 1e-6);
+        assert_eq!(lights.frame_index, 1234);
+        assert!(lights.points[0].cast_shadow);
+        assert!(lights.spots[0].cast_shadow);
+        assert!(!lights.spots[1].cast_shadow, "shadow defaults off");
+        // Tier-only quality = the preset; absent quality = tier 1.
+        let tier0 = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],"lights":{"quality":{"tier":0}}}"##,
+            &mut intern,
+        )
+        .unwrap()
+        .lights
+        .unwrap();
+        assert_eq!(tier0.quality, crate::light::RenderQuality::for_tier(0));
+        let plain = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],"lights":{"wetness":0.5}}"##,
+            &mut intern,
+        )
+        .unwrap()
+        .lights
+        .unwrap();
+        assert_eq!(plain.quality.tier, 1);
+        assert_eq!(plain.clearcoat, 1.0, "paint lobe default preserved");
+        assert_eq!(plain.fog_height_falloff, 0.0, "flat fog default");
+    }
 }
 
 #[cfg(test)]
@@ -707,5 +896,181 @@ mod underground_tests {
             &mut intern,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod prev_tests {
+    use super::*;
+
+    #[test]
+    fn parses_prev_transform_camera_and_quality() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,9],"target":[0,1,0],"fov":62,
+                            "prevEye":[0,5,10],"prevTarget":[0,1,1]},
+                "lights":{"quality":{"tier":0},"motionBlurShutter":0.75},
+                "meshes":[{"model":"/x/car.glb","pos":[1,0,-4],"rotY":1.2,
+                           "prevPos":[0.8,0,-3.4],"prevRotY":1.1},
+                          {"model":"/x/building.glb","pos":[5,0,-20]}]}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let cam = frame.camera.unwrap();
+        assert_eq!(cam.prev_eye, Some([0.0, 5.0, 10.0]));
+        assert_eq!(cam.prev_target, Some([0.0, 1.0, 1.0]));
+        assert!(cam.has_prev());
+        let car = &frame.meshes[0];
+        assert_eq!(car.prev_pos, Some([0.8, 0.0, -3.4]));
+        assert_eq!(car.prev_rot_y, Some(1.1));
+        assert_eq!(car.prev_rot_x, None);
+        // Static instance: no prev fields at all.
+        assert_eq!(frame.meshes[1].prev_pos, None);
+        assert_eq!(frame.meshes[1].prev_rot_y, None);
+        let lights = frame.lights.unwrap();
+        assert_eq!(lights.quality.tier, 0);
+        assert_eq!(lights.quality.ssao_scale, 0.25);
+        assert_eq!(lights.quality.motion_blur_samples, 8);
+        assert_eq!(lights.motion_blur_shutter, 0.75);
+    }
+
+    #[test]
+    fn quality_overrides_and_explicit_off() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],
+                "lights":{"quality":{"tier":2,"ssaoScale":0,"motionBlurSamples":0,
+                                     "planarScale":0.5,"volumetricSteps":24,
+                                     "shadowMapSize":2048,"spotShadowCount":2}}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let q = frame.lights.unwrap().quality;
+        assert_eq!(q.tier, 2);
+        assert!(!q.ssao_enabled(), "explicit ssaoScale 0 disables");
+        assert!(!q.motion_blur_enabled(), "explicit samples 0 disables");
+        assert_eq!(q.planar_scale, 0.5);
+        assert_eq!(q.volumetric_steps, 24);
+        assert_eq!(q.shadow_map_size, 2048);
+        assert_eq!(q.spot_shadow_count, 2);
+        // No quality object: default tier 1, effects on.
+        let frame =
+            parse_frame(r##"{"w":10,"h":10,"quads":[],"lights":{}}"##, &mut intern).unwrap();
+        let lights = frame.lights.unwrap();
+        assert_eq!(lights.quality.tier, 1);
+        assert!(lights.quality.ssao_enabled());
+        assert_eq!(lights.motion_blur_shutter, 0.5);
+    }
+
+    #[test]
+    fn prev_pair_and_shape_rejected() {
+        let mut intern = HashMap::new();
+        // prevEye without prevTarget.
+        assert!(parse_frame(
+            r##"{"w":10,"h":10,"quads":[],
+                 "camera3d":{"eye":[0,0,5],"target":[0,0,0],"prevEye":[0,0,6]}}"##,
+            &mut intern,
+        )
+        .is_err());
+        // Malformed prevPos.
+        assert!(parse_frame(
+            r##"{"w":10,"h":10,"quads":[],
+                 "camera3d":{"eye":[0,0,5],"target":[0,0,0]},
+                 "meshes":[{"model":"/x.glb","pos":[0,0,0],"prevPos":[0,0]}]}"##,
+            &mut intern,
+        )
+        .is_err());
+        // Legacy payload: prev fields inert.
+        let legacy = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],
+                 "camera3d":{"eye":[0,0,5],"target":[0,0,0]},
+                 "meshes":[{"model":"/x.glb","pos":[0,0,0]}]}"##,
+            &mut intern,
+        )
+        .unwrap();
+        assert_eq!(legacy.camera.unwrap().prev_eye, None);
+        assert_eq!(legacy.meshes[0].prev_pos, None);
+    }
+}
+
+#[cfg(test)]
+mod realism12_tests {
+    use super::*;
+
+    #[test]
+    fn parses_quality_planar_volumetric_fields() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,9],"target":[0,1,0],"fov":62},
+                "lights":{"quality":{"tier":2,"volumetricSteps":32},
+                          "groundY":0.25,"frameIndex":77,
+                          "fog":{"density":0.008,"heightFalloff":0.2},
+                          "clearcoat":{"amount":0.7,"roughness":0.05},
+                          "planar":{"enabled":false,"budgetMs":20},
+                          "volumetric":{"strength":1.4},
+                          "spots":[{"pos":[0,6,0],"dir":[0,-1,0],"shadow":true}],
+                          "points":[{"pos":[1,2,3],"shadow":true}]}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let lights = frame.lights.expect("lights parsed");
+        assert_eq!(lights.quality.tier, 2);
+        assert_eq!(lights.quality.planar_scale, 1.0, "tier preset");
+        assert_eq!(lights.quality.volumetric_steps, 32, "override wins");
+        assert_eq!(lights.ground_y, 0.25);
+        assert_eq!(lights.frame_index, 77);
+        assert!((lights.fog_height_falloff - 0.2).abs() < 1e-6);
+        assert!((lights.clearcoat - 0.7).abs() < 1e-6);
+        assert!(!lights.planar_enabled);
+        assert_eq!(lights.planar_budget_ms, 20.0);
+        assert!((lights.volumetric_strength - 1.4).abs() < 1e-6);
+        assert!(lights.spots[0].cast_shadow);
+        assert!(lights.points[0].cast_shadow);
+        // Adaptive defaults on; render scale native.
+        assert!(lights.adaptive.enabled);
+        assert_eq!(lights.adaptive.target_ms, 33.3);
+        assert_eq!(lights.quality.render_scale, 1.0);
+        // Absent fields: tier-1 defaults, planar on.
+        let legacy = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],"camera3d":{"eye":[0,0,5],"target":[0,0,0]},
+                 "lights":{"wetness":0.9}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let lights = legacy.lights.unwrap();
+        assert_eq!(lights.quality.tier, 1);
+        assert!(lights.planar_enabled);
+        assert_eq!(lights.volumetric_strength, 1.0);
+    }
+
+    #[test]
+    fn parses_adaptive_and_render_scale() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,9],"target":[0,1,0],"fov":62},
+                "lights":{"quality":{"tier":2,"renderScale":0.7},
+                          "adaptive":{"enabled":true,"targetMs":16.7}}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let lights = frame.lights.expect("lights parsed");
+        assert_eq!(lights.quality.render_scale, 0.7);
+        assert!(lights.adaptive.enabled);
+        assert!((lights.adaptive.target_ms - 16.7).abs() < 1e-6);
+        // Wild values clamp; explicit disable parses.
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "lights":{"quality":{"tier":1,"renderScale":0.05},
+                          "adaptive":{"enabled":false,"targetMs":9999}}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let lights = frame.lights.expect("lights parsed");
+        assert_eq!(lights.quality.render_scale, 0.5, "floor clamp");
+        assert!(!lights.adaptive.enabled);
+        assert_eq!(lights.adaptive.target_ms, 250.0, "target clamp");
     }
 }

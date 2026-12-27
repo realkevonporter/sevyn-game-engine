@@ -14,8 +14,60 @@
 //! metallic-roughness PBR (GGX, normal maps via derivative TBN,
 //! emissive, alpha MASK/BLEND), directional shadow map with
 //! PCF, point/spot lights with inverse-square attenuation,
-//! hemisphere ambient, ACES tone mapping. One shadow cascade
-//! fitted by the caller (SceneLights.shadow_center/radius).
+//! hemisphere ambient. One shadow cascade fitted by the
+//! caller (SceneLights.shadow_center/radius).
+//!
+//! HDR frame graph (v0.10.0, all-12 realism A+B+C integrated;
+//! SPEC.md in the work dir is the contract):
+//!   1. Shadow maps: directional (quality-sized, wide PCF) +
+//!      spot shadow array (cast_shadow spots, re-aimed/frame).
+//!   2. Planar reflection (slice C): mirrored camera, Lengyel
+//!      oblique clip, scene re-rendered linear HDR at
+//!      quality.planar_scale + mip chain; fs_mesh samples it
+//!      (group 1 binding 4, strength in lights.misc.w) for
+//!      up-facing wet surfaces. Frame-time EMA auto-off.
+//!   3. Main scene -> Rgba16Float HDR (linear, fs_mesh does NO
+//!      tonemap), sampled Depth32Float, normal Rgba16Float
+//!      (world normal + effective roughness), velocity
+//!      Rg16Float (NDC delta current-prev, per-object prev MVP
+//!      + prev camera; slice B), linear-depth R16Float
+//!      (Euclidean view distance in metres, sky = 30000; ONE
+//!      attachment shared by SSAO/motion blur and volumetrics
+//!      -- sampled Depth32Float textureLoad does not translate
+//!      to GLSL on the GL backend). Height fog, clearcoat,
+//!      wetness-roughness, planar sample and HDR emissive all
+//!      resolve in fs_mesh, pre-tonemap.
+//!   4. SSAO (slice B, postfx.rs): 32-tap hemisphere, bilateral
+//!      blur, plain multiply into HDR (labeled: no ambient-
+//!      only weighting). HDR ping-pong from here on.
+//!   5. Volumetrics (slice C, reflection_volumetric.rs):
+//!      height-fog raymarch, HG phase, directional-shadowed,
+//!      depth-aware, bilateral upsample, composited linear
+//!      HDR (tonemap_inscatter = false).
+//!   6. Motion blur (slice B): velocity tile-max + gather.
+//!   7. Bloom: soft-knee bright-pass at ~1.0 linear HDR,
+//!      down/up chain (>=4 levels), additive pre-tonemap.
+//!   8. Composite LAST: exposure -> ACES -> vignette ->
+//!      piecewise sRGB encode (skipped when the target format
+//!      is sRGB; hardware encodes). Painter-order quads after
+//!      the last mesh draw (HUD) render after composite,
+//!      crisp; earlier quads ride the HDR scene (MRT: zero
+//!      normal/velocity, sky linear depth) with their authored
+//!      colours preserved through composite (inverse-ACES
+//!      write). Quad-only frames keep the legacy direct path
+//!      byte-identical.
+//!
+//! Adaptive quality (adaptive.rs): sender quality is the
+//! ceiling; effective quality seeds from the adapter type
+//! (Cpu tier0 scales / Integrated tier1 / Discrete ceiling)
+//! and walks down/up against the frame-time EMA vs the
+//! sender target (default 33.3 ms). Step order: planar ->
+//! volumetric -> SSAO -> motion -> spot shadows -> render
+//! scale (scene/post targets at output*render_scale,
+//! composite bilinear-upscales, HUD native). Never below
+//! tier0 floors, never disables a feature (planar auto-off
+//! remains the only adaptive off). STATUS/FrameStats expose
+//! effective quality + adaptive state.
 //!
 //! Presentation: SHM readback (render_frame -> RGBA bytes for
 //! sevyn-gamed's /sevyn-game-<id> segment) or direct swapchain
@@ -26,14 +78,41 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::adaptive::{AdapterClass, AdaptiveQuality, AdaptiveState};
 use crate::instance::{instances_from_draw_list, parse_hex_color, InstanceQuad, SKY_HEX};
-use crate::light::{SceneLights, MAX_POINT_SPOT};
-use crate::mesh::{mat_mul, AlphaMode, Camera3d, DrawMesh, Mat4, Model};
+use crate::light::{
+    inverse_aces, spot_shadow_view_proj, srgb_to_linear, SceneLights, MAX_POINT_SPOT,
+    MAX_SPOT_SHADOWS,
+};
+use crate::mesh::{mat_identity, mat_mul, AlphaMode, Camera3d, DrawMesh, Mat4, Model};
+use crate::reflection_volumetric::{
+    mirrored_camera, planar_view_proj, PlanarAutoOff, PlanarState, ReflectionVolumetric,
+    VolumetricFrame,
+};
 use crate::render::Quad;
 
 const SHADER: &str = r#"
-struct Viewport { size: vec2<f32>, _pad: vec2<f32> };
+// size px; mode: 0 = direct to final target (authored sRGB
+// values out, or linear when output_srgb = 1 and hardware
+// encodes), 1 = into the HDR scene target (inverse-ACES of
+// the linear colour / exposure, so composite returns the
+// authored colour unchanged).
+struct Viewport { size: vec2<f32>, mode: f32, exposure: f32, output_srgb: f32, _pad: f32 };
 @group(0) @binding(0) var<uniform> viewport: Viewport;
+
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+  let lo = c / 12.92;
+  let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+  return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+fn inverse_aces(y: vec3<f32>) -> vec3<f32> {
+  let yy = clamp(y, vec3<f32>(0.0), vec3<f32>(0.995));
+  let a = 2.43 * yy - 2.51;
+  let b = 0.59 * yy - 0.03;
+  let c = 0.14 * yy;
+  let disc = sqrt(max(b * b - 4.0 * a * c, vec3<f32>(0.0)));
+  return (-b - disc) / (2.0 * a);
+}
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -93,8 +172,7 @@ fn grain(p: vec2<f32>) -> f32 {
   );
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main_color(in: VsOut) -> vec4<f32> {
   let r = min(in.radius, min(in.half_size.x, in.half_size.y));
   let q = abs(in.local) - (in.half_size - vec2<f32>(r, r));
   let d = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -183,7 +261,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     alpha *= clamp(1.1 - length(c), 0.0, 1.0);
     light = 1.0;
   }
-  return vec4<f32>(rgb * light, alpha * coverage);
+  let authored = clamp(rgb * light, vec3<f32>(0.0), vec3<f32>(1.0));
+  if (viewport.mode > 0.5) {
+    // HDR scene target: pre-compensate exposure+ACES so the
+    // composite pass returns the authored colour. Quad
+    // highlights stay below the bloom threshold (honest
+    // limit: only mesh emissive/lights bloom now).
+    let linear = srgb_decode(authored);
+    return vec4<f32>(inverse_aces(linear) / max(viewport.exposure, 0.001),
+                     alpha * coverage);
+  }
+  if (viewport.output_srgb > 0.5) {
+    // sRGB target: hardware encodes; output linear.
+    return vec4<f32>(srgb_decode(authored), alpha * coverage);
+  }
+  return vec4<f32>(authored, alpha * coverage);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return fs_main_color(in);
+}
+
+// HDR-scene quad MRT: painter-interleaved quads write zero
+// normal/velocity and sky linear depth so SSAO never occludes
+// them, motion blur never smears them, and volumetrics march
+// to the far plane over them (slice B).
+struct QuadMrtOut {
+  @location(0) color: vec4<f32>,
+  @location(1) normal: vec4<f32>,
+  @location(2) velocity: vec2<f32>,
+  @location(3) linear_depth: f32,
+};
+@fragment
+fn fs_main_mrt(in: VsOut) -> QuadMrtOut {
+  var out: QuadMrtOut;
+  out.color = fs_main_color(in);
+  out.normal = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  out.velocity = vec2<f32>(0.0, 0.0);
+  out.linear_depth = 30000.0;
+  return out;
 }
 "#;
 
@@ -205,6 +322,14 @@ pub struct MeshDraw<'a> {
     pub model: &'a Model,
     pub cache_key: u64,
     pub transform: Mat4,
+    /// Previous-frame world transform (velocity buffer, slice
+    /// B). None = static object: prev transform is the current
+    /// one, so velocity is camera-motion-only (correct for
+    /// buildings/road). Dynamic objects (cars) pass last
+    /// frame's transform; an object moving WITH the camera
+    /// then has ~zero screen velocity and stays sharp under
+    /// motion blur while the world smears -- no mask hack.
+    pub prev_transform: Option<Mat4>,
     pub wireframe: bool,
     pub tint: [f32; 4],
     /// Painter depth for interleaving with draw-list quads
@@ -216,6 +341,29 @@ pub struct MeshDraw<'a> {
     /// neon is the emissive on "neon" materials.
     pub paint: [f32; 3],
     pub neon: [f32; 3],
+}
+
+impl<'a> MeshDraw<'a> {
+    /// Draw with production defaults (static, untinted, casts
+    /// shadow); set fields after construction as needed.
+    pub fn new(model: &'a Model, transform: Mat4) -> Self {
+        MeshDraw {
+            model,
+            cache_key: 0,
+            transform,
+            prev_transform: None,
+            wireframe: false,
+            tint: [1.0; 4],
+            sort_z: 0.0,
+            cast_shadow: true,
+            paint: [1.0; 3],
+            neon: [0.0; 3],
+        }
+    }
+    pub fn with_prev_transform(mut self, prev: Mat4) -> Self {
+        self.prev_transform = Some(prev);
+        self
+    }
 }
 
 struct GpuSubMesh {
@@ -243,15 +391,69 @@ struct GpuModel {
     submeshes: Vec<GpuSubMesh>,
 }
 
-/// Pipelines for one colour-target format (SHM readback is
-/// Rgba8Unorm; a swapchain may be Bgra8Unorm/Srgb).
+/// Frame-time stats (EMA, alpha 0.1): CPU encode/submit time
+/// per pass group, measured around command encoding in
+/// render_ops. GPU timestamp queries are not wired yet
+/// (gpu_ms_ema stays None — the field is the hook; GL/llvmpipe
+/// timestamp support is spotty and readback would stall the
+/// SHM path). planar_auto_off is slice C's flag: it sets it
+/// when its frame-time budget trips; STATUS reports both.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStats {
+    pub frames: u64,
+    /// Whole render_ops CPU time (prepare + encode + submit;
+    /// excludes readback wait on the SHM path).
+    pub cpu_submit_ms_ema: f32,
+    pub cpu_shadow_ms_ema: f32,
+    pub cpu_scene_ms_ema: f32,
+    pub cpu_post_ms_ema: f32,
+    pub gpu_ms_ema: Option<f32>,
+    pub planar_auto_off: bool,
+    /// Planar auto-off frame-time EMA (ms, incl. readback
+    /// wait on the SHM path); None before the first frame.
+    pub planar_ema_ms: Option<f32>,
+    pub planar_cooldown_frames: u32,
+    /// Adaptive quality state (adaptive.rs): effective
+    /// quality actually rendered, sender ceiling, EMA vs
+    /// target, seed tier from the adapter type, step counts.
+    pub adaptive_enabled: bool,
+    pub adaptive_target_ms: f32,
+    pub adaptive_ema_ms: Option<f32>,
+    pub adaptive_seed_tier: Option<u8>,
+    pub effective_quality: crate::light::RenderQuality,
+    pub ceiling_quality: crate::light::RenderQuality,
+    pub adaptive_steps_down: u64,
+    pub adaptive_steps_up: u64,
+    pub adaptive_cooldown_frames: u32,
+    pub adaptive_last_step: Option<&'static str>,
+}
+
+impl FrameStats {
+    fn ema(slot: &mut f32, sample_ms: f32, first: bool) {
+        if first {
+            *slot = sample_ms;
+        } else {
+            *slot += (sample_ms - *slot) * 0.1;
+        }
+    }
+}
+
+/// Pipelines for one final colour-target format (SHM readback
+/// is Rgba8Unorm; a swapchain may be Bgra8Unorm/Srgb). The
+/// HDR-scene pipelines (quad_hdr, mesh MRT, bloom chain) have
+/// fixed Rgba16Float targets and ride along per format entry.
 struct Pipelines {
+    /// Quads direct to the final target (quad-only frames +
+    /// HUD suffix after composite).
     quad: wgpu::RenderPipeline,
+    /// Quads into the HDR scene target (painter interleave).
+    quad_hdr: wgpu::RenderPipeline,
     mesh: wgpu::RenderPipeline,
     mesh_double: wgpu::RenderPipeline,
     wire: wgpu::RenderPipeline,
     post_bright: wgpu::RenderPipeline,
-    post_blur: wgpu::RenderPipeline,
+    post_down: wgpu::RenderPipeline,
+    post_up: wgpu::RenderPipeline,
     post_composite: wgpu::RenderPipeline,
 }
 
@@ -263,6 +465,11 @@ pub struct WgpuRenderer {
     shadow_shader: wgpu::ShaderModule,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    // HDR-scene quad viewport (mode 1). Separate buffer+bind
+    // group because queue.write_buffer cannot interleave with
+    // passes inside one command buffer.
+    uniform_hdr: wgpu::Buffer,
+    bind_group_hdr: wgpu::BindGroup,
     quad_bind_layout: wgpu::BindGroupLayout,
     mesh_bind_layout: wgpu::BindGroupLayout,
     lights_bind_layout: wgpu::BindGroupLayout,
@@ -278,6 +485,18 @@ pub struct WgpuRenderer {
     black_texture: wgpu::TextureView,
     pipelines: Mutex<HashMap<wgpu::TextureFormat, Arc<Pipelines>>>,
     gpu_models: Mutex<HashMap<u64, Arc<GpuModel>>>,
+    stats: Mutex<FrameStats>,
+    /// SSAO + tile-max motion blur (slice B, src/postfx.rs).
+    postfx: crate::postfx::PostFx,
+    /// Planar reflection + volumetrics (slice C).
+    rv: ReflectionVolumetric,
+    planar_auto: Mutex<PlanarAutoOff>,
+    /// Adaptive quality controller (adaptive.rs), seeded
+    /// from the adapter type at construction.
+    adaptive: Mutex<AdaptiveQuality>,
+    /// 1x1 black HDR texture bound as the planar target when
+    /// the pass is off (shader gates on lights.misc.w).
+    black_hdr_texture: wgpu::TextureView,
     pub info: AdapterInfo,
     /// The adapter the device came from (surface capability
     /// checks for direct present).
@@ -285,6 +504,14 @@ pub struct WgpuRenderer {
 }
 
 const MESH_SHADER: &str = r#"
+// HDR mesh shading (v0.10.0, A+B+C): fs_mesh writes linear
+// HDR colour (NO tonemap/exposure/encode -- composite owns
+// those, last), world normal + effective roughness, NDC
+// velocity (prev-MVP delta, slice B) and Euclidean linear
+// view depth (shared SSAO/motion/volumetric input). Height
+// fog, clearcoat, wetness roughness, spot shadows and the
+// planar reflection sample (slice C) resolve here,
+// pre-tonemap.
 struct DrawUniforms {
   mvp: mat4x4<f32>,
   model: mat4x4<f32>,
@@ -294,12 +521,15 @@ struct DrawUniforms {
   material: vec4<f32>,
   // xyz emissive, w alpha_mode (0 opaque, 1 mask, 2 blend)
   emissive: vec4<f32>,
-  // x wireframe, y output_is_srgb_target, z shadow_bias, w unused
+  // x wireframe, y/z/w unused (encode moved to composite)
   flags: vec4<f32>,
   // rgb instance paint colour, w slot (0 none, 1 paint, 2 neon)
   paint: vec4<f32>,
   // rgb instance neon colour
   neon: vec4<f32>,
+  // Previous-frame MVP (prev view-proj * prev model) for the
+  // velocity attachment (slice B). Equals mvp when static.
+  prev_mvp: mat4x4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
 @group(0) @binding(1) var base_tex: texture_2d<f32>;
@@ -314,7 +544,7 @@ struct SpotLight {
   color_intensity: vec4<f32>,
   // xyz direction, w cos(outer)
   dir_cos_outer: vec4<f32>,
-  // x cos(inner)
+  // x cos(inner), y shadow layer (-1 = no shadow map), z/w reserved
   cone: vec4<f32>,
 };
 struct Lights {
@@ -323,27 +553,45 @@ struct Lights {
   // rgb colour, w shadow enabled
   dir_color: vec4<f32>,
   ambient_sky: vec4<f32>,    // rgb, w intensity
-  ambient_ground: vec4<f32>, // rgb, w exposure
+  ambient_ground: vec4<f32>, // rgb, w exposure (composite)
   cam_pos: vec4<f32>,
   shadow_vp: mat4x4<f32>,
   // x point count, y spot count, z/w viewport px
   counts: vec4<f32>,
-  // rgb fog colour (linear), w exp2 density per metre
+  // rgb fog colour (linear), w exp2 density per metre at ground
   fog: vec4<f32>,
-  // x wetness 0..1, y bloom strength, z time seconds
+  // x wetness 0..1, y bloom strength, z time seconds, w reserved
   atmo: vec4<f32>,
+  // x fog height falloff /m, y ground_y, z clearcoat amount,
+  // w clearcoat roughness
+  fog2: vec4<f32>,
+  // x frame index, y directional shadow texel (1/size),
+  // z spot shadow texel (1/size), w planar strength
+  // (0 = planar pass off / planar pass itself, slice C)
+  misc: vec4<f32>,
   points: array<PointLight, 8>,
   spots: array<SpotLight, 8>,
+  // Spot shadow view-projections, indexed by cone.y layer.
+  spot_vps: array<mat4x4<f32>, 4>,
+  // Planar reflection projective matrix + params
+  // (x max mip, y ground_y, z/w unused; slice C).
+  planar_vp: mat4x4<f32>,
+  planar_params: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> lights: Lights;
 @group(1) @binding(1) var shadow_map: texture_depth_2d;
 @group(1) @binding(2) var shadow_samp: sampler_comparison;
+@group(1) @binding(3) var spot_shadow_maps: texture_depth_2d_array;
+@group(1) @binding(4) var planar_tex: texture_2d<f32>;
+@group(1) @binding(5) var planar_samp: sampler;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) normal: vec3<f32>,
   @location(1) uv: vec2<f32>,
   @location(2) world: vec3<f32>,
+  @location(3) cur_clip: vec4<f32>,
+  @location(4) prev_clip: vec4<f32>,
 };
 
 @vertex
@@ -354,6 +602,8 @@ fn vs_mesh(
 ) -> VsOut {
   var out: VsOut;
   out.pos = u.mvp * vec4<f32>(position, 1.0);
+  out.cur_clip = out.pos;
+  out.prev_clip = u.prev_mvp * vec4<f32>(position, 1.0);
   let world = u.model * vec4<f32>(position, 1.0);
   out.world = world.xyz;
   out.normal = normalize((u.model * vec4<f32>(normal, 0.0)).xyz);
@@ -361,15 +611,20 @@ fn vs_mesh(
   return out;
 }
 
+// Piecewise sRGB decode (matches composite encode).
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-  return pow(c, vec3<f32>(2.2));
+  let cc = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lo = cc / 12.92;
+  let hi = pow((cc + 0.055) / 1.055, vec3<f32>(2.4));
+  return select(hi, lo, cc <= vec3<f32>(0.04045));
 }
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-  return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-}
-fn aces(x: vec3<f32>) -> vec3<f32> {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
-               vec3<f32>(0.0), vec3<f32>(1.0));
+fn inverse_aces(y: vec3<f32>) -> vec3<f32> {
+  let yy = clamp(y, vec3<f32>(0.0), vec3<f32>(0.995));
+  let a = 2.43 * yy - 2.51;
+  let b = 0.59 * yy - 0.03;
+  let c = 0.14 * yy;
+  let disc = sqrt(max(b * b - 4.0 * a * c, vec3<f32>(0.0)));
+  return (-b - disc) / (2.0 * a);
 }
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
   let a = roughness * roughness;
@@ -385,10 +640,16 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
   return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-// One light's PBR contribution. l = direction TO the light,
-// radiance already includes colour * intensity * attenuation.
+// One light's PBR contribution incl. the clearcoat lobe.
+// l = direction TO the light, radiance already includes
+// colour * intensity * attenuation * shadow. Clearcoat is a
+// proper dielectric GGX layer (F0 0.04) over the base: its
+// fresnel attenuates the base term (energy conservation) and
+// adds its own specular. cc_amount 0 = no coat (non-paint
+// materials, or sender turned it off).
 fn pbr_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
-             albedo: vec3<f32>, metallic: f32, roughness: f32) -> vec3<f32> {
+             albedo: vec3<f32>, metallic: f32, roughness: f32,
+             cc_amount: f32, cc_roughness: f32) -> vec3<f32> {
   let h = normalize(l + v);
   let n_dot_l = max(dot(n, l), 0.0);
   if (n_dot_l <= 0.0) { return vec3<f32>(0.0); }
@@ -401,7 +662,17 @@ fn pbr_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
   let f = fresnel_schlick(v_dot_h, f0);
   let spec = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
   let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-  return (kd * albedo / 3.14159265 + spec) * radiance * n_dot_l;
+  var base = (kd * albedo / 3.14159265 + spec) * radiance * n_dot_l;
+  if (cc_amount > 0.001) {
+    let cc_d = distribution_ggx(n_dot_h, cc_roughness);
+    let cc_g = geometry_schlick(n_dot_v, cc_roughness)
+      * geometry_schlick(n_dot_l, cc_roughness);
+    let cc_f = fresnel_schlick(v_dot_h, vec3<f32>(0.04));
+    let cc_spec = (cc_d * cc_g * cc_f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
+    base = base * (vec3<f32>(1.0) - cc_f * cc_amount)
+      + cc_spec * cc_amount * radiance * n_dot_l;
+  }
+  return base;
 }
 
 fn attenuation(distance: f32, range: f32) -> f32 {
@@ -413,6 +684,8 @@ fn attenuation(distance: f32, range: f32) -> f32 {
   return a;
 }
 
+// Directional shadow: 5x5 wide PCF (soft edge), texel from
+// the quality-sized map.
 fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
   if (lights.dir_color.w < 0.5) { return 1.0; }
   let clip = lights.shadow_vp * vec4<f32>(world, 1.0);
@@ -423,14 +696,43 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
   }
   let bias = max(0.0025 * (1.0 - dot(n, l)), 0.0006);
   let depth = ndc.z - bias;
-  // 3x3 PCF.
+  let step = lights.misc.y * 1.5;
   var sum = 0.0;
-  let texel = 1.0 / 1024.0;
+  for (var dx = -2; dx <= 2; dx++) {
+    for (var dy = -2; dy <= 2; dy++) {
+      sum += textureSampleCompare(
+        shadow_map, shadow_samp,
+        uv + vec2<f32>(f32(dx) * step, f32(dy) * step), depth);
+    }
+  }
+  return sum / 25.0;
+}
+
+// Spot shadow: perspective map from the lamp, 3x3 PCF,
+// normal-offset + slope bias against acne on the ground
+// under the lamp. layer < 0 = this spot has no map.
+fn spot_shadow_factor(layer: f32, world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+  if (layer < -0.5) { return 1.0; }
+  let idx = i32(layer + 0.5);
+  let offset_world = world + n * 0.03;
+  let clip = lights.spot_vps[idx] * vec4<f32>(offset_world, 1.0);
+  if (clip.w <= 0.0) { return 1.0; }
+  let ndc = clip.xyz / clip.w;
+  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0
+      || ndc.z < 0.0 || ndc.z > 1.0) {
+    return 1.0; // outside the cone map: lit
+  }
+  let bias = max(0.002 * (1.0 - dot(n, l)), 0.0005);
+  let depth = ndc.z - bias;
+  let texel = lights.misc.z;
+  var sum = 0.0;
   for (var dx = -1; dx <= 1; dx++) {
     for (var dy = -1; dy <= 1; dy++) {
       sum += textureSampleCompare(
-        shadow_map, shadow_samp,
-        uv + vec2<f32>(f32(dx) * texel, f32(dy) * texel), depth);
+        spot_shadow_maps, shadow_samp,
+        uv + vec2<f32>(f32(dx) * texel, f32(dy) * texel), idx,
+        depth);
     }
   }
   return sum / 9.0;
@@ -461,7 +763,7 @@ fn env_color(dir: vec3<f32>) -> vec3<f32> {
 
 // Wet-road specular streak: elongated highlight toward the
 // viewer on up-facing, low-roughness (puddle-mask) areas.
-// radiance is the light's colour*intensity*attenuation.
+// radiance is the light's colour*intensity*attenuation*shadow.
 fn wet_streak(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
               roughness: f32, world: vec3<f32>) -> vec3<f32> {
   let wet = lights.atmo.x;
@@ -479,10 +781,66 @@ fn wet_streak(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
   return radiance * (spec * 1.9 + sheen) * wet * up * (0.25 + 0.75 * puddle);
 }
 
+// Height fog: density falls exp(-falloff * height above
+// ground_y), integrated analytically along the view ray.
+// Falloff 0 = the old flat exp2 exactly; density keeps its
+// ground-level meaning. Mirror: SceneLights::fog_factor_height.
+fn height_fog_factor(world: vec3<f32>) -> f32 {
+  if (lights.fog.w <= 0.0) { return 0.0; }
+  let dist = length(lights.cam_pos.xyz - world);
+  let k = lights.fog2.x;
+  if (k <= 0.0) {
+    let d = lights.fog.w * dist;
+    return clamp(1.0 - exp(-d * d), 0.0, 1.0);
+  }
+  let hc = max(lights.cam_pos.y - lights.fog2.y, 0.0);
+  let hf = max(world.y - lights.fog2.y, 0.0);
+  let x = k * (hf - hc);
+  var integrated: f32;
+  if (abs(x) < 0.01) {
+    integrated = lights.fog.w * dist * exp(-k * (hc + hf) * 0.5)
+      * (1.0 + x * x / 24.0);
+  } else {
+    integrated = lights.fog.w * dist * (exp(-k * hc) - exp(-k * hf)) / x;
+  }
+  return clamp(1.0 - exp(-integrated * integrated), 0.0, 1.0);
+}
+
+struct FsOut {
+  // Linear HDR colour (alpha for blend submeshes).
+  @location(0) color: vec4<f32>,
+  // World normal xyz + effective roughness w (SSAO input;
+  // sky/quad clear is (0,0,0,1)).
+  @location(1) normal_rough: vec4<f32>,
+  // NDC velocity delta current-prev (motion-blur input).
+  @location(2) velocity: vec2<f32>,
+  // Euclidean view distance in metres (shared linear-depth
+  // attachment: SSAO + motion blur + volumetrics; sky and
+  // quads clear/write 30000).
+  @location(3) linear_depth: f32,
+};
+
+// Mirrors mesh::velocity_ndc exactly.
+fn velocity_ndc(cur: vec4<f32>, prev: vec4<f32>) -> vec2<f32> {
+  if (cur.w <= 0.000001 || prev.w <= 0.000001) {
+    return vec2<f32>(0.0, 0.0);
+  }
+  return cur.xy / cur.w - prev.xy / prev.w;
+}
+
 @fragment
-fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_mesh(in: VsOut) -> FsOut {
+  var out: FsOut;
+  out.velocity = velocity_ndc(in.cur_clip, in.prev_clip);
+  out.linear_depth = length(lights.cam_pos.xyz - in.world);
   if (u.flags.x > 0.5) {
-    return vec4<f32>(u.tint.rgb, 1.0);
+    // Wireframe debug: authored tint preserved through
+    // composite like quads.
+    out.color = vec4<f32>(
+      inverse_aces(srgb_to_linear(u.tint.rgb))
+        / max(lights.ambient_ground.w, 0.001), 1.0);
+    out.normal_rough = vec4<f32>(normalize(in.normal), 1.0);
+    return out;
   }
   let base = textureSample(base_tex, samp, in.uv);
   let alpha = base.a * u.base_color.a * u.tint.a;
@@ -490,13 +848,14 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     discard; // alpha MASK
   }
   var albedo = srgb_to_linear(base.rgb * u.base_color.rgb * u.tint.rgb);
-  if (u.paint.w > 0.5 && u.paint.w < 1.5) {
+  let is_paint = u.paint.w > 0.5 && u.paint.w < 1.5;
+  if (is_paint) {
     // Paint slot: instance colour is the albedo (texture still
     // modulates for panel detail authored into the base map).
     albedo = srgb_to_linear(base.rgb * u.paint.rgb);
   }
   let mr = textureSample(mr_tex, samp, in.uv);
-  let roughness = clamp(u.material.y * mr.g, 0.04, 1.0);
+  let dry_roughness = clamp(u.material.y * mr.g, 0.04, 1.0);
   let metallic = clamp(u.material.x * mr.b, 0.0, 1.0);
 
   // Normal mapping with derivative TBN (no tangent attribute).
@@ -517,18 +876,32 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
       n = normalize(mapped);
     }
   }
+  // Wetness roughness lerp: puddle-mask areas (low MR
+  // roughness) fall to ~0.05 when wet; plain asphalt keeps
+  // ~60% of its dry roughness (0.85 dry -> ~0.51 wet, and
+  // stays 0.85 where the map says so when wetness is 0).
+  // Up-facing surfaces wet fully, walls partially.
+  let puddle = smoothstep(0.55, 0.10, dry_roughness);
+  let wet_target = mix(dry_roughness * 0.6, 0.05, puddle);
+  let wet_amount = lights.atmo.x * mix(0.35, 1.0, smoothstep(0.2, 0.85, n.y));
+  let roughness = clamp(mix(dry_roughness, wet_target, wet_amount), 0.04, 1.0);
+
   let v = normalize(lights.cam_pos.xyz - in.world);
+  // Clearcoat rides the paint slot (material opt-in); the
+  // scene amount/roughness uniforms control the lobe.
+  let cc_amount = select(0.0, lights.fog2.z, is_paint);
+  let cc_roughness = clamp(lights.fog2.w, 0.01, 1.0);
   var color = vec3<f32>(0.0);
 
-  // Directional sun + shadow.
+  // Directional sun/moon + shadow.
   if (lights.dir_light.w > 0.0) {
     let l = normalize(lights.dir_light.xyz);
     let shadow = shadow_factor(in.world, n, l);
     color += pbr_light(n, v, l,
       lights.dir_color.rgb * lights.dir_light.w * shadow,
-      albedo, metallic, roughness);
+      albedo, metallic, roughness, cc_amount, cc_roughness);
   }
-  // Point lights.
+  // Point lights (no cube shadows yet — honest limit).
   let point_count = i32(lights.counts.x + 0.5);
   for (var i = 0; i < 8; i++) {
     if (i >= point_count) { break; }
@@ -538,14 +911,11 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     let l = to_light / max(distance, 0.0001);
     let radiance = light.color_intensity.rgb * light.color_intensity.w
       * attenuation(distance, light.pos_range.w);
-    color += pbr_light(n, v, l, radiance, albedo, metallic, roughness);
+    color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
+                       cc_amount, cc_roughness);
     color += wet_streak(n, v, l, radiance, roughness, in.world);
-    if (u.paint.w > 0.5 && u.paint.w < 1.5) {
-      // Clearcoat lobe over the paint slot.
-      color += pbr_light(n, v, l, radiance, vec3<f32>(0.04), 1.0, 0.07);
-    }
   }
-  // Spot lights.
+  // Spot lights (+ real shadow maps where assigned).
   let spot_count = i32(lights.counts.y + 0.5);
   for (var i = 0; i < 8; i++) {
     if (i >= spot_count) { break; }
@@ -562,13 +932,12 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     } else if (cos_angle >= cos_outer) {
       cone = 1.0;
     }
+    let shadow = spot_shadow_factor(light.cone.y, in.world, n, l);
     let radiance = light.color_intensity.rgb * light.color_intensity.w
-      * attenuation(distance, light.pos_range.w) * cone;
-    color += pbr_light(n, v, l, radiance, albedo, metallic, roughness);
+      * attenuation(distance, light.pos_range.w) * cone * shadow;
+    color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
+                       cc_amount, cc_roughness);
     color += wet_streak(n, v, l, radiance, roughness, in.world);
-    if (u.paint.w > 0.5 && u.paint.w < 1.5) {
-      color += pbr_light(n, v, l, radiance, vec3<f32>(0.04), 1.0, 0.07);
-    }
   }
   // Hemisphere ambient (diffuse IBL approximation) + env spec.
   let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
@@ -576,7 +945,8 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
   let fresnel = fresnel_schlick(max(dot(n, v), 0.0), f0);
   color += hemi * fresnel * (1.0 - roughness) * lights.ambient_sky.w * 0.6;
-  // Emissive.
+  // Emissive (HDR values preserved for bloom: neon slot and
+  // emissive factors above 1 stay above 1 here).
   let emissive_texel = textureSample(emissive_tex, samp, in.uv).rgb;
   if (u.paint.w > 1.5) {
     // Neon slot: instance colour glows (texture modulates).
@@ -585,37 +955,68 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
     color += srgb_to_linear(emissive_texel) * u.emissive.xyz;
   }
 
+  // Planar reflection sample (slice C): up-facing wet
+  // surfaces blend the mirrored-scene HDR target by puddle
+  // mask x wetness x fresnel, mip level by roughness
+  // (roughness-blurred). Projective coords from world pos.
+  // lights.misc.w is the strength (0 in the planar pass
+  // itself -- no recursion -- and when the pass is off).
+  var planar_weight = 0.0;
+  var planar_color = vec3<f32>(0.0);
+  if (lights.misc.w > 0.001 && lights.atmo.x > 0.01) {
+    let up = smoothstep(0.55, 0.92, n.y);
+    let puddle_m = smoothstep(0.55, 0.10, roughness);
+    if (up > 0.0 && puddle_m > 0.0) {
+      let clip = lights.planar_vp * vec4<f32>(in.world, 1.0);
+      if (clip.w > 0.0) {
+        var puv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5,
+                            0.5 - clip.y / clip.w * 0.5);
+        // Rain-ripple distortion from the mapped normal.
+        puv += n.xz * 0.015;
+        if (puv.x > 0.001 && puv.x < 0.999 && puv.y > 0.001 && puv.y < 0.999) {
+          let mip = clamp(roughness, 0.0, 1.0) * lights.planar_params.x * 0.75;
+          planar_color = textureSampleLevel(planar_tex, planar_samp, puv, mip).rgb;
+          let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+          planar_weight = lights.misc.w * lights.atmo.x * up * puddle_m
+            * mix(0.35, 1.0, fres);
+        }
+      }
+    }
+  }
   // Environment reflection (paint/glass/wet ground): fresnel-
   // weighted procedural night env, roughness-blurred by mixing
-  // toward the hemisphere average.
+  // toward the hemisphere average. Clearcoat adds its own
+  // env lobe at coat roughness.
   {
     let refl = reflect(-v, n);
     let env = env_color(refl);
     let blur_mix = clamp(roughness * 1.15, 0.0, 1.0);
     let env_blurred = mix(env, hemi * 0.7, blur_mix);
     let wet_boost = 0.35 + 0.50 * lights.atmo.x * smoothstep(0.5, 0.92, n.y);
-    let env_strength = fresnel * (1.0 - roughness) * (1.0 - roughness)
+    var env_strength = fresnel * (1.0 - roughness) * (1.0 - roughness)
       * wet_boost * max(lights.ambient_sky.w, 0.35);
+    // The real planar reflection replaces most of the
+    // procedural env term where it applies (no double-count).
+    env_strength *= 1.0 - 0.8 * planar_weight;
     color += env_blurred * env_strength * 1.15;
+    if (cc_amount > 0.001) {
+      let cc_fresnel = fresnel_schlick(max(dot(n, v), 0.0), vec3<f32>(0.04));
+      let cc_blur = clamp(cc_roughness * 1.15, 0.0, 1.0);
+      let cc_env = mix(env, hemi * 0.7, cc_blur);
+      color += cc_env * cc_fresnel * cc_amount
+        * (1.0 - cc_roughness) * (1.0 - cc_roughness)
+        * max(lights.ambient_sky.w, 0.35) * 1.15;
+    }
   }
-  // Distance fog / haze (exp2), pre-tonemap.
-  if (lights.fog.w > 0.0) {
-    let dist = length(lights.cam_pos.xyz - in.world);
-    let d = lights.fog.w * dist;
-    let f = clamp(1.0 - exp(-d * d), 0.0, 1.0);
-    color = mix(color, lights.fog.rgb, f);
+  color += planar_color * planar_weight * 0.92;
+  // Height fog, pre-tonemap (linear HDR in/out).
+  let fog_f = height_fog_factor(in.world);
+  if (fog_f > 0.0) {
+    color = mix(color, lights.fog.rgb, fog_f);
   }
-  var mapped = aces(color * lights.ambient_ground.w);
-  // Vignette on atmosphere scenes (fog/bloom/wet night rigs).
-  if (lights.fog.w > 0.0 || lights.atmo.y > 0.01) {
-    let uv = in.pos.xy / max(lights.counts.zw, vec2<f32>(1.0));
-    let vd = distance(uv, vec2<f32>(0.5, 0.5));
-    mapped *= 1.0 - 0.34 * smoothstep(0.42, 0.95, vd);
-  }
-  if (u.flags.y < 0.5) {
-    mapped = linear_to_srgb(mapped);
-  }
-  return vec4<f32>(mapped, alpha);
+  out.color = vec4<f32>(color, alpha);
+  out.normal_rough = vec4<f32>(n, roughness);
+  return out;
 }
 "#;
 
@@ -629,10 +1030,14 @@ fn vs_shadow(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
 "#;
 
 const POST_SHADER: &str = r#"
-// Bloom post: soft-knee bright pass, separable gaussian blur,
-// additive composite. Params: xy texel size, z threshold or
-// strength, w unused.
-struct PostParams { texel: vec2<f32>, amount: f32, _pad: f32 };
+// HDR post chain (v0.10.0 slice A): soft-knee bright-pass on
+// linear HDR (threshold ~1.0), down/up bloom chain, and the
+// final composite (exposure -> ACES -> vignette -> piecewise
+// sRGB; linear out when the target format is sRGB and
+// hardware encodes). Params: xy texel size, z amount
+// (threshold / up-weight / bloom strength), extra =
+// (exposure, vignette, output_is_srgb, reserved).
+struct PostParams { texel: vec2<f32>, amount: f32, _pad: f32, extra: vec4<f32> };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
 @group(0) @binding(2) var<uniform> params: PostParams;
@@ -651,34 +1056,75 @@ fn vs_post(@builtin(vertex_index) i: u32) -> PostOut {
   out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
   return out;
 }
+// Soft-knee bright pass on linear HDR: emissive/neon above
+// ~1.0 blooms, lit diffuse below 1.0 does not.
 @fragment
 fn fs_bright(in: PostOut) -> @location(0) vec4<f32> {
   let c = textureSample(src_tex, src_samp, in.uv).rgb;
   let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let knee = 0.18;
+  let knee = 0.25;
   let soft = clamp((lum - params.amount + knee) / (2.0 * knee), 0.0, 1.0);
   let weight = max(lum - params.amount, 0.0) + soft * soft * knee;
   return vec4<f32>(c * (weight / max(lum, 0.0001)), 1.0);
 }
+// Downsample: 4-tap box around the texel (bilinear taps at
+// half-texel offsets of the source), energy-preserving.
 @fragment
-fn fs_blur(in: PostOut) -> @location(0) vec4<f32> {
-  let dir = params.texel;
-  var sum = textureSample(src_tex, src_samp, in.uv).rgb * 0.227027;
-  sum += textureSample(src_tex, src_samp, in.uv + dir * 1.3846).rgb * 0.3162162;
-  sum += textureSample(src_tex, src_samp, in.uv - dir * 1.3846).rgb * 0.3162162;
-  sum += textureSample(src_tex, src_samp, in.uv + dir * 3.2308).rgb * 0.0702703;
-  sum += textureSample(src_tex, src_samp, in.uv - dir * 3.2308).rgb * 0.0702703;
-  return vec4<f32>(sum, 1.0);
+fn fs_down(in: PostOut) -> @location(0) vec4<f32> {
+  let t = params.texel * 0.5;
+  var sum = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-t.x, -t.y)).rgb;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, -t.y)).rgb;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(-t.x, t.y)).rgb;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, t.y)).rgb;
+  return vec4<f32>(sum * 0.25, 1.0);
 }
+// Upsample accumulate: bilinear sample of the smaller level,
+// weighted; drawn with additive blending into the next level
+// up (tent-ish spread comes from the bilinear kernel).
+@fragment
+fn fs_up(in: PostOut) -> @location(0) vec4<f32> {
+  let c = textureSample(src_tex, src_samp, in.uv).rgb;
+  return vec4<f32>(c * params.amount, 1.0);
+}
+fn aces(x: vec3<f32>) -> vec3<f32> {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+               vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+  let cc = max(c, vec3<f32>(0.0));
+  let lo = cc * 12.92;
+  let hi = 1.055 * pow(cc, vec3<f32>(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, cc <= vec3<f32>(0.0031308));
+}
+// Composite LAST: HDR scene + bloom (pre-tonemap additive),
+// exposure, ACES, vignette, sRGB encode.
 @fragment
 fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
   let scene = textureSample(src_tex, src_samp, in.uv).rgb;
   let bloom = textureSample(bloom_tex, src_samp, in.uv).rgb;
-  return vec4<f32>(scene + bloom * params.amount, 1.0);
+  var mapped = aces((scene + bloom * params.amount) * params.extra.x);
+  let vd = distance(in.uv, vec2<f32>(0.5, 0.5));
+  mapped *= 1.0 - params.extra.y * smoothstep(0.42, 0.95, vd);
+  if (params.extra.z < 0.5) {
+    mapped = linear_to_srgb(mapped);
+  }
+  return vec4<f32>(mapped, 1.0);
 }
 "#;
 
-pub const SHADOW_MAP_SIZE: u32 = 1024;
+pub const SHADOW_MAP_SIZE: u32 = 2048;
+/// Bloom bright-pass threshold on linear HDR luminance.
+pub const BLOOM_THRESHOLD: f32 = 1.0;
+/// Bloom chain levels (half-res bright + downs): >= 4 mips.
+pub const BLOOM_LEVELS: usize = 5;
+/// HDR scene / normal target format; velocity is Rg16Float.
+pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// Shared linear-depth attachment (Euclidean view distance,
+/// sky = 30000): SSAO/motion blur (B) + volumetrics (C).
+pub const LINEAR_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+pub const SKY_LINEAR_DEPTH: f64 = 30000.0;
 
 fn request_adapter(instance: &wgpu::Instance, fallback: bool) -> Option<wgpu::Adapter> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -790,7 +1236,7 @@ impl WgpuRenderer {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -798,7 +1244,7 @@ impl WgpuRenderer {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -813,6 +1259,20 @@ impl WgpuRenderer {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: uniform.as_entire_binding(),
+            }],
+        });
+        let uniform_hdr = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-hdr"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group_hdr = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quad-bind-hdr"),
+            layout: &quad_bind_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_hdr.as_entire_binding(),
             }],
         });
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -878,6 +1338,34 @@ impl WgpuRenderer {
                         binding: 2,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    // Planar reflection target (slice C; black
+                    // 1x1 HDR when the pass is off).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
                 ],
@@ -993,10 +1481,38 @@ impl WgpuRenderer {
             );
             texture.create_view(&Default::default())
         };
-        Ok(Self {
+        // 1x1 black HDR texture bound as the planar target
+        // when the pass is off (slice C).
+        let black_hdr_texture = {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("planar-black-hdr"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            texture.create_view(&Default::default())
+        };
+        let postfx = crate::postfx::PostFx::new(&device);
+        let rv = ReflectionVolumetric::new(&device);
+        let renderer = Self {
             white_texture: solid("mesh-white", [255, 255, 255, 255]),
             flat_normal_texture: solid("mesh-flat-normal", [128, 128, 255, 255]),
             black_texture: solid("mesh-black", [0, 0, 0, 255]),
+            black_hdr_texture,
+            postfx,
+            rv,
+            planar_auto: Mutex::new(PlanarAutoOff::default()),
+            adaptive: Mutex::new(AdaptiveQuality::new(AdapterClass::from_device_type_name(
+                &info.device_type,
+            ))),
             device,
             queue,
             quad_shader,
@@ -1004,6 +1520,8 @@ impl WgpuRenderer {
             shadow_shader,
             uniform,
             bind_group,
+            uniform_hdr,
+            bind_group_hdr,
             quad_bind_layout,
             mesh_bind_layout,
             lights_bind_layout,
@@ -1016,9 +1534,14 @@ impl WgpuRenderer {
             post_sampler,
             pipelines: Mutex::new(HashMap::new()),
             gpu_models: Mutex::new(HashMap::new()),
+            stats: Mutex::new(FrameStats::default()),
             info,
             adapter,
-        })
+        };
+        // STATUS before the first frame must already report
+        // the adaptive seed/config, not FrameStats defaults.
+        renderer.sync_adaptive_stats();
+        Ok(renderer)
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -1026,6 +1549,55 @@ impl WgpuRenderer {
     }
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Frame-time EMA stats (CPU submit + pass groups).
+    pub fn frame_stats(&self) -> FrameStats {
+        *self.stats.lock().unwrap()
+    }
+
+    /// Planar reflection auto-off state (slice C), reported
+    /// in stats/STATUS: EMA frame ms, enabled verdict for the
+    /// next frame, cooldown remaining.
+    pub fn planar_state(&self) -> PlanarState {
+        PlanarState::from(&*self.planar_auto.lock().unwrap())
+    }
+
+    /// Force the planar auto-off verdict (tests / operator
+    /// override); the EMA policy resumes on the next frame
+    /// update. Mirrors into FrameStats immediately.
+    pub fn set_planar_auto_off(&self, off: bool) {
+        self.planar_auto.lock().unwrap().enabled = !off;
+        self.sync_planar_stats();
+    }
+
+    fn sync_planar_stats(&self) {
+        let state = self.planar_state();
+        let mut stats = self.stats.lock().unwrap();
+        stats.planar_auto_off = !state.enabled;
+        stats.planar_ema_ms = state.ema_ms;
+        stats.planar_cooldown_frames = state.cooldown_frames;
+    }
+
+    /// Adaptive quality state (effective quality, EMA vs
+    /// target, seed, steps) for stats/STATUS.
+    pub fn adaptive_state(&self) -> AdaptiveState {
+        self.adaptive.lock().unwrap().state()
+    }
+
+    fn sync_adaptive_stats(&self) {
+        let state = self.adaptive_state();
+        let mut stats = self.stats.lock().unwrap();
+        stats.adaptive_enabled = state.enabled;
+        stats.adaptive_target_ms = state.target_ms;
+        stats.adaptive_ema_ms = state.ema_ms;
+        stats.adaptive_seed_tier = state.seed_tier;
+        stats.effective_quality = state.effective;
+        stats.ceiling_quality = state.ceiling;
+        stats.adaptive_steps_down = state.steps_down;
+        stats.adaptive_steps_up = state.steps_up;
+        stats.adaptive_cooldown_frames = state.cooldown_frames;
+        stats.adaptive_last_step = state.last_step;
     }
 
     fn pipelines(&self, format: wgpu::TextureFormat) -> Arc<Pipelines> {
@@ -1059,24 +1631,71 @@ impl WgpuRenderer {
                 },
             ],
         };
-        let quad = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sevyn-game-quads"),
+        let make_quad = |label: &str, target: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&quad_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.quad_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[instance_layout.clone()],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.quad_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let quad = make_quad("sevyn-game-quads", format);
+        // HDR-scene quads write the full MRT set (zero
+        // normal/velocity, sky linear depth; slice B).
+        let quad_hdr = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sevyn-game-quads-hdr"),
             layout: Some(&quad_layout),
             vertex: wgpu::VertexState {
                 module: &self.quad_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[instance_layout],
+                buffers: &[instance_layout.clone()],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &self.quad_shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_main_mrt"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: NORMAL_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: VELOCITY_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: LINEAR_DEPTH_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
@@ -1125,11 +1744,33 @@ impl WgpuRenderer {
                         module: &self.mesh_shader,
                         entry_point: Some("fs_mesh"),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
+                        // MRT: HDR colour (alpha-blended for
+                        // blend submeshes), normal+roughness,
+                        // velocity and linear depth (replace;
+                        // blend glass writes its own normal --
+                        // labeled limit).
+                        targets: &[
+                            Some(wgpu::ColorTargetState {
+                                format: HDR_FORMAT,
+                                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            }),
+                            Some(wgpu::ColorTargetState {
+                                format: NORMAL_FORMAT,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            }),
+                            Some(wgpu::ColorTargetState {
+                                format: VELOCITY_FORMAT,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            }),
+                            Some(wgpu::ColorTargetState {
+                                format: LINEAR_DEPTH_FORMAT,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            }),
+                        ],
                     }),
                     primitive: wgpu::PrimitiveState {
                         topology,
@@ -1153,7 +1794,10 @@ impl WgpuRenderer {
             bind_group_layouts: &[&self.post_bind_layout],
             push_constant_ranges: &[],
         });
-        let make_post = |label: &str, entry: &str, target: wgpu::TextureFormat| {
+        let make_post = |label: &str,
+                         entry: &str,
+                         target: wgpu::TextureFormat,
+                         blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&post_layout),
@@ -1169,7 +1813,7 @@ impl WgpuRenderer {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -1180,11 +1824,21 @@ impl WgpuRenderer {
                 cache: None,
             })
         };
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        };
         let pipelines = Arc::new(Pipelines {
-            post_bright: make_post("post-bright", "fs_bright", wgpu::TextureFormat::Rgba8Unorm),
-            post_blur: make_post("post-blur", "fs_blur", wgpu::TextureFormat::Rgba8Unorm),
-            post_composite: make_post("post-composite", "fs_composite", format),
+            post_bright: make_post("post-bright", "fs_bright", HDR_FORMAT, None),
+            post_down: make_post("post-down", "fs_down", HDR_FORMAT, None),
+            post_up: make_post("post-up", "fs_up", HDR_FORMAT, Some(additive)),
+            post_composite: make_post("post-composite", "fs_composite", format, None),
             quad,
+            quad_hdr,
             mesh: make_mesh(
                 "mesh-pbr",
                 wgpu::PrimitiveTopology::TriangleList,
@@ -1446,6 +2100,14 @@ impl WgpuRenderer {
         gpu
     }
 
+    /// Lights uniform bytes, layout = MESH_SHADER `Lights`
+    /// struct exactly. `spot_shadow_indices`/`spot_vps` are
+    /// aligned: index i in the list is shadow-array layer i.
+    /// `planar` is (planar_vp, max_mip) when the main pass
+    /// should sample the reflection (lights.misc.w = 1);
+    /// None disables the sample in-shader (planar pass itself,
+    /// or planar off) with misc.w = 0.
+    #[allow(clippy::too_many_arguments)]
     fn lights_uniform_data(
         &self,
         lights: &SceneLights,
@@ -1453,8 +2115,12 @@ impl WgpuRenderer {
         shadows_on: bool,
         width: u32,
         height: u32,
+        spot_shadow_indices: &[usize],
+        spot_vps: &[Mat4],
+        planar: Option<(&Mat4, f32)>,
     ) -> Vec<u8> {
-        let mut data: Vec<u8> = Vec::with_capacity(1024);
+        let quality = lights.quality.clamped();
+        let mut data: Vec<u8> = Vec::with_capacity(1408);
         fn push4_into(data: &mut Vec<u8>, v: [f32; 4]) {
             for f in v {
                 data.extend_from_slice(&f.to_le_bytes());
@@ -1506,6 +2172,19 @@ impl WgpuRenderer {
             lights.fog_density,
         ]);
         push4!([lights.wetness, lights.bloom, lights.time, 0.0]);
+        push4!([
+            lights.fog_height_falloff.max(0.0),
+            lights.ground_y,
+            lights.clearcoat.clamp(0.0, 2.0),
+            lights.clearcoat_roughness.clamp(0.01, 1.0),
+        ]);
+        push4!([
+            (lights.frame_index % 1_000_000) as f32,
+            1.0 / quality.shadow_map_size as f32,
+            1.0 / quality.spot_shadow_size as f32,
+            // misc.w: planar reflection strength (slice C).
+            if planar.is_some() { 1.0 } else { 0.0 },
+        ]);
         for i in 0..MAX_POINT_SPOT {
             match lights.points.get(i) {
                 Some(p) => {
@@ -1519,6 +2198,12 @@ impl WgpuRenderer {
             }
         }
         for i in 0..MAX_POINT_SPOT {
+            // Shadow-array layer for this spot, -1 = no map.
+            let layer = spot_shadow_indices
+                .iter()
+                .position(|&idx| idx == i)
+                .map(|layer| layer as f32)
+                .unwrap_or(-1.0);
             match lights.spots.get(i) {
                 Some(s) => {
                     push4!([s.position[0], s.position[1], s.position[2], s.range]);
@@ -1529,14 +2214,43 @@ impl WgpuRenderer {
                         s.direction[2],
                         s.outer_cone_degrees.to_radians().cos(),
                     ]);
-                    push4!([s.inner_cone_degrees.to_radians().cos(), 0.0, 0.0, 0.0]);
+                    push4!([s.inner_cone_degrees.to_radians().cos(), layer, 0.0, 0.0]);
                 }
                 None => {
                     push4!([0.0; 4]);
                     push4!([0.0; 4]);
                     push4!([0.0, -1.0, 0.0, 0.0]);
-                    push4!([1.0, 0.0, 0.0, 0.0]);
+                    push4!([1.0, -1.0, 0.0, 0.0]);
                 }
+            }
+        }
+        for layer in 0..MAX_SPOT_SHADOWS {
+            match spot_vps.get(layer) {
+                Some(vp) => {
+                    for f in vp {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                None => {
+                    for _ in 0..16 {
+                        data.extend_from_slice(&0.0f32.to_le_bytes());
+                    }
+                }
+            }
+        }
+        // Planar tail: planar_vp + planar_params (slice C).
+        match planar {
+            Some((vp, max_mip)) => {
+                for f in vp {
+                    data.extend_from_slice(&f.to_le_bytes());
+                }
+                push4!([max_mip, lights.ground_y, 0.0, 0.0]);
+            }
+            None => {
+                for f in mat_identity() {
+                    data.extend_from_slice(&f.to_le_bytes());
+                }
+                push4!([0.0, lights.ground_y, 0.0, 0.0]);
             }
         }
         data
@@ -1552,6 +2266,7 @@ impl WgpuRenderer {
         height: u32,
         target: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
     ) -> Result<Vec<u8>, String> {
+        let frame_start = std::time::Instant::now();
         if width == 0 || height == 0 || width > 3840 || height > 2160 {
             return Err(format!("bad frame size {width}x{height}"));
         }
@@ -1560,18 +2275,72 @@ impl WgpuRenderer {
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
         let output_srgb = format.is_srgb();
         let pipelines = self.pipelines(format);
+        // Adaptive quality: sender quality is the ceiling,
+        // effective quality seeds from the adapter type and
+        // walks vs the frame-time EMA (adaptive.rs). The
+        // whole frame graph below sizes from the effective
+        // quality; eff_lights carries it so spot-shadow
+        // selection and the volumetric uniform agree.
+        let quality = self
+            .adaptive
+            .lock()
+            .unwrap()
+            .configure(lights.quality, lights.adaptive);
+        self.sync_adaptive_stats();
+        let eff_lights = SceneLights {
+            quality,
+            ..lights.clone()
+        };
+        let lights = &eff_lights;
+        // Internal render resolution: scene + post targets
+        // at output*render_scale, composite bilinear-
+        // upscales to the output size, HUD quads native.
+        // Quad-only frames ignore it (legacy direct path).
+        let render_w = ((width as f32 * quality.render_scale).round() as u32).clamp(1, width);
+        let render_h = ((height as f32 * quality.render_scale).round() as u32).clamp(1, height);
         let sky = parse_hex_color(SKY_HEX).unwrap();
-        self.queue.write_buffer(
-            &self.uniform,
-            0,
-            &[
-                (width as f32).to_le_bytes(),
-                (height as f32).to_le_bytes(),
-                [0u8; 4],
-                [0u8; 4],
-            ]
-            .concat(),
-        );
+        let exposure = lights.exposure.clamp(0.05, 8.0);
+        // HDR frame graph runs when meshes draw; quad-only
+        // frames keep the legacy direct path byte-identical.
+        let hdr_on = !draws.is_empty();
+        // Planar/volumetric pass decisions (slice C). Planar
+        // needs wet surfaces to reflect into, a camera above
+        // the plane, and the frame-time auto-off's permission.
+        // Volumetrics need a fog medium to march. Quality is
+        // the clamped copy (explicit 0 = off preserved).
+        let planar_on = hdr_on
+            && lights.planar_enabled
+            && lights.wetness > 0.01
+            && quality.planar_scale > 0.0
+            && camera
+                .map(|c| c.eye[1] > lights.ground_y + 0.05)
+                .unwrap_or(false)
+            && self.planar_auto.lock().unwrap().enabled;
+        let vol_on = hdr_on
+            && lights.volumetric_strength > 0.01
+            && lights.fog_density > 0.0
+            && quality.volumetric_steps > 0
+            && quality.volumetric_scale > 0.0
+            && camera.is_some();
+        // Viewport uniforms: direct (mode 0, final target) and
+        // HDR scene (mode 1, inverse-ACES) in separate buffers
+        // — write_buffer cannot interleave with passes.
+        for (buffer, mode) in [(&self.uniform, 0.0f32), (&self.uniform_hdr, 1.0f32)] {
+            let mut bytes: Vec<u8> = Vec::with_capacity(32);
+            for f in [
+                width as f32,
+                height as f32,
+                mode,
+                exposure,
+                if output_srgb { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
+            ] {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            self.queue.write_buffer(buffer, 0, &bytes);
+        }
         let owned_texture = if target.is_none() {
             Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sevyn-game-frame"),
@@ -1597,55 +2366,50 @@ impl WgpuRenderer {
             Some((view, _)) => view,
             None => owned_view.as_ref().unwrap(),
         };
-        // Bloom: scene renders to an intermediate, bright/blur/
-        // composite writes the real target. Off = direct (the
-        // Runner daytime path is byte-identical).
-        let bloom_on = lights.bloom > 0.01 && !draws.is_empty();
-        let scene_texture = if bloom_on {
-            Some(self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sevyn-game-scene"),
+        // --- HDR scene targets (frame graph step 3) ---
+        // hdr/hdr2: linear HDR ping-pong pair (SSAO ->
+        // volumetrics -> motion blur swap current). normal:
+        // world normal + roughness. velocity: NDC delta.
+        // linear_depth: Euclidean view distance, sky 30000
+        // (shared B/C attachment). depth: sampled Depth32Float.
+        let make_target = |label: &str, fmt: wgpu::TextureFormat| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: render_w,
+                    height: render_h,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format,
+                format: fmt,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            }))
-        } else {
-            None
-        };
-        let scene_owned_view = scene_texture
-            .as_ref()
-            .map(|t| t.create_view(&Default::default()));
-        let scene_view: &wgpu::TextureView = match &scene_owned_view {
-            Some(v) => v,
-            None => view,
-        };
-        let depth_view = if draws.is_empty() {
-            None
-        } else {
-            let depth = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sevyn-game-depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
             });
-            Some(depth.create_view(&Default::default()))
+            let v = tex.create_view(&Default::default());
+            (tex, v)
         };
+        let scene_targets = if hdr_on {
+            Some((
+                make_target("sevyn-game-hdr", HDR_FORMAT),
+                make_target("sevyn-game-hdr-pingpong", HDR_FORMAT),
+                make_target("sevyn-game-normal", NORMAL_FORMAT),
+                make_target("sevyn-game-velocity", VELOCITY_FORMAT),
+                make_target("sevyn-game-linear-depth", LINEAR_DEPTH_FORMAT),
+                make_target("sevyn-game-depth", wgpu::TextureFormat::Depth32Float),
+            ))
+        } else {
+            None
+        };
+        let (hdr_view, hdr2_view, normal_view, velocity_view, linear_depth_view, depth_view) =
+            match &scene_targets {
+                Some(((_, h), (_, h2), (_, n), (_, v), (_, l), (_, d))) => {
+                    (Some(h), Some(h2), Some(n), Some(v), Some(l), Some(d))
+                }
+                None => (None, None, None, None, None, None),
+            };
 
         // Instance buffer (48 bytes per instance).
         let mut bytes = Vec::with_capacity(instances.len() * 48);
@@ -1668,15 +2432,23 @@ impl WgpuRenderer {
             self.queue.write_buffer(&instance_buf, 0, &bytes);
         }
 
-        // Shadow map (only when a directional light casts and
-        // something can cast).
-        let shadows_on =
-            lights.shadows_enabled() && draws.iter().any(|d| d.cast_shadow && !d.wireframe);
+        // --- Shadow maps (frame graph step 1) ---
+        let casters_exist = draws.iter().any(|d| d.cast_shadow && !d.wireframe);
+        let shadows_on = lights.shadows_enabled() && casters_exist;
+        let spot_shadow_indices: Vec<usize> = if casters_exist {
+            lights.spot_shadow_indices()
+        } else {
+            Vec::new()
+        };
+        let spot_vps: Vec<Mat4> = spot_shadow_indices
+            .iter()
+            .map(|&i| spot_shadow_view_proj(&lights.spots[i]))
+            .collect();
         let shadow_texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sevyn-game-shadow-map"),
             size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
+                width: quality.shadow_map_size,
+                height: quality.shadow_map_size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1687,188 +2459,341 @@ impl WgpuRenderer {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&Default::default());
-
-        // Lights bind group (group 1).
-        let lights_data = self.lights_uniform_data(lights, camera, shadows_on, width, height);
-        let lights_uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lights-uniform"),
-            size: lights_data.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // Spot shadow array (always allocated, min 1 layer, so
+        // the bind group shape never changes; layers beyond
+        // spot_shadow_indices stay cleared/unused).
+        let spot_shadow_layers = (quality.spot_shadow_count.max(1)).min(MAX_SPOT_SHADOWS as u32);
+        let spot_shadow_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sevyn-game-spot-shadow-maps"),
+            size: wgpu::Extent3d {
+                width: quality.spot_shadow_size,
+                height: quality.spot_shadow_size,
+                depth_or_array_layers: spot_shadow_layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         });
-        self.queue.write_buffer(&lights_uniform, 0, &lights_data);
-        let lights_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lights-bind"),
-            layout: &self.lights_bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: lights_uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                },
-            ],
+        let spot_shadow_view = spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("spot-shadow-array"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
         });
+        let spot_shadow_layer_views: Vec<wgpu::TextureView> = (0..spot_shadow_indices.len())
+            .map(|layer| {
+                spot_shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("spot-shadow-layer"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
 
-        // Prepare mesh draws.
+        // Planar reflection target + matrix (slice C, step 2;
+        // rendered after shadows, before the main scene).
+        let aspect0 = render_w as f32 / render_h as f32;
+        let planar_target = if planar_on {
+            Some(
+                self.rv
+                    .create_planar(&self.device, render_w, render_h, quality.planar_scale),
+            )
+        } else {
+            None
+        };
+        let planar_vp = if planar_on {
+            Some(planar_view_proj(&camera.unwrap(), aspect0, lights.ground_y))
+        } else {
+            None
+        };
+        // Lights bind groups (group 1): main (samples the
+        // planar target when on) and planar-pass (mirrored
+        // camera position, planar sample disabled, no
+        // recursion). Uniform buffers kept alive to submit.
+        let mut lights_uniforms: Vec<wgpu::Buffer> = Vec::new();
+        let make_lights_bind =
+            |data: Vec<u8>, planar_view: &wgpu::TextureView, uniforms: &mut Vec<wgpu::Buffer>| {
+                let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lights-uniform"),
+                    size: data.len() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.queue.write_buffer(&uniform, 0, &data);
+                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("lights-bind"),
+                    layout: &self.lights_bind_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&shadow_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&spot_shadow_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(planar_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&self.rv.sampler),
+                        },
+                    ],
+                });
+                uniforms.push(uniform);
+                bind
+            };
+        let main_planar = match (&planar_vp, &planar_target) {
+            (Some(vp), Some(t)) => Some((vp, (t.mips - 1) as f32)),
+            _ => None,
+        };
+        let lights_data = self.lights_uniform_data(
+            lights,
+            camera,
+            shadows_on,
+            render_w,
+            render_h,
+            &spot_shadow_indices,
+            &spot_vps,
+            main_planar,
+        );
+        let lights_bind = make_lights_bind(
+            lights_data,
+            planar_target
+                .as_ref()
+                .map(|t| &t.view)
+                .unwrap_or(&self.black_hdr_texture),
+            &mut lights_uniforms,
+        );
+        let planar_lights_bind = match (&planar_target, camera) {
+            (Some(t), Some(cam)) => {
+                let mirrored = mirrored_camera(&cam, lights.ground_y);
+                let data = self.lights_uniform_data(
+                    lights,
+                    Some(mirrored),
+                    shadows_on,
+                    t.width,
+                    t.height,
+                    &spot_shadow_indices,
+                    &spot_vps,
+                    None,
+                );
+                Some(make_lights_bind(
+                    data,
+                    &self.black_hdr_texture,
+                    &mut lights_uniforms,
+                ))
+            }
+            _ => None,
+        };
+
+        // Prepare mesh draws. Shadow binds are per shadow map:
+        // index 0 = directional (when on), then one per spot
+        // shadow layer, in spot_vps order.
         struct Prepared<'a> {
             draw: &'a MeshDraw<'a>,
             gpu: Arc<GpuModel>,
             bind_groups: Vec<wgpu::BindGroup>,
-            shadow_binds: Vec<wgpu::BindGroup>,
+            // Mirrored-camera bind groups for the planar pass
+            // (empty when planar is off; slice C).
+            planar_bind_groups: Vec<wgpu::BindGroup>,
+            shadow_binds: Vec<Vec<wgpu::BindGroup>>,
             _uniforms: Vec<wgpu::Buffer>,
             blend: bool,
         }
-        let aspect = width as f32 / height as f32;
+        let aspect = render_w as f32 / render_h as f32;
         let view_proj = camera.map(|c| c.view_proj(aspect));
+        // Previous-frame view-projection (velocity, slice B):
+        // equals view_proj for a static camera.
+        let prev_view_proj = camera.map(|c| c.prev_view_proj(aspect));
         let shadow_vp = lights.shadow_view_proj();
+        let mut shadow_vps: Vec<Mat4> = Vec::new();
+        if shadows_on {
+            shadow_vps.push(shadow_vp);
+        }
+        shadow_vps.extend_from_slice(&spot_vps);
         let mut prepared: Vec<Prepared> = Vec::new();
         for draw in draws {
             let gpu = self.gpu_model(draw);
             let mvp = mat_mul(&view_proj.unwrap(), &draw.transform);
-            let light_mvp = mat_mul(&shadow_vp, &draw.transform);
+            // Velocity: prev MVP from prev camera + prev object
+            // transform (None = current transform, so static
+            // objects get camera-motion-only velocity).
+            let prev_mvp = mat_mul(
+                &prev_view_proj.unwrap(),
+                &draw.prev_transform.unwrap_or(draw.transform),
+            );
+            let planar_mvp = planar_vp.map(|vp| mat_mul(&vp, &draw.transform));
             let mut bind_groups = Vec::new();
-            let mut shadow_binds = Vec::new();
+            let mut planar_bind_groups = Vec::new();
+            let mut shadow_binds: Vec<Vec<wgpu::BindGroup>> =
+                shadow_vps.iter().map(|_| Vec::new()).collect();
             let mut uniforms = Vec::new();
             let mut blend = false;
             for sub in &gpu.submeshes {
                 if sub.alpha_mode == AlphaMode::Blend {
                     blend = true;
                 }
-                let mut data: Vec<u8> = Vec::with_capacity(256);
-                for f in mvp.iter().chain(draw.transform.iter()) {
-                    data.extend_from_slice(&f.to_le_bytes());
+                // One bind group per pass: main (mvp + prev_mvp
+                // for velocity) and planar (mirrored mvp, prev
+                // = itself; dummy MRT contents unused there).
+                let make_bind =
+                    |bind_mvp: &Mat4, bind_prev_mvp: &Mat4, uniforms: &mut Vec<wgpu::Buffer>| {
+                        let mut data: Vec<u8> = Vec::with_capacity(320);
+                        for f in bind_mvp.iter().chain(draw.transform.iter()) {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in draw.tint {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in sub.base_color {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [
+                            sub.metallic,
+                            sub.roughness,
+                            sub.normal_scale,
+                            sub.alpha_cutoff,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        let alpha_mode_f = match sub.alpha_mode {
+                            AlphaMode::Opaque => 0.0,
+                            AlphaMode::Mask => 1.0,
+                            AlphaMode::Blend => 2.0,
+                        };
+                        for f in [
+                            sub.emissive[0],
+                            sub.emissive[1],
+                            sub.emissive[2],
+                            alpha_mode_f,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [
+                            if draw.wireframe { 1.0f32 } else { 0.0 },
+                            0.0, // was output_is_srgb; composite owns encode
+                            0.0,
+                            0.0,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [
+                            draw.paint[0],
+                            draw.paint[1],
+                            draw.paint[2],
+                            sub.paint_slot as f32,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in bind_prev_mvp {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("mesh-uniform"),
+                            size: data.len() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.queue.write_buffer(&uniform, 0, &data);
+                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("mesh-bind"),
+                            layout: &self.mesh_bind_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniform.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        sub.texture_view.as_ref().unwrap_or(&self.white_texture),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        sub.mr_texture_view.as_ref().unwrap_or(&self.white_texture),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        sub.normal_texture_view
+                                            .as_ref()
+                                            .unwrap_or(&self.flat_normal_texture),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        sub.emissive_texture_view
+                                            .as_ref()
+                                            .unwrap_or(&self.white_texture),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                            ],
+                        });
+                        uniforms.push(uniform);
+                        bind
+                    };
+                bind_groups.push(make_bind(&mvp, &prev_mvp, &mut uniforms));
+                if let Some(pmvp) = &planar_mvp {
+                    planar_bind_groups.push(make_bind(pmvp, pmvp, &mut uniforms));
                 }
-                for f in draw.tint {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in sub.base_color {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in [
-                    sub.metallic,
-                    sub.roughness,
-                    sub.normal_scale,
-                    sub.alpha_cutoff,
-                ] {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                let alpha_mode_f = match sub.alpha_mode {
-                    AlphaMode::Opaque => 0.0,
-                    AlphaMode::Mask => 1.0,
-                    AlphaMode::Blend => 2.0,
-                };
-                for f in [
-                    sub.emissive[0],
-                    sub.emissive[1],
-                    sub.emissive[2],
-                    alpha_mode_f,
-                ] {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in [
-                    if draw.wireframe { 1.0f32 } else { 0.0 },
-                    if output_srgb { 1.0 } else { 0.0 },
-                    0.0,
-                    0.0,
-                ] {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in [
-                    draw.paint[0],
-                    draw.paint[1],
-                    draw.paint[2],
-                    sub.paint_slot as f32,
-                ] {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
-                    data.extend_from_slice(&f.to_le_bytes());
-                }
-                let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mesh-uniform"),
-                    size: data.len() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.queue.write_buffer(&uniform, 0, &data);
-                bind_groups.push(
-                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("mesh-bind"),
-                        layout: &self.mesh_bind_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
+                // One shadow uniform per shadow map.
+                for (map_idx, vp) in shadow_vps.iter().enumerate() {
+                    let light_mvp = mat_mul(vp, &draw.transform);
+                    let mut sdata: Vec<u8> = Vec::with_capacity(64);
+                    for f in light_mvp {
+                        sdata.extend_from_slice(&f.to_le_bytes());
+                    }
+                    let suniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("shadow-uniform"),
+                        size: sdata.len() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&suniform, 0, &sdata);
+                    shadow_binds[map_idx].push(self.device.create_bind_group(
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("shadow-bind"),
+                            layout: &self.shadow_bind_layout,
+                            entries: &[wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: uniform.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.texture_view.as_ref().unwrap_or(&self.white_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.mr_texture_view.as_ref().unwrap_or(&self.white_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.normal_texture_view
-                                        .as_ref()
-                                        .unwrap_or(&self.flat_normal_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.emissive_texture_view
-                                        .as_ref()
-                                        .unwrap_or(&self.white_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                        ],
-                    }),
-                );
-                uniforms.push(uniform);
-                // Shadow uniform (light MVP only).
-                let mut sdata: Vec<u8> = Vec::with_capacity(64);
-                for f in light_mvp {
-                    sdata.extend_from_slice(&f.to_le_bytes());
+                                resource: suniform.as_entire_binding(),
+                            }],
+                        },
+                    ));
+                    uniforms.push(suniform);
                 }
-                let suniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("shadow-uniform"),
-                    size: sdata.len() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.queue.write_buffer(&suniform, 0, &sdata);
-                shadow_binds.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("shadow-bind"),
-                    layout: &self.shadow_bind_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: suniform.as_entire_binding(),
-                    }],
-                }));
-                uniforms.push(suniform);
             }
             prepared.push(Prepared {
                 draw,
                 gpu,
                 bind_groups,
+                planar_bind_groups,
                 shadow_binds,
                 _uniforms: uniforms,
                 blend,
@@ -1902,14 +2827,27 @@ impl WgpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // Uniform buffers / scratch textures from slice B/C
+        // module passes, kept alive until submit.
+        let mut slice_keepalive: Vec<wgpu::Buffer> = Vec::new();
+        let mut slice_textures: Vec<wgpu::Texture> = Vec::new();
 
-        // Shadow pass first.
+        // Shadow passes first: directional, then each spot
+        // layer (re-aimed this frame via spot_vps).
+        let shadow_start = std::time::Instant::now();
+        let mut shadow_targets: Vec<&wgpu::TextureView> = Vec::new();
         if shadows_on {
+            shadow_targets.push(&shadow_view);
+        }
+        for layer_view in &spot_shadow_layer_views {
+            shadow_targets.push(layer_view);
+        }
+        for (map_idx, map_view) in shadow_targets.iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sevyn-game-shadow"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &shadow_view,
+                    view: map_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1928,161 +2866,459 @@ impl WgpuRenderer {
                     if sub.alpha_mode == AlphaMode::Blend {
                         continue;
                     }
-                    pass.set_bind_group(0, &prep.shadow_binds[si], &[]);
+                    pass.set_bind_group(0, &prep.shadow_binds[map_idx][si], &[]);
                     pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
                     pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..sub.index_count, 0, 0..1);
                 }
             }
         }
+        let shadow_ms = shadow_start.elapsed().as_secs_f32() * 1000.0;
 
-        // Main ops: quad batches + mesh draws interleaved by z.
-        let mut cleared = false;
-        let mut depth_cleared = false;
-        let mut quad_at = 0usize;
+        // --- Planar reflection (step 2, slice C) ---
+        // Mirrored camera + oblique plane clip, scene geometry
+        // only (no quads/HUD, no wireframe, no volumetrics),
+        // linear HDR into Rgba16Float mip 0 + dummy MRT
+        // attachments, then mip chain for roughness blur.
+        let scene_start = std::time::Instant::now();
+        if let (Some(target), Some(planar_bind)) = (&planar_target, &planar_lights_bind) {
+            let clear = if lights.fog_density > 0.0 {
+                wgpu::Color {
+                    r: lights.fog_color[0] as f64,
+                    g: lights.fog_color[1] as f64,
+                    b: lights.fog_color[2] as f64,
+                    a: 1.0,
+                }
+            } else {
+                wgpu::Color {
+                    r: (lights.ambient_sky[0] * lights.ambient_intensity * 0.5) as f64,
+                    g: (lights.ambient_sky[1] * lights.ambient_intensity * 0.5) as f64,
+                    b: (lights.ambient_sky[2] * lights.ambient_intensity * 0.5) as f64,
+                    a: 1.0,
+                }
+            };
+            // Dummy normal/velocity/linear-depth attachments at
+            // planar res (fs_mesh MRT locations 1-3; unused).
+            let mut dummy_views: Vec<wgpu::TextureView> = Vec::new();
+            for (label, fmt) in [
+                ("sevyn-planar-normal", NORMAL_FORMAT),
+                ("sevyn-planar-velocity", VELOCITY_FORMAT),
+                ("sevyn-planar-linear-depth", LINEAR_DEPTH_FORMAT),
+            ] {
+                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: target.width,
+                        height: target.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                dummy_views.push(tex.create_view(&Default::default()));
+                slice_textures.push(tex);
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sevyn-planar-reflection"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &target.mip_views[0],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &dummy_views[0],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &dummy_views[1],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &dummy_views[2],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: SKY_LINEAR_DEPTH,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &target.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(1, planar_bind, &[]);
+                for &mi in &mesh_order {
+                    let prep = &prepared[mi];
+                    if prep.draw.wireframe {
+                        continue;
+                    }
+                    for (si, sub) in prep.gpu.submeshes.iter().enumerate() {
+                        let pipeline = if sub.double_sided {
+                            &pipelines.mesh_double
+                        } else {
+                            &pipelines.mesh
+                        };
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &prep.planar_bind_groups[si], &[]);
+                        pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
+                        pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
+                    }
+                }
+            }
+            slice_keepalive.extend(self.rv.encode_planar_mips(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                target,
+            ));
+        }
+
+        // --- Main scene (step 3) ---
         let sky_clear = wgpu::Color {
             r: sky[0] as f64,
             g: sky[1] as f64,
             b: sky[2] as f64,
             a: 1.0,
         };
-        for &mi in &mesh_order {
-            let prep = &prepared[mi];
-            let mut to = quad_at;
-            while to < instances.len() && instances[to].z <= prep.draw.sort_z {
-                to += 1;
-            }
-            if to > quad_at || !cleared {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("sevyn-game-quads"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: scene_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: if cleared {
-                                wgpu::LoadOp::Load
-                            } else {
-                                wgpu::LoadOp::Clear(sky_clear)
+        if hdr_on {
+            let hdr_view = hdr_view.unwrap();
+            let hdr2_view = hdr2_view.unwrap();
+            let normal_view = normal_view.unwrap();
+            let velocity_view = velocity_view.unwrap();
+            let linear_depth_view = linear_depth_view.unwrap();
+            let depth_view = depth_view.unwrap();
+            // Clear pass: HDR to sky (inverse-ACES compensated
+            // so composite returns the authored sky colour),
+            // normal to (0,0,0,rough=1) sky marker, velocity 0,
+            // linear depth sky sentinel, depth 1. All later
+            // scene passes Load.
+            let sky_hdr = [
+                inverse_aces(srgb_to_linear(sky[0])) / exposure,
+                inverse_aces(srgb_to_linear(sky[1])) / exposure,
+                inverse_aces(srgb_to_linear(sky[2])) / exposure,
+            ];
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sevyn-game-hdr-clear"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: hdr_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: sky_hdr[0] as f64,
+                                    g: sky_hdr[1] as f64,
+                                    b: sky_hdr[2] as f64,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
                             },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                cleared = true;
-                if to > quad_at {
-                    pass.set_pipeline(&pipelines.quad);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    pass.set_vertex_buffer(0, instance_buf.slice(..));
-                    pass.draw(0..6, quad_at as u32..to as u32);
-                }
-            }
-            quad_at = to;
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sevyn-game-mesh"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if cleared {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(sky_clear)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: depth_view.as_ref().map(|dv| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view: dv,
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: normal_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: velocity_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: linear_depth_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: SKY_LINEAR_DEPTH,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
                         depth_ops: Some(wgpu::Operations {
-                            load: if depth_cleared {
-                                wgpu::LoadOp::Load
-                            } else {
-                                wgpu::LoadOp::Clear(1.0)
-                            },
+                            load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            // Painter interleave: quad batches + mesh draws by
+            // z, all into HDR. Quads after the last mesh draw
+            // are the HUD suffix (post-composite, below).
+            let mut quad_at = 0usize;
+            for &mi in &mesh_order {
+                let prep = &prepared[mi];
+                let mut to = quad_at;
+                while to < instances.len() && instances[to].z <= prep.draw.sort_z {
+                    to += 1;
+                }
+                if to > quad_at {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("sevyn-game-quads-hdr"),
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: hdr_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: normal_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: velocity_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: linear_depth_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                        ],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_pipeline(&pipelines.quad_hdr);
+                    pass.set_bind_group(0, &self.bind_group_hdr, &[]);
+                    pass.set_vertex_buffer(0, instance_buf.slice(..));
+                    pass.draw(0..6, quad_at as u32..to as u32);
+                }
+                quad_at = to;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sevyn-game-mesh"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: hdr_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: normal_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: velocity_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: linear_depth_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(1, &lights_bind, &[]);
+                for (si, sub) in prep.gpu.submeshes.iter().enumerate() {
+                    let pipeline = if prep.draw.wireframe {
+                        &pipelines.wire
+                    } else if sub.double_sided {
+                        &pipelines.mesh_double
+                    } else {
+                        &pipelines.mesh
+                    };
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &prep.bind_groups[si], &[]);
+                    pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
+                    if prep.draw.wireframe {
+                        pass.set_index_buffer(
+                            sub.line_index_buf.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..sub.line_index_count, 0, 0..1);
+                    } else {
+                        pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..sub.index_count, 0, 0..1);
                     }
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            cleared = true;
-            depth_cleared = true;
-            pass.set_bind_group(1, &lights_bind, &[]);
-            for (si, sub) in prep.gpu.submeshes.iter().enumerate() {
-                let pipeline = if prep.draw.wireframe {
-                    &pipelines.wire
-                } else if sub.double_sided {
-                    &pipelines.mesh_double
-                } else {
-                    &pipelines.mesh
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &prep.bind_groups[si], &[]);
-                pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
-                if prep.draw.wireframe {
-                    pass.set_index_buffer(sub.line_index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..sub.line_index_count, 0, 0..1);
-                } else {
-                    pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..sub.index_count, 0, 0..1);
                 }
             }
-        }
-        if quad_at < instances.len() || !cleared {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sevyn-game-quads"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if cleared {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(sky_clear)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if quad_at < instances.len() {
-                pass.set_pipeline(&pipelines.quad);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, instance_buf.slice(..));
-                pass.draw(0..6, quad_at as u32..instances.len() as u32);
+            let scene_ms = scene_start.elapsed().as_secs_f32() * 1000.0;
+            let post_start = std::time::Instant::now();
+            // --- Post: SSAO (4) -> volumetrics (5) -> motion
+            // blur (6), HDR ping-pong. Each pass that runs
+            // swaps which HDR target is current; bloom and
+            // composite sample the current one.
+            let hdr_views: [&wgpu::TextureView; 2] = [hdr_view, hdr2_view];
+            let mut hdr_current = 0usize;
+            {
+                let cam = camera.expect("mesh draws require a camera");
+                let settings = crate::postfx::PostFxSettings {
+                    shutter_scale: lights.motion_blur_shutter,
+                    ..Default::default()
+                };
+                if self.postfx.apply_ssao(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    hdr_views[hdr_current],
+                    hdr_views[1 - hdr_current],
+                    linear_depth_view,
+                    normal_view,
+                    render_w,
+                    render_h,
+                    &cam,
+                    &quality,
+                    &settings,
+                ) {
+                    hdr_current = 1 - hdr_current;
+                }
+                if vol_on {
+                    let (vtex, vview, vw, vh) = self.rv.create_volumetric(
+                        &self.device,
+                        render_w,
+                        render_h,
+                        quality.volumetric_scale,
+                    );
+                    // Raymarch uniform reads quality steps from
+                    // lights; hand it the clamped quality.
+                    let vol_lights = SceneLights {
+                        quality,
+                        ..lights.clone()
+                    };
+                    let frame = VolumetricFrame {
+                        lights: &vol_lights,
+                        camera: cam,
+                        aspect,
+                        width: render_w,
+                        height: render_h,
+                        vol_width: vw,
+                        vol_height: vh,
+                        shadows_on,
+                        spot_shadow_indices: &spot_shadow_indices,
+                        spot_vps: &spot_vps,
+                    };
+                    slice_keepalive.extend(self.rv.encode_volumetric(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        &frame,
+                        linear_depth_view,
+                        &shadow_view,
+                        &self.shadow_sampler,
+                        &spot_shadow_view,
+                        &vview,
+                    ));
+                    slice_keepalive.extend(self.rv.encode_volumetric_composite(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        &frame,
+                        hdr_views[hdr_current],
+                        &vview,
+                        linear_depth_view,
+                        hdr_views[1 - hdr_current],
+                        HDR_FORMAT,
+                        false, // linear HDR composite, pre-motion-blur/pre-bloom
+                    ));
+                    slice_textures.push(vtex);
+                    hdr_current = 1 - hdr_current;
+                }
+                if self.postfx.apply_motion_blur(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    hdr_views[hdr_current],
+                    hdr_views[1 - hdr_current],
+                    velocity_view,
+                    linear_depth_view,
+                    render_w,
+                    render_h,
+                    &cam,
+                    &quality,
+                    &settings,
+                ) {
+                    hdr_current = 1 - hdr_current;
+                }
             }
-        }
-        if bloom_on {
-            let (bw, bh) = ((width / 2).max(1), (height / 2).max(1));
-            let make_bloom_tex = |label: &str| {
-                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: bw,
-                        height: bh,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                let v = tex.create_view(&Default::default());
-                (tex, v)
-            };
-            let (_tex_a, view_a) = make_bloom_tex("bloom-a");
-            let (_tex_b, view_b) = make_bloom_tex("bloom-b");
+            let hdr_current_view: &wgpu::TextureView = hdr_views[hdr_current];
+            // --- Bloom (step 7) + composite (step 8) ---
             let mut post_uniforms: Vec<wgpu::Buffer> = Vec::new();
             let post_pass = |encoder: &mut wgpu::CommandEncoder,
                              pipeline: &wgpu::RenderPipeline,
@@ -2091,14 +3327,16 @@ impl WgpuRenderer {
                              dst: &wgpu::TextureView,
                              texel: [f32; 2],
                              amount: f32,
+                             extra: [f32; 4],
+                             load: wgpu::LoadOp<wgpu::Color>,
                              uniforms: &mut Vec<wgpu::Buffer>| {
-                let mut data: Vec<u8> = Vec::with_capacity(16);
-                for f in [texel[0], texel[1], amount, 0.0] {
+                let mut data: Vec<u8> = Vec::with_capacity(32);
+                for f in [texel[0], texel[1], amount, 0.0].into_iter().chain(extra) {
                     data.extend_from_slice(&f.to_le_bytes());
                 }
                 let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("post-uniform"),
-                    size: 16,
+                    size: 32,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -2127,12 +3365,12 @@ impl WgpuRenderer {
                 });
                 uniforms.push(uniform);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("sevyn-game-bloom"),
+                    label: Some("sevyn-game-post"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: dst,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -2144,50 +3382,164 @@ impl WgpuRenderer {
                 pass.set_bind_group(0, &bind, &[]);
                 pass.draw(0..3, 0..1);
             };
-            let tx = 1.0 / bw as f32;
-            let ty = 1.0 / bh as f32;
-            post_pass(
-                &mut encoder,
-                &pipelines.post_bright,
-                scene_view,
-                &self.white_texture,
-                &view_a,
-                [tx, ty],
-                0.55,
-                &mut post_uniforms,
-            );
-            for spread in [1.0f32, 2.2] {
+            let bloom_on = lights.bloom > 0.01;
+            // Bloom chain textures live until submit; keep the
+            // Texture handles in this Vec.
+            let mut bloom_textures: Vec<wgpu::Texture> = Vec::new();
+            let mut bloom_top_view: Option<wgpu::TextureView> = None;
+            if bloom_on {
+                // Levels: 1/2, 1/4, 1/8, 1/16, 1/32 res.
+                let mut sizes: Vec<(u32, u32)> = Vec::new();
+                let (mut bw, mut bh) = ((render_w / 2).max(1), (render_h / 2).max(1));
+                for _ in 0..BLOOM_LEVELS {
+                    sizes.push((bw, bh));
+                    bw = (bw / 2).max(1);
+                    bh = (bh / 2).max(1);
+                }
+                let mut views: Vec<wgpu::TextureView> = Vec::new();
+                for (lw, lh) in sizes.iter() {
+                    let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("sevyn-game-bloom-level"),
+                        size: wgpu::Extent3d {
+                            width: *lw,
+                            height: *lh,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: HDR_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    });
+                    views.push(tex.create_view(&Default::default()));
+                    bloom_textures.push(tex);
+                }
+                // Bright pass HDR -> level 0.
                 post_pass(
                     &mut encoder,
-                    &pipelines.post_blur,
-                    &view_a,
-                    &self.white_texture,
-                    &view_b,
-                    [tx * spread, 0.0],
-                    0.0,
+                    &pipelines.post_bright,
+                    hdr_current_view,
+                    &self.black_texture,
+                    &views[0],
+                    [1.0 / render_w as f32, 1.0 / render_h as f32],
+                    BLOOM_THRESHOLD,
+                    [0.0; 4],
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     &mut post_uniforms,
                 );
-                post_pass(
-                    &mut encoder,
-                    &pipelines.post_blur,
-                    &view_b,
-                    &self.white_texture,
-                    &view_a,
-                    [0.0, ty * spread],
-                    0.0,
-                    &mut post_uniforms,
-                );
+                // Down chain.
+                for level in 1..BLOOM_LEVELS {
+                    let (sw, sh) = sizes[level - 1];
+                    post_pass(
+                        &mut encoder,
+                        &pipelines.post_down,
+                        &views[level - 1],
+                        &self.black_texture,
+                        &views[level],
+                        [1.0 / sw as f32, 1.0 / sh as f32],
+                        0.0,
+                        [0.0; 4],
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        &mut post_uniforms,
+                    );
+                }
+                // Up chain: additive accumulate smaller into
+                // larger (weight < 1 keeps energy sane).
+                for level in (1..BLOOM_LEVELS).rev() {
+                    post_pass(
+                        &mut encoder,
+                        &pipelines.post_up,
+                        &views[level],
+                        &self.black_texture,
+                        &views[level - 1],
+                        [0.0, 0.0],
+                        0.7,
+                        [0.0; 4],
+                        wgpu::LoadOp::Load,
+                        &mut post_uniforms,
+                    );
+                }
+                bloom_top_view = views.into_iter().next();
             }
+            // Composite LAST: exposure -> ACES -> vignette ->
+            // sRGB (hardware when target is sRGB). Vignette
+            // only on atmosphere rigs (fog/bloom), preserving
+            // the Runner daytime frame.
+            let vignette = if lights.fog_density > 0.0 || lights.bloom > 0.01 {
+                0.34
+            } else {
+                0.0
+            };
+            // Composite samples the (possibly render-scaled)
+            // HDR target by uv with a linear sampler: that
+            // bilinear upscale to the output view IS the
+            // render_scale presentation; HUD draws native
+            // after it.
             post_pass(
                 &mut encoder,
                 &pipelines.post_composite,
-                scene_view,
-                &view_a,
+                hdr_current_view,
+                bloom_top_view.as_ref().unwrap_or(&self.black_texture),
                 view,
-                [tx, ty],
-                lights.bloom * 1.15,
+                [1.0 / render_w as f32, 1.0 / render_h as f32],
+                if bloom_on { lights.bloom * 0.85 } else { 0.0 },
+                [exposure, vignette, if output_srgb { 1.0 } else { 0.0 }, 0.0],
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 &mut post_uniforms,
             );
+            // HUD suffix: quads after the last mesh draw,
+            // direct to the final target, crisp/unblurred.
+            if quad_at < instances.len() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sevyn-game-hud-quads"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&pipelines.quad);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, instance_buf.slice(..));
+                pass.draw(0..6, quad_at as u32..instances.len() as u32);
+            }
+            let post_ms = post_start.elapsed().as_secs_f32() * 1000.0;
+            self.record_stats(frame_start, shadow_ms, scene_ms, post_ms);
+        } else {
+            // Quad-only legacy path: direct to final target,
+            // painter order, sky clear (byte-identical to
+            // pre-HDR for non-sRGB targets).
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sevyn-game-quads"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(sky_clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if !instances.is_empty() {
+                pass.set_pipeline(&pipelines.quad);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, instance_buf.slice(..));
+                pass.draw(0..6, 0..instances.len() as u32);
+            }
+            drop(pass);
+            let scene_ms = scene_start.elapsed().as_secs_f32() * 1000.0;
+            self.record_stats(frame_start, shadow_ms, scene_ms, 0.0);
         }
         if let (Some(texture), Some(readback)) = (&owned_texture, &readback) {
             encoder.copy_texture_to_buffer(
@@ -2213,8 +3565,21 @@ impl WgpuRenderer {
             );
         }
         self.queue.submit([encoder.finish()]);
+        drop(slice_keepalive);
+        drop(slice_textures);
+        drop(lights_uniforms);
 
         let Some(readback) = readback else {
+            // Present path: CPU submit time feeds the planar
+            // auto-off EMA (GPU timestamp queries not wired).
+            let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+            self.planar_auto
+                .lock()
+                .unwrap()
+                .update(frame_ms, lights.planar_budget_ms);
+            self.sync_planar_stats();
+            self.adaptive.lock().unwrap().update(frame_ms);
+            self.sync_adaptive_stats();
             return Ok(Vec::new());
         };
         let slice = readback.slice(..);
@@ -2234,10 +3599,37 @@ impl WgpuRenderer {
         }
         drop(data);
         readback.unmap();
+        // Readback path frame time (includes GPU wait) feeds
+        // the planar auto-off EMA; verdict applies next frame.
+        let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        self.planar_auto
+            .lock()
+            .unwrap()
+            .update(frame_ms, lights.planar_budget_ms);
+        self.sync_planar_stats();
+        self.adaptive.lock().unwrap().update(frame_ms);
+        self.sync_adaptive_stats();
         for px in out.chunks_exact_mut(4) {
             px[3] = 255;
         }
         Ok(out)
+    }
+
+    fn record_stats(
+        &self,
+        frame_start: std::time::Instant,
+        shadow_ms: f32,
+        scene_ms: f32,
+        post_ms: f32,
+    ) {
+        let submit_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        let mut stats = self.stats.lock().unwrap();
+        let first = stats.frames == 0;
+        stats.frames += 1;
+        FrameStats::ema(&mut stats.cpu_submit_ms_ema, submit_ms, first);
+        FrameStats::ema(&mut stats.cpu_shadow_ms_ema, shadow_ms, first);
+        FrameStats::ema(&mut stats.cpu_scene_ms_ema, scene_ms, first);
+        FrameStats::ema(&mut stats.cpu_post_ms_ema, post_ms, first);
     }
 }
 
@@ -2305,6 +3697,7 @@ mod tests {
             cast_shadow: true,
             paint: [1.0, 1.0, 1.0],
             neon: [0.0, 0.0, 0.0],
+            prev_transform: None,
         }
     }
 
@@ -2321,6 +3714,8 @@ mod tests {
             fov_degrees: 50.0,
             near: 0.01,
             far: 50.0,
+            prev_eye: None,
+            prev_target: None,
         };
         let lights = SceneLights {
             shadow_center: [0.0, 0.0, 0.0],
@@ -2428,6 +3823,8 @@ mod tests {
             fov_degrees: 50.0,
             near: 0.1,
             far: 60.0,
+            prev_eye: None,
+            prev_target: None,
         };
         fn draws<'a>(ground: &'a Model, coin: &'a Model) -> Vec<MeshDraw<'a>> {
             vec![
@@ -2441,6 +3838,7 @@ mod tests {
                     cast_shadow: false,
                     paint: [1.0, 1.0, 1.0],
                     neon: [0.0, 0.0, 0.0],
+                    prev_transform: None,
                 },
                 MeshDraw {
                     model: coin,
@@ -2452,9 +3850,10 @@ mod tests {
                     cast_shadow: true,
                     paint: [1.0, 1.0, 1.0],
                     neon: [0.0, 0.0, 0.0],
+                    prev_transform: None,
                 },
             ]
-        };
+        }
         let mut lights = SceneLights {
             shadow_center: [0.0, 0.0, 0.0],
             shadow_radius: 7.0,
@@ -2495,6 +3894,8 @@ mod tests {
             fov_degrees: 50.0,
             near: 0.01,
             far: 50.0,
+            prev_eye: None,
+            prev_target: None,
         };
         // Dark scene: no sun, faint ambient.
         let dark = SceneLights {
@@ -2521,6 +3922,7 @@ mod tests {
                 color: [1.0, 0.15, 0.1],
                 intensity: 6.0,
                 range: 0.0,
+                cast_shadow: false,
             }],
             spots: vec![SpotLight {
                 position: [0.0, 3.0, 0.5],
@@ -2530,6 +3932,7 @@ mod tests {
                 range: 0.0,
                 inner_cone_degrees: 18.0,
                 outer_cone_degrees: 32.0,
+                cast_shadow: false,
             }],
             ..SceneLights::default()
         };
@@ -2567,6 +3970,8 @@ mod tests {
             fov_degrees: 50.0,
             near: 0.05,
             far: 60.0,
+            prev_eye: None,
+            prev_target: None,
         };
         let lights = SceneLights {
             shadow_center: [0.0, 0.0, 0.0],
@@ -2589,6 +3994,7 @@ mod tests {
                 cast_shadow: true,
                 paint: [1.0, 1.0, 1.0],
                 neon: [0.0, 0.0, 0.0],
+                prev_transform: None,
             };
             renderer
                 .render_frame(&[], &[draw], Some(camera), &lights, 320, 240)
@@ -2637,6 +4043,8 @@ mod tests {
             fov_degrees: 62.0,
             near: 0.1,
             far: 200.0,
+            prev_eye: None,
+            prev_target: None,
         };
         let draws = vec![
             MeshDraw {
@@ -2649,6 +4057,7 @@ mod tests {
                 cast_shadow: false,
                 paint: [1.0; 3],
                 neon: [0.0; 3],
+                prev_transform: None,
             },
             MeshDraw {
                 model: get("car-coupe.glb"),
@@ -2665,6 +4074,7 @@ mod tests {
                 cast_shadow: true,
                 paint: [0.85, 0.08, 0.12],
                 neon: [0.1, 0.9, 1.0],
+                prev_transform: None,
             },
             MeshDraw {
                 model: get("sign-1.glb"),
@@ -2676,6 +4086,7 @@ mod tests {
                 cast_shadow: false,
                 paint: [1.0; 3],
                 neon: [0.0; 3],
+                prev_transform: None,
             },
         ];
         let base = SceneLights {
@@ -2688,6 +4099,7 @@ mod tests {
                 color: [1.0, 0.72, 0.42],
                 intensity: 60.0,
                 range: 44.0,
+                cast_shadow: false,
             }],
             spots: vec![SpotLight {
                 position: [0.0, 0.8, -2.1],
@@ -2697,6 +4109,7 @@ mod tests {
                 range: 75.0,
                 inner_cone_degrees: 17.0,
                 outer_cone_degrees: 32.0,
+                cast_shadow: false,
             }],
             exposure: 1.15,
             ..SceneLights::default()
@@ -2735,6 +4148,1128 @@ mod tests {
             "atmosphere changes the frame: wet {:.1} dry {:.1}",
             mean(&wet_img),
             mean(&dry)
+        );
+    }
+
+    /// Flat quad model facing +Z, for HDR pipeline tests.
+    fn quad_model(emissive: [f32; 3], paint_slot: u8, roughness: f32, size: f32) -> Model {
+        let h = size / 2.0;
+        let verts = vec![
+            crate::mesh::MeshVertex {
+                pos: [-h, -h, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+            },
+            crate::mesh::MeshVertex {
+                pos: [h, -h, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+            },
+            crate::mesh::MeshVertex {
+                pos: [h, h, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 1.0],
+            },
+            crate::mesh::MeshVertex {
+                pos: [-h, h, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+        ];
+        Model {
+            name: "test-quad".into(),
+            meshes: vec![crate::mesh::DrawMesh {
+                name: "quad".into(),
+                vertices: verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                texture: None,
+                double_sided: true,
+                material_name: "test".into(),
+                metallic: 0.0,
+                roughness,
+                metallic_roughness_texture: None,
+                normal_texture: None,
+                normal_scale: 1.0,
+                emissive,
+                emissive_texture: None,
+                paint_slot,
+                alpha_mode: AlphaMode::Opaque,
+                alpha_cutoff: 0.5,
+                joints: Vec::new(),
+                joint_weights: Vec::new(),
+                skin: None,
+                morph_targets: Vec::new(),
+                node: 0,
+                dynamic: false,
+            }],
+            bounds: crate::mesh::Bounds::empty(),
+            warnings: Vec::new(),
+            camera: None,
+            node_count: 1,
+            material_count: 1,
+            texture_count: 0,
+            nodes: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+            lights: SceneLights::default(),
+            has_lights: false,
+        }
+    }
+
+    fn quad_draw<'a>(model: &'a Model, pos: [f32; 3]) -> MeshDraw<'a> {
+        MeshDraw {
+            model,
+            cache_key: 0,
+            transform: crate::mesh::mat_instance(pos, 0.0, 0.0, 1.0),
+            wireframe: false,
+            tint: [1.0; 4],
+            sort_z: 0.0,
+            cast_shadow: false,
+            paint: [1.0, 1.0, 1.0],
+            neon: [0.0, 0.0, 0.0],
+            prev_transform: None,
+        }
+    }
+
+    fn black_backdrop(w: f32, h: f32) -> Vec<Quad> {
+        vec![Quad {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            color: "#000000",
+            radius: 0.0,
+            z: -1000.0,
+            material: crate::render::Material::Flat,
+            phase: 0.0,
+        }]
+    }
+
+    fn dark_lights() -> SceneLights {
+        SceneLights {
+            directional: None,
+            ambient_sky: [0.0, 0.0, 0.0],
+            ambient_ground: [0.0, 0.0, 0.0],
+            ambient_intensity: 0.0,
+            exposure: 1.0,
+            ..SceneLights::default()
+        }
+    }
+
+    fn region_mean(img: &[u8], w: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> f64 {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let at = (y * w + x) * 4;
+                sum += img[at] as u64 + img[at + 1] as u64 + img[at + 2] as u64;
+                count += 1;
+            }
+        }
+        sum as f64 / count.max(1) as f64
+    }
+
+    #[test]
+    fn hdr_bloom_thresholds_emissive_and_aces_is_last() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let camera = Camera3d {
+            eye: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 50.0,
+            near: 0.1,
+            far: 50.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let backdrop = black_backdrop(320.0, 240.0);
+        // Halo region above the quad (quad spans ~y 79..161).
+        let halo = |img: &[u8]| region_mean(img, 320, 130, 190, 35, 70);
+        let centre = |img: &[u8]| {
+            let at = (120 * 320 + 160) * 4;
+            img[at] as u32 + img[at + 1] as u32 + img[at + 2] as u32
+        };
+        // Emissive 3.0 (HDR > 1): bloom halo appears.
+        let hot = quad_model([3.0, 3.0, 3.0], 0, 1.0, 1.6);
+        let mut lights = dark_lights();
+        let no_bloom = renderer
+            .render_frame(
+                &backdrop,
+                &[quad_draw(&hot, [0.0; 3])],
+                Some(camera),
+                &lights,
+                320,
+                240,
+            )
+            .expect("hot no-bloom");
+        lights.bloom = 0.8;
+        let bloomed = renderer
+            .render_frame(
+                &backdrop,
+                &[quad_draw(&hot, [0.0; 3])],
+                Some(camera),
+                &lights,
+                320,
+                240,
+            )
+            .expect("hot bloom");
+        assert!(
+            halo(&bloomed) > halo(&no_bloom) + 15.0,
+            "HDR bloom halo: {} vs {}",
+            halo(&bloomed),
+            halo(&no_bloom)
+        );
+        // ACES last: centre is already near-white pre-bloom;
+        // bloom added pre-tonemap barely moves it (tonemap
+        // compresses), while the halo gained a lot.
+        assert!(
+            centre(&bloomed) < centre(&no_bloom) + 40,
+            "centre compressed by ACES: {} vs {}",
+            centre(&bloomed),
+            centre(&no_bloom)
+        );
+        assert!(
+            centre(&no_bloom) > 650,
+            "emissive 3 near white: {}",
+            centre(&no_bloom)
+        );
+        // Emissive 0.5 (below threshold): bloom adds ~nothing.
+        let dim = quad_model([0.5, 0.5, 0.5], 0, 1.0, 1.6);
+        lights.bloom = 0.0;
+        let dim_no = renderer
+            .render_frame(
+                &backdrop,
+                &[quad_draw(&dim, [0.0; 3])],
+                Some(camera),
+                &lights,
+                320,
+                240,
+            )
+            .expect("dim no-bloom");
+        lights.bloom = 0.8;
+        let dim_bloom = renderer
+            .render_frame(
+                &backdrop,
+                &[quad_draw(&dim, [0.0; 3])],
+                Some(camera),
+                &lights,
+                320,
+                240,
+            )
+            .expect("dim bloom");
+        assert!(
+            (halo(&dim_bloom) - halo(&dim_no)).abs() < 3.0,
+            "sub-threshold emissive does not bloom: {} vs {}",
+            halo(&dim_bloom),
+            halo(&dim_no)
+        );
+        // Exposure is composite-side: doubling it brightens the
+        // dim quad centre measurably.
+        lights.bloom = 0.0;
+        lights.exposure = 2.0;
+        let exposed = renderer
+            .render_frame(
+                &backdrop,
+                &[quad_draw(&dim, [0.0; 3])],
+                Some(camera),
+                &lights,
+                320,
+                240,
+            )
+            .expect("exposed");
+        assert!(
+            centre(&exposed) > centre(&dim_no) + 60,
+            "exposure in composite: {} vs {}",
+            centre(&exposed),
+            centre(&dim_no)
+        );
+        // Frame stats recorded.
+        let stats = renderer.frame_stats();
+        assert!(stats.frames >= 5, "stats frames {}", stats.frames);
+        assert!(stats.cpu_submit_ms_ema >= 0.0);
+        renderer.set_planar_auto_off(true);
+        assert!(renderer.frame_stats().planar_auto_off);
+        renderer.set_planar_auto_off(false);
+    }
+
+    #[test]
+    fn render_scale_upscales_and_adaptive_seeds_by_adapter() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let camera = Camera3d {
+            eye: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 50.0,
+            near: 0.1,
+            far: 50.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let backdrop = black_backdrop(320.0, 240.0);
+        let hot = quad_model([3.0, 3.0, 3.0], 0, 1.0, 1.6);
+        let draws = [quad_draw(&hot, [0.0; 3])];
+        let mut lights = dark_lights();
+        lights.bloom = 0.8;
+        lights.adaptive.enabled = false;
+        let native = renderer
+            .render_frame(&backdrop, &draws, Some(camera), &lights, 320, 240)
+            .expect("native render");
+        assert_eq!(renderer.frame_stats().effective_quality.render_scale, 1.0);
+        // Half-res internal render, composite upscales: same
+        // output size, same lit centre, similar total energy
+        // (bilinear upscale, not a crop or a black frame).
+        lights.quality.render_scale = 0.5;
+        let scaled = renderer
+            .render_frame(&backdrop, &draws, Some(camera), &lights, 320, 240)
+            .expect("render-scaled frame");
+        assert_eq!(scaled.len(), native.len(), "output size unchanged");
+        assert_eq!(renderer.frame_stats().effective_quality.render_scale, 0.5);
+        let energy = |img: &[u8]| img.iter().map(|v| *v as u64).sum::<u64>();
+        let (en, es) = (energy(&native), energy(&scaled));
+        eprintln!("render_scale energy native={en} scaled={es}");
+        assert!(es > en * 3 / 4 && es < en * 5 / 4, "upscale keeps energy");
+        let centre = (120 * 320 + 160) * 4;
+        assert!(scaled[centre] > 200, "centre lit at render_scale 0.5");
+        // Adaptive seed: tier-2 ceiling, effective capped by
+        // adapter class on the first adaptive frame.
+        lights.quality = crate::light::RenderQuality::for_tier(2);
+        lights.adaptive.enabled = true;
+        renderer
+            .render_frame(&backdrop, &draws, Some(camera), &lights, 320, 240)
+            .expect("adaptive frame");
+        let state = renderer.adaptive_state();
+        let expected_ssao = match renderer.info.device_type.as_str() {
+            "Cpu" => 0.25,
+            "IntegratedGpu" => 0.5,
+            _ => 1.0,
+        };
+        assert_eq!(state.effective.ssao_scale, expected_ssao, "seed cap");
+        assert_eq!(state.ceiling.ssao_scale, 1.0, "ceiling untouched");
+        assert!(state.ema_ms.is_some(), "frame EMA tracked");
+        let stats = renderer.frame_stats();
+        assert!(stats.adaptive_enabled);
+        assert_eq!(stats.effective_quality, state.effective);
+    }
+
+    #[test]
+    fn height_fog_differs_by_altitude_on_gpu() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let model = quad_model([1.0, 1.0, 1.0], 0, 1.0, 6.0);
+        let backdrop = black_backdrop(320.0, 240.0);
+        let mut lights = dark_lights();
+        lights.fog_color = [0.02, 0.03, 0.08];
+        lights.fog_density = 0.04;
+        lights.fog_height_falloff = 0.25;
+        // Same 30 m distance, low vs high fragment.
+        let render_at = |pos: [f32; 3], lights: &SceneLights| {
+            let camera = Camera3d {
+                eye: [0.0, 2.0, 10.0],
+                target: pos,
+                fov_degrees: 50.0,
+                near: 0.1,
+                far: 100.0,
+                prev_eye: None,
+                prev_target: None,
+            };
+            let img = renderer
+                .render_frame(
+                    &backdrop,
+                    &[quad_draw(&model, pos)],
+                    Some(camera),
+                    lights,
+                    320,
+                    240,
+                )
+                .expect("fog render");
+            region_mean(&img, 320, 150, 170, 110, 130)
+        };
+        let low = render_at([0.0, 1.0, -20.0], &lights);
+        let high = render_at([0.0, 20.0, -14.0], &lights);
+        assert!(
+            high > low + 30.0,
+            "height fog: high {high:.0} vs low {low:.0} (same distance)"
+        );
+        // Falloff 0 = flat fog: altitude stops mattering.
+        lights.fog_height_falloff = 0.0;
+        let low_flat = render_at([0.0, 1.0, -20.0], &lights);
+        let high_flat = render_at([0.0, 20.0, -14.0], &lights);
+        assert!(
+            (high_flat - low_flat).abs() < 12.0,
+            "flat fog equal at same distance: {high_flat:.0} vs {low_flat:.0}"
+        );
+        assert!(
+            low_flat < low,
+            "flat fog denser than height fog at 1m: {low_flat:.0} vs {low:.0}"
+        );
+    }
+
+    #[test]
+    fn clearcoat_changes_paint_highlight() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let model = quad_model([0.0, 0.0, 0.0], 1, 0.85, 1.6);
+        let backdrop = black_backdrop(320.0, 240.0);
+        let camera = Camera3d {
+            eye: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 50.0,
+            near: 0.1,
+            far: 50.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let mut draw = quad_draw(&model, [0.0; 3]);
+        draw.paint = [0.6, 0.05, 0.08];
+        let mut lights = dark_lights();
+        lights.points = vec![PointLight {
+            position: [0.0, 0.0, 5.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 0.0,
+            cast_shadow: false,
+        }];
+        let peak = |img: &[u8]| -> u32 {
+            let mut best = 0u32;
+            for y in 105..135 {
+                for x in 145..175 {
+                    let at = (y * 320 + x) * 4;
+                    best = best.max(img[at] as u32 + img[at + 1] as u32 + img[at + 2] as u32);
+                }
+            }
+            best
+        };
+        lights.clearcoat = 0.0;
+        lights.clearcoat_roughness = 0.15;
+        let paint_draw = || MeshDraw {
+            paint: draw.paint,
+            ..quad_draw(&model, [0.0; 3])
+        };
+        let no_coat = renderer
+            .render_frame(&backdrop, &[paint_draw()], Some(camera), &lights, 320, 240)
+            .expect("no coat");
+        lights.clearcoat = 1.0;
+        let coated = renderer
+            .render_frame(&backdrop, &[paint_draw()], Some(camera), &lights, 320, 240)
+            .expect("coated");
+        assert!(
+            peak(&coated) > peak(&no_coat) + 80,
+            "clearcoat highlight: {} vs {}",
+            peak(&coated),
+            peak(&no_coat)
+        );
+        // Rougher coat = broader, dimmer peak.
+        lights.clearcoat_roughness = 0.5;
+        let rough_coat = renderer
+            .render_frame(&backdrop, &[paint_draw()], Some(camera), &lights, 320, 240)
+            .expect("rough coat");
+        assert!(
+            peak(&coated) > peak(&rough_coat) + 60,
+            "coat roughness widens highlight: sharp {} rough {}",
+            peak(&coated),
+            peak(&rough_coat)
+        );
+    }
+
+    #[test]
+    fn spot_shadow_darkens_ground_under_lamp() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let ground_verts = vec![
+            crate::mesh::MeshVertex {
+                pos: [-6.0, 0.0, -6.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0, 0.0],
+            },
+            crate::mesh::MeshVertex {
+                pos: [6.0, 0.0, -6.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [1.0, 0.0],
+            },
+            crate::mesh::MeshVertex {
+                pos: [6.0, 0.0, 6.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [1.0, 1.0],
+            },
+            crate::mesh::MeshVertex {
+                pos: [-6.0, 0.0, 6.0],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0, 1.0],
+            },
+        ];
+        let ground = crate::gltf::load_model_embedded(
+            "ground.glb",
+            &crate::gltf::write_glb(
+                "ground",
+                &ground_verts,
+                &[0, 2, 1, 0, 3, 2],
+                [0.9, 0.9, 0.9, 1.0],
+                None,
+            ),
+        )
+        .unwrap();
+        let coin =
+            crate::gltf::load_model_embedded("coin.glb", &crate::showcase::coin_glb()).unwrap();
+        let camera = Camera3d {
+            eye: [0.0, 4.5, 6.5],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 50.0,
+            near: 0.1,
+            far: 60.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let draws = vec![
+            MeshDraw {
+                model: &ground,
+                cache_key: 7,
+                transform: crate::mesh::mat_identity(),
+                wireframe: false,
+                tint: [1.0; 4],
+                sort_z: -1.0,
+                cast_shadow: false,
+                paint: [1.0, 1.0, 1.0],
+                neon: [0.0, 0.0, 0.0],
+                prev_transform: None,
+            },
+            MeshDraw {
+                model: &coin,
+                cache_key: 42,
+                transform: crate::mesh::mat_instance([0.0, 1.2, 0.0], 0.0, 0.0, 2.4),
+                wireframe: false,
+                tint: [1.0; 4],
+                sort_z: 0.0,
+                cast_shadow: true,
+                paint: [1.0, 1.0, 1.0],
+                neon: [0.0, 0.0, 0.0],
+                prev_transform: None,
+            },
+        ];
+        let lamp = |shadow: bool| SpotLight {
+            position: [0.0, 6.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 0.9, 0.75],
+            intensity: 90.0,
+            range: 30.0,
+            inner_cone_degrees: 25.0,
+            outer_cone_degrees: 45.0,
+            cast_shadow: shadow,
+        };
+        let mut lights = dark_lights();
+        lights.ambient_intensity = 0.05;
+        lights.ambient_sky = [0.4, 0.45, 0.6];
+        lights.ambient_ground = [0.2, 0.2, 0.2];
+        let lum = |img: &[u8]| -> u64 {
+            img.chunks_exact(4)
+                .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+                .sum()
+        };
+        lights.spots = vec![lamp(false)];
+        let lit = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("lamp no shadow");
+        lights.spots = vec![lamp(true)];
+        let shadowed = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("lamp shadow");
+        assert!(
+            lum(&shadowed) < lum(&lit),
+            "spot shadow darkens under lamp: {} vs {}",
+            lum(&shadowed),
+            lum(&lit)
+        );
+        // Quality count 0 = no map allocated for the spot.
+        lights.quality.spot_shadow_count = 0;
+        let no_map = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("lamp count 0");
+        assert!(
+            lum(&no_map) > lum(&shadowed),
+            "spot_shadow_count 0 disables the map: {} vs {}",
+            lum(&no_map),
+            lum(&shadowed)
+        );
+    }
+
+    #[test]
+    fn runner_daytime_sky_quad_survives_hdr_composite() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        // Sky quad alone (legacy direct path) vs sky quad +
+        // coin through the HDR graph: authored sky colour must
+        // come back (inverse-ACES quad write).
+        let sky = vec![Quad {
+            x: 0.0,
+            y: 0.0,
+            w: 320.0,
+            h: 240.0,
+            color: "#87ceeb",
+            radius: 0.0,
+            z: -1000.0,
+            material: crate::render::Material::Sky,
+            phase: 0.0,
+        }];
+        let direct = renderer.render(&sky, 320, 240).expect("sky direct");
+        let coin =
+            crate::gltf::load_model_embedded("coin.glb", &crate::showcase::coin_glb()).unwrap();
+        let camera = Camera3d {
+            eye: [0.0, 0.4, 2.2],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 50.0,
+            near: 0.01,
+            far: 50.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let lights = SceneLights {
+            shadow_center: [0.0, 0.0, 0.0],
+            shadow_radius: 4.0,
+            ..SceneLights::default()
+        };
+        let hdr = renderer
+            .render_frame(
+                &sky,
+                &[coin_draw(&coin, false)],
+                Some(camera),
+                &lights,
+                320,
+                240,
+            )
+            .expect("sky hdr");
+        for (x, y) in [(4usize, 4usize), (160, 10), (310, 30)] {
+            let at = (y * 320 + x) * 4;
+            for c in 0..3 {
+                let diff = (direct[at + c] as i32 - hdr[at + c] as i32).abs();
+                assert!(
+                    diff <= 5,
+                    "sky pixel ({x},{y}) channel {c}: direct {} hdr {}",
+                    direct[at + c],
+                    hdr[at + c]
+                );
+            }
+        }
+    }
+
+    fn plane_model(name: &str, corners: [[f32; 3]; 4], normal: [f32; 3]) -> Model {
+        let verts: Vec<crate::mesh::MeshVertex> = corners
+            .iter()
+            .enumerate()
+            .map(|(i, pos)| crate::mesh::MeshVertex {
+                pos: *pos,
+                normal,
+                uv: [(i % 2) as f32, (i / 2) as f32],
+            })
+            .collect();
+        crate::gltf::load_model_embedded(
+            name,
+            &crate::gltf::write_glb(name, &verts, &[0, 1, 2, 0, 2, 3], [1.0; 4], None),
+        )
+        .unwrap()
+    }
+
+    fn mean_lum(img: &[u8]) -> f64 {
+        img.chunks_exact(4)
+            .map(|p| (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0)
+            .sum::<f64>()
+            / (img.len() / 4) as f64
+    }
+
+    /// SSAO (slice B): floor meeting a back wall under flat
+    /// ambient — the corner/contact region must darken with
+    /// SSAO on vs explicit ssaoScale 0, everything else equal.
+    #[test]
+    fn ssao_darkens_corner_contact() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        // Floor (normal +Y) and back wall at z=-2 (normal +Z),
+        // wound so front faces point at the camera.
+        let floor = plane_model(
+            "floor.glb",
+            [
+                [-4.0, 0.0, 2.0],
+                [4.0, 0.0, 2.0],
+                [4.0, 0.0, -2.0],
+                [-4.0, 0.0, -2.0],
+            ],
+            [0.0, 1.0, 0.0],
+        );
+        let wall = plane_model(
+            "wall.glb",
+            [
+                [-4.0, 0.0, -2.0],
+                [4.0, 0.0, -2.0],
+                [4.0, 4.0, -2.0],
+                [-4.0, 4.0, -2.0],
+            ],
+            [0.0, 0.0, 1.0],
+        );
+        let draws = vec![
+            MeshDraw::new(&floor, crate::mesh::mat_identity()),
+            MeshDraw::new(&wall, crate::mesh::mat_identity()),
+        ];
+        let camera = Camera3d::new([0.0, 2.2, 4.5], [0.0, 0.8, -2.0], 55.0);
+        let mut lights = SceneLights {
+            directional: None,
+            ambient_sky: [1.0, 1.0, 1.0],
+            ambient_ground: [0.9, 0.9, 0.9],
+            ambient_intensity: 0.9,
+            // Mid-tone exposure: at 1.0 the white corner
+            // saturates through ACES and hides the SSAO delta
+            // (slice B calibrated this scene pre-HDR).
+            exposure: 0.5,
+            ..SceneLights::default()
+        };
+        lights.quality.motion_blur_samples = 0;
+        let on = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("ssao on render");
+        lights.quality.ssao_scale = 0.0;
+        let off = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("ssao off render");
+        let darkened = on
+            .chunks_exact(4)
+            .zip(off.chunks_exact(4))
+            .filter(|(a, b)| {
+                (b[0] as i32 + b[1] as i32 + b[2] as i32)
+                    - (a[0] as i32 + a[1] as i32 + a[2] as i32)
+                    > 30
+            })
+            .count();
+        eprintln!(
+            "ssao mean on {:.2} off {:.2} darkened px {darkened}",
+            mean_lum(&on),
+            mean_lum(&off)
+        );
+        // Thresholds recalibrated for the integrated HDR
+        // pipeline (slice B multiplied post-tonemap values):
+        // measured on llvmpipe mean 197.28 vs 197.91 and
+        // 1834 strongly-darkened px. The mean is diluted by
+        // unoccluded pixels; the darkened count is the proof.
+        assert!(
+            mean_lum(&on) < mean_lum(&off) - 0.3,
+            "SSAO darkens the corner scene: on {:.2} off {:.2}",
+            mean_lum(&on),
+            mean_lum(&off)
+        );
+        assert!(darkened > 1000, "contact region darkened: {darkened} px");
+    }
+
+    /// Motion blur (slice B): a bright quad with a previous
+    /// transform 1.2m to the left must smear horizontally with
+    /// blur on vs samples 0; the same quad with prev == current
+    /// (zero velocity) must stay sharp with blur on.
+    #[test]
+    fn motion_blur_smears_moving_bright_object() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        let backdrop = plane_model(
+            "backdrop.glb",
+            [
+                [-6.0, -3.0, -3.0],
+                [6.0, -3.0, -3.0],
+                [6.0, 3.0, -3.0],
+                [-6.0, 3.0, -3.0],
+            ],
+            [0.0, 0.0, 1.0],
+        );
+        let quad = plane_model(
+            "bright.glb",
+            [
+                [-0.35, -0.35, 0.0],
+                [0.35, -0.35, 0.0],
+                [0.35, 0.35, 0.0],
+                [-0.35, 0.35, 0.0],
+            ],
+            [0.0, 0.0, 1.0],
+        );
+        let camera = Camera3d::new([0.0, 0.0, 6.0], [0.0, 0.0, 0.0], 50.0);
+        let mut lights = SceneLights {
+            directional: None,
+            ambient_sky: [1.0, 1.0, 1.0],
+            ambient_ground: [1.0, 1.0, 1.0],
+            ambient_intensity: 1.6,
+            exposure: 1.0,
+            ..SceneLights::default()
+        };
+        lights.quality.ssao_scale = 0.0;
+        let make_draws = |prev_x: f32| {
+            let mut back = MeshDraw::new(&backdrop, crate::mesh::mat_identity());
+            back.tint = [0.04, 0.04, 0.06, 1.0];
+            back.cast_shadow = false;
+            let mut bright = MeshDraw::new(
+                &quad,
+                crate::mesh::mat_instance([0.0, 0.0, 0.0], 0.0, 0.0, 1.0),
+            );
+            bright.prev_transform =
+                Some(crate::mesh::mat_instance([prev_x, 0.0, 0.0], 0.0, 0.0, 1.0));
+            bright.cast_shadow = false;
+            vec![back, bright]
+        };
+        // Bright-pixel horizontal extent on the centre rows.
+        let extent = |img: &[u8]| -> (usize, usize) {
+            let mut count = 0usize;
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            for y in 100..140 {
+                for x in 0..320 {
+                    let at = (y * 320 + x) * 4;
+                    let lum = img[at] as u32 + img[at + 1] as u32 + img[at + 2] as u32;
+                    if lum > 300 {
+                        count += 1;
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+            }
+            (count, if count == 0 { 0 } else { hi - lo + 1 })
+        };
+        let moving = make_draws(-1.2);
+        let blurred = renderer
+            .render_frame(&[], &moving, Some(camera), &lights, 320, 240)
+            .expect("motion blur render");
+        lights.quality.motion_blur_samples = 0;
+        let sharp = renderer
+            .render_frame(&[], &moving, Some(camera), &lights, 320, 240)
+            .expect("no-blur render");
+        let (blur_count, blur_extent) = extent(&blurred);
+        let (sharp_count, sharp_extent) = extent(&sharp);
+        eprintln!(
+            "motion blur bright px {blur_count} extent {blur_extent}; sharp {sharp_count} extent {sharp_extent}"
+        );
+        assert!(
+            blur_extent > sharp_extent + 8,
+            "moving object smears wider: blur extent {blur_extent} vs sharp {sharp_extent}"
+        );
+        assert!(
+            blur_count > sharp_count,
+            "smear spreads bright pixels: {blur_count} vs {sharp_count}"
+        );
+        // Zero velocity (prev == current) with blur ON: sharp.
+        lights.quality.motion_blur_samples = 12;
+        let still = make_draws(0.0);
+        let still_img = renderer
+            .render_frame(&[], &still, Some(camera), &lights, 320, 240)
+            .expect("static blur render");
+        let (still_count, still_extent) = extent(&still_img);
+        eprintln!("static bright px {still_count} extent {still_extent}");
+        assert!(
+            still_extent <= sharp_extent + 2,
+            "static object stays sharp under motion blur: extent {still_extent} vs {sharp_extent}"
+        );
+    }
+
+    fn slice_c_mesh(
+        vertices: Vec<crate::mesh::MeshVertex>,
+        indices: Vec<u32>,
+        base_color: [f32; 4],
+        roughness: f32,
+        emissive: [f32; 3],
+    ) -> crate::mesh::DrawMesh {
+        crate::mesh::DrawMesh {
+            name: "slice-c".into(),
+            vertices,
+            indices,
+            base_color,
+            texture: None,
+            double_sided: true,
+            material_name: "slice-c".into(),
+            metallic: 0.0,
+            roughness,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            emissive,
+            emissive_texture: None,
+            paint_slot: 0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            joints: Vec::new(),
+            joint_weights: Vec::new(),
+            skin: None,
+            morph_targets: Vec::new(),
+            node: 0,
+            dynamic: false,
+        }
+    }
+
+    fn slice_c_model(meshes: Vec<crate::mesh::DrawMesh>) -> Model {
+        Model {
+            name: "slice-c".into(),
+            meshes,
+            bounds: crate::mesh::Bounds::empty(),
+            warnings: Vec::new(),
+            camera: None,
+            node_count: 1,
+            material_count: 1,
+            texture_count: 0,
+            nodes: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+            lights: SceneLights::default(),
+            has_lights: false,
+        }
+    }
+
+    fn slice_c_ground() -> Model {
+        use crate::mesh::MeshVertex;
+        let v = |x: f32, z: f32| MeshVertex {
+            pos: [x, 0.0, z],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+        };
+        slice_c_model(vec![slice_c_mesh(
+            vec![
+                v(-14.0, -30.0),
+                v(14.0, -30.0),
+                v(14.0, 10.0),
+                v(-14.0, 10.0),
+            ],
+            vec![0, 2, 1, 0, 3, 2],
+            [0.05, 0.05, 0.06, 1.0],
+            0.08, // puddle-smooth: planar reflection mask
+            [0.0; 3],
+        )])
+    }
+
+    fn slice_c_draw<'a>(model: &'a Model, sort_z: f32, cast_shadow: bool) -> MeshDraw<'a> {
+        MeshDraw {
+            model,
+            cache_key: 0,
+            transform: crate::mesh::mat_identity(),
+            wireframe: false,
+            tint: [1.0; 4],
+            sort_z,
+            cast_shadow,
+            paint: [1.0; 3],
+            neon: [0.0; 3],
+            prev_transform: None,
+        }
+    }
+
+    #[test]
+    fn planar_reflection_shows_emissive_sign_in_wet_ground() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        use crate::mesh::MeshVertex;
+        let ground = slice_c_ground();
+        // Bright magenta neon sign standing over the road.
+        let sv = |x: f32, y: f32| MeshVertex {
+            pos: [x, y, -14.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        let sign = slice_c_model(vec![slice_c_mesh(
+            vec![sv(-3.0, 2.5), sv(3.0, 2.5), sv(3.0, 5.5), sv(-3.0, 5.5)],
+            vec![0, 1, 2, 0, 2, 3],
+            [0.02, 0.02, 0.02, 1.0],
+            0.5,
+            [3.0, 0.15, 2.4],
+        )]);
+        let draws = vec![
+            slice_c_draw(&ground, -20.0, false),
+            slice_c_draw(&sign, -14.0, false),
+        ];
+        let camera = Camera3d {
+            eye: [0.0, 2.2, 7.0],
+            target: [0.0, 0.8, -14.0],
+            fov_degrees: 55.0,
+            near: 0.1,
+            far: 120.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let mut lights = SceneLights {
+            directional: None,
+            ambient_sky: [0.08, 0.10, 0.20],
+            ambient_ground: [0.03, 0.03, 0.05],
+            ambient_intensity: 0.5,
+            wetness: 0.95,
+            fog_density: 0.0,
+            bloom: 0.0,
+            exposure: 1.1,
+            planar_budget_ms: 10_000.0, // llvmpipe: no auto-off in test
+            ..SceneLights::default()
+        };
+        let on = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("planar on render");
+        lights.planar_enabled = false;
+        let off = renderer
+            .render_frame(&[], &draws, Some(camera), &lights, 320, 240)
+            .expect("planar off render");
+        // Magenta pixels in the ground region (bottom 45%):
+        // the sign itself is in the top half, so magenta down
+        // here is its reflection (env neon may add a little).
+        let magenta_ground = |img: &[u8]| -> usize {
+            let mut count = 0;
+            for y in 132..240 {
+                for x in 0..320 {
+                    let at = (y * 320 + x) * 4;
+                    let (r, g, b) = (img[at] as u32, img[at + 1] as u32, img[at + 2] as u32);
+                    if r > 90 && b > 70 && g * 5 < r * 3 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let (on_count, off_count) = (magenta_ground(&on), magenta_ground(&off));
+        eprintln!("planar magenta ground px: on={on_count} off={off_count}");
+        assert!(
+            on_count > off_count + 250,
+            "planar reflection of the sign in wet ground: on {on_count} off {off_count}"
+        );
+        assert!(
+            renderer.planar_state().enabled,
+            "auto-off stayed enabled under test budget"
+        );
+    }
+
+    #[test]
+    fn volumetrics_brighten_near_streetlight_and_respect_depth() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        use crate::mesh::MeshVertex;
+        let ground = slice_c_ground();
+        // Occluding wall between camera and the streetlight.
+        let wv = |x: f32, y: f32| MeshVertex {
+            pos: [x, y, -6.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        let wall = slice_c_model(vec![slice_c_mesh(
+            vec![wv(-9.0, 0.0), wv(9.0, 0.0), wv(9.0, 9.0), wv(-9.0, 9.0)],
+            vec![0, 1, 2, 0, 2, 3],
+            [0.10, 0.10, 0.12, 1.0],
+            0.9,
+            [0.0; 3],
+        )]);
+        let camera = Camera3d {
+            eye: [0.0, 2.0, 6.0],
+            target: [0.0, 2.2, -14.0],
+            fov_degrees: 55.0,
+            near: 0.1,
+            far: 120.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let mut lights = SceneLights {
+            directional: Some(crate::light::DirectionalLight {
+                direction: [0.3, 1.0, 0.2],
+                color: [0.5, 0.6, 0.9],
+                intensity: 0.4,
+                cast_shadow: true,
+            }),
+            ambient_sky: [0.08, 0.10, 0.20],
+            ambient_ground: [0.03, 0.03, 0.05],
+            ambient_intensity: 0.5,
+            points: vec![PointLight {
+                position: [0.0, 4.5, -10.0],
+                color: [1.0, 0.72, 0.42],
+                intensity: 60.0,
+                range: 45.0,
+                cast_shadow: false,
+            }],
+            fog_color: [0.030, 0.045, 0.095],
+            fog_density: 0.012,
+            fog_height_falloff: 0.08,
+            wetness: 0.0, // planar isolated off
+            bloom: 0.0,
+            exposure: 1.1,
+            frame_index: 3,
+            volumetric_strength: 1.0,
+            shadow_center: [0.0, 0.0, -8.0],
+            shadow_radius: 20.0,
+            ..SceneLights::default()
+        };
+        // Dark backdrop behind the lamp so the sky clear
+        // colour does not pollute the centre measurement.
+        let bv = |x: f32, y: f32| MeshVertex {
+            pos: [x, y, -25.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        let backdrop = slice_c_model(vec![slice_c_mesh(
+            vec![
+                bv(-20.0, 0.0),
+                bv(20.0, 0.0),
+                bv(20.0, 16.0),
+                bv(-20.0, 16.0),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            [0.06, 0.06, 0.09, 1.0],
+            0.9,
+            [0.0; 3],
+        )]);
+        let open_draws = vec![
+            slice_c_draw(&ground, -20.0, false),
+            slice_c_draw(&backdrop, -25.0, false),
+        ];
+        let wall_draws = vec![
+            slice_c_draw(&ground, -20.0, false),
+            slice_c_draw(&backdrop, -25.0, false),
+            slice_c_draw(&wall, -6.0, true),
+        ];
+        let centre_mean = |img: &[u8]| -> f64 {
+            let mut sum = 0f64;
+            let mut n = 0f64;
+            for y in 60..140 {
+                for x in 120..200 {
+                    let at = (y * 320 + x) * 4;
+                    sum += (img[at] as f64 + img[at + 1] as f64 + img[at + 2] as f64) / 3.0;
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let on_open = centre_mean(
+            &renderer
+                .render_frame(&[], &open_draws, Some(camera), &lights, 320, 240)
+                .expect("vol on open"),
+        );
+        let on_wall = centre_mean(
+            &renderer
+                .render_frame(&[], &wall_draws, Some(camera), &lights, 320, 240)
+                .expect("vol on wall"),
+        );
+        lights.volumetric_strength = 0.0;
+        let off_open = centre_mean(
+            &renderer
+                .render_frame(&[], &open_draws, Some(camera), &lights, 320, 240)
+                .expect("vol off open"),
+        );
+        let off_wall = centre_mean(
+            &renderer
+                .render_frame(&[], &wall_draws, Some(camera), &lights, 320, 240)
+                .expect("vol off wall"),
+        );
+        eprintln!(
+            "vol centre mean: on_open={on_open:.1} off_open={off_open:.1} \
+             on_wall={on_wall:.1} off_wall={off_wall:.1}"
+        );
+        assert!(
+            on_open > off_open + 4.0,
+            "volumetric in-scattering brightens near the streetlight: {on_open:.1} vs {off_open:.1}"
+        );
+        // Depth termination: the wall cuts the ray before the
+        // strongest near-lamp samples, so the volumetric gain
+        // behind/through the wall region is much smaller.
+        let gain_open = on_open - off_open;
+        let gain_wall = on_wall - off_wall;
+        assert!(
+            gain_wall < gain_open * 0.75,
+            "occluding depth limits volumetrics: gain wall {gain_wall:.1} vs open {gain_open:.1}"
         );
     }
 }

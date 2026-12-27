@@ -1,8 +1,8 @@
 [package]
 name = "sevyn-game-engine"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
-description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite + rigid-body physics (impulse solver, joints, CCD, raycast) + world streaming (cell residency budget, prefetch/hysteresis, frustum culling, LOD, instancing), procedural audio synth, glTF 2.0 pipeline (skinning/morph animation, PBR materials, punctual lights), wgpu PBR renderer with shadow maps + point/spot lights, UDP/TCP multiplayer with entity replication, direct Wayland swapchain present (sevyn-gamed surface host), vehicle physics + procedural night city + paint/neon slots + static-scene cache + realism pass: wet-road streaks, fog, bloom, PBR texture maps, detailed lofted cars/props (Sevyn Underground)"
+description = "SevynOS native game engine — hand-rolled ECS, fixed-timestep sim, projection draw-list with procedural materials, particles/camera juice, physics-lite + rigid-body physics (impulse solver, joints, CCD, raycast) + world streaming (cell residency budget, prefetch/hysteresis, frustum culling, LOD, instancing), procedural audio synth, glTF 2.0 pipeline (skinning/morph animation, PBR materials, punctual lights), wgpu HDR PBR renderer (linear HDR frame graph, ACES composite, HDR bloom, height fog, clearcoat, directional + spot shadow maps, point/spot lights), UDP/TCP multiplayer with entity replication, direct Wayland swapchain present (sevyn-gamed surface host), vehicle physics + procedural night city + paint/neon slots + static-scene cache + realism pass: wet-road streaks, fog, bloom, PBR texture maps, detailed lofted cars/props (Sevyn Underground)"
 license = "GPL-3.0-or-later"
 
 # Slice 1 was zero-dep (hand-rolled ECS over Bevy: pre-1.0, large

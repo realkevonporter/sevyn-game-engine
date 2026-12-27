@@ -77,6 +77,8 @@ fn main() {
         fov_degrees: 50.0,
         near: 0.05,
         far: 60.0,
+        prev_eye: None,
+        prev_target: None,
     };
     let lights = SceneLights::default();
     let mut presented = 0;
@@ -111,6 +113,7 @@ fn main() {
             cast_shadow: true,
             paint: [1.0, 1.0, 1.0],
             neon: [0.0, 0.0, 0.0],
+            prev_transform: None,
         };
         present.request_frame_callback();
         renderer

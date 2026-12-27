@@ -1,0 +1,636 @@
+//! Adaptive quality controller (Kevon vision 2026-12-26:
+//! the engine automatically chooses resolution/quality from
+//! device capabilities — open, any machine).
+//!
+//! Model: the sender's RenderQuality is the CEILING. The
+//! renderer owns an effective quality at or below it and
+//! walks it down/up from the frame-time EMA:
+//!
+//! - Seed: the first effective quality is capped by adapter
+//!   type (Cpu -> tier0 scales, Integrated -> tier1,
+//!   Discrete/other -> the sender ceiling untouched), so a
+//!   weak machine starts playable instead of stuttering its
+//!   way down, and a strong one starts at full quality.
+//! - Step down: EMA sustained above target*1.15 for
+//!   DOWN_FRAMES consecutive frames steps ONE feature down,
+//!   in this order: planar scale -> volumetric steps/scale
+//!   -> SSAO scale -> motion-blur samples -> spot shadow
+//!   count/size (+ directional shadow size) -> render scale
+//!   (1.0 -> 0.85 -> 0.7 -> 0.55 -> 0.5). Features step
+//!   through the tier values toward the tier0 floor; nothing
+//!   is ever disabled by adaptation (explicit sender 0 = off
+//!   stays off; the pre-existing planar auto-off is the only
+//!   adaptive off switch, and it is separate).
+//! - Step up: EMA sustained below target*0.6 (hysteresis
+//!   band vs the 1.15 down threshold, so no oscillation at
+//!   the boundary) for UP_FRAMES frames steps one feature
+//!   back up toward the ceiling, reverse order (render
+//!   scale recovers first, planar last).
+//! - Cooldown after every step (DOWN_COOLDOWN /
+//!   UP_COOLDOWN frames) lets the EMA settle at the new
+//!   cost before the next verdict.
+//!
+//! Pure logic, no GPU types: the wgpu backend feeds it the
+//! same frame-ms sample the planar auto-off EMA uses
+//! (readback path includes GPU wait; present path is CPU
+//! submit only — GPU timestamp queries are not wired, an
+//! honest limit documented in the README). Unit tests below
+//! drive step down/up/hysteresis without an adapter.
+
+use crate::light::{AdaptiveConfig, RenderQuality};
+
+/// Sustained over-target frames before a step down
+/// (~1.5 s at 30 fps).
+pub const DOWN_FRAMES: u32 = 45;
+/// Sustained headroom frames before a step up (~8 s at
+/// 30 fps — recovering quality is deliberately slower than
+/// shedding it).
+pub const UP_FRAMES: u32 = 240;
+/// Frames to let the EMA settle after a step down.
+pub const DOWN_COOLDOWN: u32 = 90;
+/// Frames to let the EMA settle after a step up.
+pub const UP_COOLDOWN: u32 = 180;
+/// Step down when EMA > target * DOWN_FACTOR.
+pub const DOWN_FACTOR: f32 = 1.15;
+/// Step up when EMA < target * UP_FACTOR (hysteresis).
+pub const UP_FACTOR: f32 = 0.6;
+
+/// Adapter class the seed is derived from. The wgpu backend
+/// maps wgpu::DeviceType onto this; anything unknown is
+/// treated as discrete-class (sender ceiling, adaptation
+/// still protects it if it turns out slow).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterClass {
+    Cpu,
+    Integrated,
+    Discrete,
+}
+
+impl AdapterClass {
+    /// Seed tier cap: Cpu -> tier0 scales, Integrated ->
+    /// tier1, Discrete -> no cap (None = sender ceiling).
+    pub fn seed_tier(&self) -> Option<u8> {
+        match self {
+            AdapterClass::Cpu => Some(0),
+            AdapterClass::Integrated => Some(1),
+            AdapterClass::Discrete => None,
+        }
+    }
+
+    pub fn from_device_type_name(name: &str) -> Self {
+        match name {
+            "Cpu" => AdapterClass::Cpu,
+            "IntegratedGpu" => AdapterClass::Integrated,
+            _ => AdapterClass::Discrete,
+        }
+    }
+}
+
+/// Componentwise minimum of two qualities (the seed cap and
+/// ceiling clamps). Explicit 0 (off) wins, as it should:
+/// adaptation never re-enables a feature the sender turned
+/// off, and never raises anything above the ceiling.
+fn quality_min(a: RenderQuality, b: RenderQuality) -> RenderQuality {
+    RenderQuality {
+        // Tier stays the ceiling's label; the fields carry
+        // the adaptation, not the tier number.
+        tier: a.tier,
+        ssao_scale: a.ssao_scale.min(b.ssao_scale),
+        motion_blur_samples: a.motion_blur_samples.min(b.motion_blur_samples),
+        planar_scale: a.planar_scale.min(b.planar_scale),
+        volumetric_steps: a.volumetric_steps.min(b.volumetric_steps),
+        volumetric_scale: a.volumetric_scale.min(b.volumetric_scale),
+        shadow_map_size: a.shadow_map_size.min(b.shadow_map_size),
+        spot_shadow_count: a.spot_shadow_count.min(b.spot_shadow_count),
+        spot_shadow_size: a.spot_shadow_size.min(b.spot_shadow_size),
+        render_scale: a.render_scale.min(b.render_scale),
+    }
+}
+
+/// Next rung below `current` in a descending ladder, never
+/// below `floor`. None when already at/below the floor
+/// (including explicit-off 0 and ceilings under the floor).
+fn next_lower_f32(current: f32, ladder: &[f32], floor: f32) -> Option<f32> {
+    if current <= floor + 1e-6 {
+        return None;
+    }
+    let next = ladder
+        .iter()
+        .copied()
+        .filter(|v| *v < current - 1e-6)
+        .fold(floor, f32::max);
+    Some(next.max(floor))
+}
+
+fn next_lower_u32(current: u32, ladder: &[u32], floor: u32) -> Option<u32> {
+    if current <= floor {
+        return None;
+    }
+    let next = ladder
+        .iter()
+        .copied()
+        .filter(|v| *v < current)
+        .max()
+        .unwrap_or(floor);
+    Some(next.max(floor))
+}
+
+/// Next rung above `current` toward `ceiling`. None when
+/// already at the ceiling (explicit-off 0 has ceiling 0).
+fn next_higher_f32(current: f32, ladder: &[f32], ceiling: f32) -> Option<f32> {
+    if current >= ceiling - 1e-6 {
+        return None;
+    }
+    let next = ladder
+        .iter()
+        .copied()
+        .filter(|v| *v > current + 1e-6)
+        .fold(ceiling, f32::min);
+    Some(next.min(ceiling))
+}
+
+fn next_higher_u32(current: u32, ladder: &[u32], ceiling: u32) -> Option<u32> {
+    if current >= ceiling {
+        return None;
+    }
+    let next = ladder
+        .iter()
+        .copied()
+        .filter(|v| *v > current)
+        .min()
+        .unwrap_or(ceiling);
+    Some(next.min(ceiling))
+}
+
+/// Tier0 floors: adaptation never goes below these (render
+/// scale floor 0.5 is its own; tier presets keep it 1.0 —
+/// only adaptation or an explicit sender value lowers it).
+fn floors() -> RenderQuality {
+    RenderQuality::for_tier(0)
+}
+
+/// One step down in the documented order. Returns the
+/// feature name stepped, or None at the floor everywhere.
+fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
+    let f = floors();
+    if let Some(v) = next_lower_f32(q.planar_scale, &[1.0, 0.5], f.planar_scale) {
+        q.planar_scale = v;
+        return Some("planar");
+    }
+    let steps = next_lower_u32(q.volumetric_steps, &[40, 24, 16], f.volumetric_steps);
+    let scale = next_lower_f32(q.volumetric_scale, &[1.0, 0.5], f.volumetric_scale);
+    if steps.is_some() || scale.is_some() {
+        if let Some(v) = steps {
+            q.volumetric_steps = v;
+        }
+        if let Some(v) = scale {
+            q.volumetric_scale = v;
+        }
+        return Some("volumetric");
+    }
+    if let Some(v) = next_lower_f32(q.ssao_scale, &[1.0, 0.5, 0.25], f.ssao_scale) {
+        q.ssao_scale = v;
+        return Some("ssao");
+    }
+    if let Some(v) = next_lower_u32(q.motion_blur_samples, &[16, 12, 8], f.motion_blur_samples) {
+        q.motion_blur_samples = v;
+        return Some("motion");
+    }
+    let count = next_lower_u32(q.spot_shadow_count, &[4, 2, 1], f.spot_shadow_count);
+    let spot_size = next_lower_u32(q.spot_shadow_size, &[1024, 512], f.spot_shadow_size);
+    let shadow_size = next_lower_u32(q.shadow_map_size, &[2048, 1024], f.shadow_map_size);
+    if count.is_some() || spot_size.is_some() || shadow_size.is_some() {
+        if let Some(v) = count {
+            q.spot_shadow_count = v;
+        }
+        // Sizes follow the count to the tier pairings
+        // (2+ maps keep 1024/2048; 1 map drops to the tier0
+        // 512/1024). A custom ceiling already at count 1
+        // still steps its oversized maps down.
+        if q.spot_shadow_count <= 1 {
+            q.spot_shadow_size = q.spot_shadow_size.min(f.spot_shadow_size.max(512));
+            q.shadow_map_size = q.shadow_map_size.min(f.shadow_map_size.max(1024));
+        } else if count.is_none() {
+            if let Some(v) = spot_size {
+                q.spot_shadow_size = v;
+            }
+            if let Some(v) = shadow_size {
+                q.shadow_map_size = v;
+            }
+        }
+        return Some("spot-shadows");
+    }
+    if let Some(v) = next_lower_f32(q.render_scale, &[1.0, 0.85, 0.7, 0.55, 0.5], 0.5) {
+        q.render_scale = v;
+        return Some("render-scale");
+    }
+    None
+}
+
+/// One step up toward the ceiling, reverse order.
+fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static str> {
+    if let Some(v) = next_higher_f32(
+        q.render_scale,
+        &[0.5, 0.55, 0.7, 0.85, 1.0],
+        ceiling.render_scale,
+    ) {
+        q.render_scale = v;
+        return Some("render-scale");
+    }
+    let count = next_higher_u32(q.spot_shadow_count, &[1, 2, 4], ceiling.spot_shadow_count);
+    let spot_size = next_higher_u32(q.spot_shadow_size, &[512, 1024], ceiling.spot_shadow_size);
+    let shadow_size = next_higher_u32(q.shadow_map_size, &[1024, 2048], ceiling.shadow_map_size);
+    if count.is_some() || spot_size.is_some() || shadow_size.is_some() {
+        if let Some(v) = count {
+            q.spot_shadow_count = v;
+        }
+        if let Some(v) = spot_size {
+            q.spot_shadow_size = v;
+        }
+        if let Some(v) = shadow_size {
+            q.shadow_map_size = v;
+        }
+        return Some("spot-shadows");
+    }
+    if let Some(v) = next_higher_u32(
+        q.motion_blur_samples,
+        &[8, 12, 16],
+        ceiling.motion_blur_samples,
+    ) {
+        q.motion_blur_samples = v;
+        return Some("motion");
+    }
+    if let Some(v) = next_higher_f32(q.ssao_scale, &[0.25, 0.5, 1.0], ceiling.ssao_scale) {
+        q.ssao_scale = v;
+        return Some("ssao");
+    }
+    let steps = next_higher_u32(q.volumetric_steps, &[16, 24, 40], ceiling.volumetric_steps);
+    let scale = next_higher_f32(q.volumetric_scale, &[0.5, 1.0], ceiling.volumetric_scale);
+    if steps.is_some() || scale.is_some() {
+        if let Some(v) = steps {
+            q.volumetric_steps = v;
+        }
+        if let Some(v) = scale {
+            q.volumetric_scale = v;
+        }
+        return Some("volumetric");
+    }
+    if let Some(v) = next_higher_f32(q.planar_scale, &[0.5, 1.0], ceiling.planar_scale) {
+        q.planar_scale = v;
+        return Some("planar");
+    }
+    None
+}
+
+/// Snapshot for stats/STATUS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveState {
+    pub enabled: bool,
+    pub target_ms: f32,
+    pub ema_ms: Option<f32>,
+    pub seed_tier: Option<u8>,
+    pub ceiling: RenderQuality,
+    pub effective: RenderQuality,
+    pub steps_down: u64,
+    pub steps_up: u64,
+    pub cooldown_frames: u32,
+    /// Last feature stepped ("planar", "render-scale", ...).
+    pub last_step: Option<&'static str>,
+}
+
+pub struct AdaptiveQuality {
+    seed_tier: Option<u8>,
+    config: AdaptiveConfig,
+    ceiling: Option<RenderQuality>,
+    effective: Option<RenderQuality>,
+    ema_ms: Option<f32>,
+    over_frames: u32,
+    under_frames: u32,
+    cooldown_frames: u32,
+    steps_down: u64,
+    steps_up: u64,
+    last_step: Option<&'static str>,
+}
+
+impl AdaptiveQuality {
+    pub fn new(class: AdapterClass) -> Self {
+        AdaptiveQuality {
+            seed_tier: class.seed_tier(),
+            config: AdaptiveConfig::default(),
+            ceiling: None,
+            effective: None,
+            ema_ms: None,
+            over_frames: 0,
+            under_frames: 0,
+            cooldown_frames: 0,
+            steps_down: 0,
+            steps_up: 0,
+            last_step: None,
+        }
+    }
+
+    /// Per-frame sender ceiling + config. Returns the
+    /// effective quality to render this frame with.
+    ///
+    /// First frame (or re-enable after being disabled):
+    /// effective = ceiling capped by the adapter seed.
+    /// Ceiling lowered below effective: clamp immediately.
+    /// Ceiling raised: effective stays and earns its way up
+    /// through headroom steps. Disabled: effective = ceiling
+    /// exactly (deterministic frames, screenshots, tests).
+    pub fn configure(&mut self, ceiling: RenderQuality, config: AdaptiveConfig) -> RenderQuality {
+        let ceiling = ceiling.clamped();
+        let config = config.clamped();
+        let was_enabled = self.config.enabled && self.effective.is_some();
+        self.config = config;
+        self.ceiling = Some(ceiling);
+        let effective = match (config.enabled, self.effective) {
+            (false, _) => ceiling,
+            (true, None) => self.seeded(ceiling),
+            (true, Some(_)) if !was_enabled => self.seeded(ceiling),
+            (true, Some(eff)) => quality_min(eff, ceiling),
+        };
+        let mut effective = effective;
+        effective.tier = ceiling.tier;
+        self.effective = Some(effective);
+        effective
+    }
+
+    fn seeded(&self, ceiling: RenderQuality) -> RenderQuality {
+        match self.seed_tier {
+            Some(tier) => quality_min(ceiling, RenderQuality::for_tier(tier)),
+            None => ceiling,
+        }
+    }
+
+    /// Feed one frame-time sample (ms). Steps take effect
+    /// from the next configure() call. Returns the feature
+    /// stepped this frame, if any.
+    pub fn update(&mut self, frame_ms: f32) -> Option<&'static str> {
+        let frame_ms = frame_ms.max(0.0);
+        self.ema_ms = Some(match self.ema_ms {
+            None => frame_ms,
+            Some(ema) => ema * 0.9 + frame_ms * 0.1,
+        });
+        if !self.config.enabled {
+            self.over_frames = 0;
+            self.under_frames = 0;
+            return None;
+        }
+        let (Some(ceiling), Some(mut effective)) = (self.ceiling, self.effective) else {
+            return None;
+        };
+        if self.cooldown_frames > 0 {
+            self.cooldown_frames -= 1;
+            self.over_frames = 0;
+            self.under_frames = 0;
+            return None;
+        }
+        let ema = self.ema_ms.unwrap();
+        let target = self.config.target_ms;
+        if ema > target * DOWN_FACTOR {
+            self.over_frames += 1;
+            self.under_frames = 0;
+            if self.over_frames >= DOWN_FRAMES {
+                self.over_frames = 0;
+                if let Some(feature) = step_down(&mut effective) {
+                    self.effective = Some(effective);
+                    self.steps_down += 1;
+                    self.last_step = Some(feature);
+                    self.cooldown_frames = DOWN_COOLDOWN;
+                    return Some(feature);
+                }
+            }
+        } else if ema < target * UP_FACTOR {
+            self.under_frames += 1;
+            self.over_frames = 0;
+            if self.under_frames >= UP_FRAMES {
+                self.under_frames = 0;
+                if let Some(feature) = step_up(&mut effective, &ceiling) {
+                    self.effective = Some(effective);
+                    self.steps_up += 1;
+                    self.last_step = Some(feature);
+                    self.cooldown_frames = UP_COOLDOWN;
+                    return Some(feature);
+                }
+            }
+        } else {
+            // Hysteresis band: neither shed nor recover.
+            self.over_frames = 0;
+            self.under_frames = 0;
+        }
+        None
+    }
+
+    pub fn state(&self) -> AdaptiveState {
+        let ceiling = self.ceiling.unwrap_or_default();
+        AdaptiveState {
+            enabled: self.config.enabled,
+            target_ms: self.config.target_ms,
+            ema_ms: self.ema_ms,
+            seed_tier: self.seed_tier,
+            ceiling,
+            effective: self.effective.unwrap_or(ceiling),
+            steps_down: self.steps_down,
+            steps_up: self.steps_up,
+            cooldown_frames: self.cooldown_frames,
+            last_step: self.last_step,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on() -> AdaptiveConfig {
+        AdaptiveConfig {
+            enabled: true,
+            target_ms: 33.3,
+        }
+    }
+
+    /// Feed `frames` samples of `ms`, re-configuring each
+    /// frame like the renderer does; collect stepped features.
+    fn drive(
+        c: &mut AdaptiveQuality,
+        ceiling: RenderQuality,
+        ms: f32,
+        frames: u32,
+    ) -> Vec<&'static str> {
+        let mut stepped = Vec::new();
+        for _ in 0..frames {
+            c.configure(ceiling, on());
+            if let Some(f) = c.update(ms) {
+                stepped.push(f);
+            }
+        }
+        stepped
+    }
+
+    #[test]
+    fn seed_caps_by_adapter_class() {
+        let ceiling = RenderQuality::for_tier(2);
+        let mut cpu = AdaptiveQuality::new(AdapterClass::Cpu);
+        let eff = cpu.configure(ceiling, on());
+        assert_eq!(eff.ssao_scale, 0.25, "Cpu seeds tier0 scales");
+        assert_eq!(eff.spot_shadow_count, 1);
+        assert_eq!(eff.render_scale, 1.0, "seed keeps native res");
+        let mut igpu = AdaptiveQuality::new(AdapterClass::Integrated);
+        let eff = igpu.configure(ceiling, on());
+        assert_eq!(eff.ssao_scale, 0.5, "Integrated seeds tier1");
+        assert_eq!(eff.volumetric_steps, 24);
+        assert_eq!(eff.spot_shadow_count, 2);
+        let mut dgpu = AdaptiveQuality::new(AdapterClass::Discrete);
+        assert_eq!(dgpu.configure(ceiling, on()), ceiling, "Discrete = ceiling");
+        // Seed never raises a low ceiling.
+        let mut cpu_low = AdaptiveQuality::new(AdapterClass::Cpu);
+        assert_eq!(
+            cpu_low.configure(RenderQuality::for_tier(0), on()),
+            RenderQuality::for_tier(0)
+        );
+        // Disabled = ceiling exactly, even on Cpu.
+        let mut off = AdaptiveQuality::new(AdapterClass::Cpu);
+        assert_eq!(
+            off.configure(
+                ceiling,
+                AdaptiveConfig {
+                    enabled: false,
+                    target_ms: 33.3
+                }
+            ),
+            ceiling
+        );
+    }
+
+    #[test]
+    fn steps_down_in_order_to_floors_then_render_scale() {
+        let ceiling = RenderQuality::for_tier(2);
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        // Sustained 100 ms frames: walk the whole ladder.
+        let stepped = drive(&mut c, ceiling, 100.0, 4000);
+        assert_eq!(
+            stepped,
+            vec![
+                "planar",
+                "volumetric",
+                "volumetric",
+                "ssao",
+                "ssao",
+                "motion",
+                "motion",
+                "spot-shadows",
+                "spot-shadows",
+                "render-scale",
+                "render-scale",
+                "render-scale",
+                "render-scale",
+            ],
+            "documented order, tier rungs, render scale last"
+        );
+        let eff = c.state().effective;
+        let f = RenderQuality::for_tier(0);
+        assert_eq!(eff.planar_scale, f.planar_scale);
+        assert_eq!(eff.volumetric_steps, f.volumetric_steps);
+        assert_eq!(eff.ssao_scale, f.ssao_scale);
+        assert_eq!(eff.motion_blur_samples, f.motion_blur_samples);
+        assert_eq!(eff.spot_shadow_count, f.spot_shadow_count);
+        assert_eq!(eff.shadow_map_size, f.shadow_map_size);
+        assert_eq!(eff.render_scale, 0.5, "render scale floor");
+        assert!(
+            eff.ssao_scale > 0.0 && eff.planar_scale > 0.0,
+            "never disables"
+        );
+        // At the floor, more slow frames step nothing.
+        assert!(drive(&mut c, ceiling, 100.0, 500).is_empty());
+    }
+
+    #[test]
+    fn explicit_off_and_low_ceiling_survive() {
+        let ceiling = RenderQuality {
+            ssao_scale: 0.0,
+            planar_scale: 0.0,
+            volumetric_steps: 0,
+            render_scale: 0.6,
+            ..RenderQuality::for_tier(1)
+        };
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        drive(&mut c, ceiling, 100.0, 3000);
+        let eff = c.state().effective;
+        assert_eq!(eff.ssao_scale, 0.0, "sender off stays off");
+        assert_eq!(eff.planar_scale, 0.0);
+        assert_eq!(eff.volumetric_steps, 0);
+        assert_eq!(
+            eff.render_scale, 0.5,
+            "0.6 steps to floor, not above ceiling"
+        );
+    }
+
+    #[test]
+    fn hysteresis_band_and_cooldown_prevent_oscillation() {
+        let ceiling = RenderQuality::for_tier(2);
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        // Inside the band (0.6..1.15 x target): no steps ever.
+        assert!(drive(&mut c, ceiling, 30.0, 2000).is_empty());
+        assert_eq!(c.state().effective, ceiling);
+        // Just over the down threshold but not sustained:
+        // brief spikes do not step.
+        assert!(drive(&mut c, ceiling, 60.0, DOWN_FRAMES - 5).is_empty());
+        // Sustained over: exactly one step, then cooldown
+        // blocks the next even though frames stay slow.
+        let first = drive(&mut c, ceiling, 60.0, 30);
+        assert_eq!(first.len(), 1, "one step after sustained over: {first:?}");
+        assert!(drive(&mut c, ceiling, 60.0, DOWN_COOLDOWN - 10).is_empty());
+    }
+
+    #[test]
+    fn steps_back_up_to_ceiling_with_headroom() {
+        let ceiling = RenderQuality::for_tier(2);
+        let mut c = AdaptiveQuality::new(AdapterClass::Cpu);
+        // Seeded at tier0 scales; fast frames earn quality back.
+        let stepped = drive(&mut c, ceiling, 5.0, 6000);
+        assert_eq!(
+            c.state().effective,
+            ceiling,
+            "recovers to ceiling: {stepped:?}"
+        );
+        assert_eq!(stepped.first(), Some(&"spot-shadows"), "reverse order up");
+        assert_eq!(stepped.last(), Some(&"planar"));
+        assert!(c.state().steps_up > 0 && c.state().steps_down == 0);
+        // At ceiling, headroom steps nothing.
+        assert!(drive(&mut c, ceiling, 5.0, 1000).is_empty());
+    }
+
+    #[test]
+    fn ceiling_change_clamps_down_and_earns_up() {
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        c.configure(RenderQuality::for_tier(2), on());
+        // Sender lowers ceiling: effective clamps at once.
+        let eff = c.configure(RenderQuality::for_tier(0), on());
+        assert_eq!(eff.ssao_scale, 0.25);
+        // Sender raises it again: effective stays low until
+        // headroom steps earn it back (no instant jump).
+        let eff = c.configure(RenderQuality::for_tier(2), on());
+        assert_eq!(eff.ssao_scale, 0.25);
+        // Disabling snaps to the ceiling (deterministic mode).
+        let eff = c.configure(
+            RenderQuality::for_tier(2),
+            AdaptiveConfig {
+                enabled: false,
+                target_ms: 33.3,
+            },
+        );
+        assert_eq!(eff, RenderQuality::for_tier(2));
+        // Re-enabling reseeds from the adapter class.
+        let mut cpu = AdaptiveQuality::new(AdapterClass::Cpu);
+        cpu.configure(
+            RenderQuality::for_tier(2),
+            AdaptiveConfig {
+                enabled: false,
+                target_ms: 33.3,
+            },
+        );
+        let eff = cpu.configure(RenderQuality::for_tier(2), on());
+        assert_eq!(eff.ssao_scale, 0.25, "re-enable reseeds Cpu to tier0");
+    }
+}
