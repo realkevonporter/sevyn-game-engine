@@ -369,7 +369,7 @@ fn main() {
         );
     }
 
-    let lights = SceneLights {
+    let mut lights = SceneLights {
         directional: Some(DirectionalLight {
             direction: [0.35, 0.8, 0.45],
             color: [0.45, 0.55, 0.85],
@@ -452,7 +452,9 @@ fn main() {
         adaptive: sevyn_game_engine::light::AdaptiveConfig {
             enabled: false,
             target_ms: 33.3,
+            drs_enabled: false,
         },
+        scene_id: "underground-night-city".to_string(),
     };
     // Night sky quad behind everything.
     let sky = Quad {
@@ -489,9 +491,20 @@ fn main() {
             phase: 0.85,
         });
     }
-    let rgba = renderer
-        .render_frame(&quads, &draws, Some(camera), &lights, 960, 540)
-        .expect("frame renders");
+    // Optional second arg: accumulate N frames so TAA
+    // history converges (default 1 = seed frame, unjittered).
+    let frames: u64 = std::env::args()
+        .nth(2)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let mut rgba = Vec::new();
+    for frame in 0..frames {
+        lights.frame_index = frame;
+        rgba = renderer
+            .render_frame(&quads, &draws, Some(camera), &lights, 960, 540)
+            .expect("frame renders");
+    }
     let lit_px = rgba
         .chunks_exact(4)
         .filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 90)
@@ -519,5 +532,9 @@ fn main() {
     println!(
         "effective_quality={:?} adaptive_enabled={} seed_tier={:?} (ceiling frame, llvmpipe labeled)",
         stats.effective_quality, stats.adaptive_enabled, stats.adaptive_seed_tier
+    );
+    println!(
+        "taa_active={} taa_history_valid={} taa_frames_since_reset={} drs_scale={:.3}",
+        stats.taa_active, stats.taa_history_valid, stats.taa_frames_since_reset, stats.drs_scale
     );
 }

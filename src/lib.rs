@@ -39,6 +39,7 @@ pub mod runner;
 pub mod sha256;
 pub mod showcase;
 pub mod streaming;
+pub mod temporal;
 pub mod texture;
 pub mod underground_models;
 pub mod vehicle;

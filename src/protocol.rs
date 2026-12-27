@@ -704,6 +704,12 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
         if let Some(v) = q.get("renderScale").and_then(|v| v.as_f64()) {
             quality.render_scale = v as f32;
         }
+        if let Some(v) = q.get("taa").and_then(|v| v.as_bool()) {
+            quality.taa_enabled = v;
+        }
+        if let Some(v) = q.get("taaHistoryWeight").and_then(|v| v.as_f64()) {
+            quality.taa_history_weight = v as f32;
+        }
         lights.quality = quality.clamped();
     }
     if let Some(y) = l.get("groundY").and_then(|v| v.as_f64()) {
@@ -738,6 +744,9 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
         if let Some(t) = ad.get("targetMs").and_then(|v| v.as_f64()) {
             lights.adaptive.target_ms = t as f32;
         }
+        if let Some(d) = ad.get("drs").and_then(|v| v.as_bool()) {
+            lights.adaptive.drs_enabled = d;
+        }
         lights.adaptive = lights.adaptive.clamped();
     }
     if let Some(vo) = l.get("volumetric") {
@@ -753,6 +762,10 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
     }
     if let Some(t) = l.get("time").and_then(|v| v.as_f64()) {
         lights.time = t as f32;
+    }
+    if let Some(id) = l.get("sceneId").and_then(|v| v.as_str()) {
+        // Bounded: scene ids key DRS memory, not content.
+        lights.scene_id = id.chars().take(64).collect();
     }
     Ok(Some(lights))
 }
@@ -1051,8 +1064,9 @@ mod realism12_tests {
         let frame = parse_frame(
             r##"{"w":800,"h":600,"quads":[],
                 "camera3d":{"eye":[0,5,9],"target":[0,1,0],"fov":62},
-                "lights":{"quality":{"tier":2,"renderScale":0.7},
-                          "adaptive":{"enabled":true,"targetMs":16.7}}}"##,
+                "lights":{"quality":{"tier":2,"renderScale":0.7,"taa":false,"taaHistoryWeight":0.8},
+                          "adaptive":{"enabled":true,"targetMs":16.7,"drs":false},
+                          "sceneId":"neon-district"}}"##,
             &mut intern,
         )
         .unwrap();
@@ -1060,6 +1074,10 @@ mod realism12_tests {
         assert_eq!(lights.quality.render_scale, 0.7);
         assert!(lights.adaptive.enabled);
         assert!((lights.adaptive.target_ms - 16.7).abs() < 1e-6);
+        assert!(!lights.quality.taa_enabled);
+        assert!((lights.quality.taa_history_weight - 0.8).abs() < 1e-6);
+        assert!(!lights.adaptive.drs_enabled);
+        assert_eq!(lights.scene_id, "neon-district");
         // Wild values clamp; explicit disable parses.
         let frame = parse_frame(
             r##"{"w":800,"h":600,"quads":[],

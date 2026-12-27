@@ -426,6 +426,14 @@ pub struct FrameStats {
     pub adaptive_steps_up: u64,
     pub adaptive_cooldown_frames: u32,
     pub adaptive_last_step: Option<&'static str>,
+    /// TAA/DRS state (temporal.rs): history accumulated
+    /// this frame, frames since the last history reset,
+    /// continuous DRS scale + saturation.
+    pub taa_active: bool,
+    pub taa_history_valid: bool,
+    pub taa_frames_since_reset: u32,
+    pub drs_scale: f32,
+    pub drs_saturated_low: bool,
 }
 
 impl FrameStats {
@@ -455,6 +463,22 @@ struct Pipelines {
     post_down: wgpu::RenderPipeline,
     post_up: wgpu::RenderPipeline,
     post_composite: wgpu::RenderPipeline,
+}
+
+/// Persistent TAA history (temporal.rs): resolved HDR +
+/// linear depth from the previous frame at render
+/// resolution. Recreated (invalidated) on size change;
+/// warmup resets on frame-index discontinuity (cut).
+struct TaaHistory {
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    valid: bool,
+    frames_since_reset: u32,
+    last_frame_index: Option<u64>,
 }
 
 pub struct WgpuRenderer {
@@ -494,6 +518,7 @@ pub struct WgpuRenderer {
     /// Adaptive quality controller (adaptive.rs), seeded
     /// from the adapter type at construction.
     adaptive: Mutex<AdaptiveQuality>,
+    taa_history: Mutex<Option<TaaHistory>>,
     /// 1x1 black HDR texture bound as the planar target when
     /// the pass is off (shader gates on lights.misc.w).
     black_hdr_texture: wgpu::TextureView,
@@ -530,6 +555,10 @@ struct DrawUniforms {
   // Previous-frame MVP (prev view-proj * prev model) for the
   // velocity attachment (slice B). Equals mvp when static.
   prev_mvp: mat4x4<f32>,
+  // Unjittered current MVP for velocity: mvp carries the
+  // TAA sub-pixel jitter, velocity must not (reprojection
+  // would inherit the jitter). Equals mvp when TAA is off.
+  vel_mvp: mat4x4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
 @group(0) @binding(1) var base_tex: texture_2d<f32>;
@@ -602,7 +631,7 @@ fn vs_mesh(
 ) -> VsOut {
   var out: VsOut;
   out.pos = u.mvp * vec4<f32>(position, 1.0);
-  out.cur_clip = out.pos;
+  out.cur_clip = u.vel_mvp * vec4<f32>(position, 1.0);
   out.prev_clip = u.prev_mvp * vec4<f32>(position, 1.0);
   let world = u.model * vec4<f32>(position, 1.0);
   out.world = world.xyz;
@@ -1513,6 +1542,7 @@ impl WgpuRenderer {
             adaptive: Mutex::new(AdaptiveQuality::new(AdapterClass::from_device_type_name(
                 &info.device_type,
             ))),
+            taa_history: Mutex::new(None),
             device,
             queue,
             quad_shader,
@@ -1598,6 +1628,8 @@ impl WgpuRenderer {
         stats.adaptive_steps_up = state.steps_up;
         stats.adaptive_cooldown_frames = state.cooldown_frames;
         stats.adaptive_last_step = state.last_step;
+        stats.drs_scale = state.drs_scale;
+        stats.drs_saturated_low = state.drs_saturated_low;
     }
 
     fn pipelines(&self, format: wgpu::TextureFormat) -> Arc<Pipelines> {
@@ -2281,11 +2313,11 @@ impl WgpuRenderer {
         // whole frame graph below sizes from the effective
         // quality; eff_lights carries it so spot-shadow
         // selection and the volumetric uniform agree.
-        let quality = self
-            .adaptive
-            .lock()
-            .unwrap()
-            .configure(lights.quality, lights.adaptive);
+        let quality = self.adaptive.lock().unwrap().configure_scene(
+            lights.quality,
+            lights.adaptive,
+            &lights.scene_id,
+        );
         self.sync_adaptive_stats();
         let eff_lights = SceneLights {
             quality,
@@ -2384,8 +2416,11 @@ impl WgpuRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: fmt,
+                // COPY_SRC: TAA history seeding copies the
+                // resolved HDR + linear depth out.
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let v = tex.create_view(&Default::default());
@@ -2616,7 +2651,45 @@ impl WgpuRenderer {
             blend: bool,
         }
         let aspect = render_w as f32 / render_h as f32;
-        let view_proj = camera.map(|c| c.view_proj(aspect));
+        // TAA plan (temporal.rs): jitter only once history
+        // exists at this render size — the seed frame renders
+        // unjittered (single-frame renders stay byte-stable),
+        // accumulation starts frame two. A frame-index rewind
+        // or large jump is a cut: history invalidates.
+        let taa_on = hdr_on && quality.taa_enabled && camera.is_some();
+        let (taa_history_valid, taa_frames_since_reset) = if taa_on {
+            let hist = self.taa_history.lock().unwrap();
+            match hist.as_ref() {
+                Some(h) if h.valid && h.width == render_w && h.height == render_h => {
+                    let continuous = match h.last_frame_index {
+                        None => true,
+                        Some(last) => {
+                            lights.frame_index >= last && lights.frame_index - last <= 120
+                        }
+                    };
+                    if continuous {
+                        (true, h.frames_since_reset)
+                    } else {
+                        (false, 0)
+                    }
+                }
+                _ => (false, 0),
+            }
+        } else {
+            (false, 0)
+        };
+        let view_proj = camera.map(|c| {
+            if taa_on && taa_history_valid {
+                let jitter = crate::temporal::jitter_offset_pixels(
+                    lights.frame_index,
+                    crate::temporal::jitter_phase_count(quality.render_scale),
+                );
+                crate::temporal::jittered_view_proj(&c, aspect, jitter, render_w, render_h)
+            } else {
+                c.view_proj(aspect)
+            }
+        });
+        let vel_view_proj = camera.map(|c| c.view_proj(aspect));
         // Previous-frame view-projection (velocity, slice B):
         // equals view_proj for a static camera.
         let prev_view_proj = camera.map(|c| c.prev_view_proj(aspect));
@@ -2630,6 +2703,7 @@ impl WgpuRenderer {
         for draw in draws {
             let gpu = self.gpu_model(draw);
             let mvp = mat_mul(&view_proj.unwrap(), &draw.transform);
+            let vel_mvp = mat_mul(&vel_view_proj.unwrap(), &draw.transform);
             // Velocity: prev MVP from prev camera + prev object
             // transform (None = current transform, so static
             // objects get camera-motion-only velocity).
@@ -2651,116 +2725,121 @@ impl WgpuRenderer {
                 // One bind group per pass: main (mvp + prev_mvp
                 // for velocity) and planar (mirrored mvp, prev
                 // = itself; dummy MRT contents unused there).
-                let make_bind =
-                    |bind_mvp: &Mat4, bind_prev_mvp: &Mat4, uniforms: &mut Vec<wgpu::Buffer>| {
-                        let mut data: Vec<u8> = Vec::with_capacity(320);
-                        for f in bind_mvp.iter().chain(draw.transform.iter()) {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in draw.tint {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in sub.base_color {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in [
-                            sub.metallic,
-                            sub.roughness,
-                            sub.normal_scale,
-                            sub.alpha_cutoff,
-                        ] {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        let alpha_mode_f = match sub.alpha_mode {
-                            AlphaMode::Opaque => 0.0,
-                            AlphaMode::Mask => 1.0,
-                            AlphaMode::Blend => 2.0,
-                        };
-                        for f in [
-                            sub.emissive[0],
-                            sub.emissive[1],
-                            sub.emissive[2],
-                            alpha_mode_f,
-                        ] {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in [
-                            if draw.wireframe { 1.0f32 } else { 0.0 },
-                            0.0, // was output_is_srgb; composite owns encode
-                            0.0,
-                            0.0,
-                        ] {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in [
-                            draw.paint[0],
-                            draw.paint[1],
-                            draw.paint[2],
-                            sub.paint_slot as f32,
-                        ] {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        for f in bind_prev_mvp {
-                            data.extend_from_slice(&f.to_le_bytes());
-                        }
-                        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("mesh-uniform"),
-                            size: data.len() as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        });
-                        self.queue.write_buffer(&uniform, 0, &data);
-                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("mesh-bind"),
-                            layout: &self.mesh_bind_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: uniform.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        sub.texture_view.as_ref().unwrap_or(&self.white_texture),
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        sub.mr_texture_view.as_ref().unwrap_or(&self.white_texture),
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        sub.normal_texture_view
-                                            .as_ref()
-                                            .unwrap_or(&self.flat_normal_texture),
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 4,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        sub.emissive_texture_view
-                                            .as_ref()
-                                            .unwrap_or(&self.white_texture),
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 5,
-                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                                },
-                            ],
-                        });
-                        uniforms.push(uniform);
-                        bind
+                let make_bind = |bind_mvp: &Mat4,
+                                 bind_prev_mvp: &Mat4,
+                                 bind_vel_mvp: &Mat4,
+                                 uniforms: &mut Vec<wgpu::Buffer>| {
+                    let mut data: Vec<u8> = Vec::with_capacity(320);
+                    for f in bind_mvp.iter().chain(draw.transform.iter()) {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in draw.tint {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in sub.base_color {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in [
+                        sub.metallic,
+                        sub.roughness,
+                        sub.normal_scale,
+                        sub.alpha_cutoff,
+                    ] {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    let alpha_mode_f = match sub.alpha_mode {
+                        AlphaMode::Opaque => 0.0,
+                        AlphaMode::Mask => 1.0,
+                        AlphaMode::Blend => 2.0,
                     };
-                bind_groups.push(make_bind(&mvp, &prev_mvp, &mut uniforms));
+                    for f in [
+                        sub.emissive[0],
+                        sub.emissive[1],
+                        sub.emissive[2],
+                        alpha_mode_f,
+                    ] {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in [
+                        if draw.wireframe { 1.0f32 } else { 0.0 },
+                        0.0, // was output_is_srgb; composite owns encode
+                        0.0,
+                        0.0,
+                    ] {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in [
+                        draw.paint[0],
+                        draw.paint[1],
+                        draw.paint[2],
+                        sub.paint_slot as f32,
+                    ] {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in bind_prev_mvp {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    for f in bind_vel_mvp {
+                        data.extend_from_slice(&f.to_le_bytes());
+                    }
+                    let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mesh-uniform"),
+                        size: data.len() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&uniform, 0, &data);
+                    let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("mesh-bind"),
+                        layout: &self.mesh_bind_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    sub.texture_view.as_ref().unwrap_or(&self.white_texture),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(
+                                    sub.mr_texture_view.as_ref().unwrap_or(&self.white_texture),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(
+                                    sub.normal_texture_view
+                                        .as_ref()
+                                        .unwrap_or(&self.flat_normal_texture),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    sub.emissive_texture_view
+                                        .as_ref()
+                                        .unwrap_or(&self.white_texture),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                        ],
+                    });
+                    uniforms.push(uniform);
+                    bind
+                };
+                bind_groups.push(make_bind(&mvp, &prev_mvp, &vel_mvp, &mut uniforms));
                 if let Some(pmvp) = &planar_mvp {
-                    planar_bind_groups.push(make_bind(pmvp, pmvp, &mut uniforms));
+                    planar_bind_groups.push(make_bind(pmvp, pmvp, pmvp, &mut uniforms));
                 }
                 // One shadow uniform per shadow map.
                 for (map_idx, vp) in shadow_vps.iter().enumerate() {
@@ -3300,6 +3379,125 @@ impl WgpuRenderer {
                     slice_textures.push(vtex);
                     hdr_current = 1 - hdr_current;
                 }
+                // TAA resolve (Step 2) after volumetrics,
+                // before motion blur: history reprojects
+                // through the same velocity attachment.
+                if taa_on {
+                    let mut hist_guard = self.taa_history.lock().unwrap();
+                    let needs_alloc = match hist_guard.as_ref() {
+                        Some(h) => h.width != render_w || h.height != render_h,
+                        None => true,
+                    };
+                    if needs_alloc {
+                        let make_hist = |label: &str, fmt: wgpu::TextureFormat| {
+                            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                                label: Some(label),
+                                size: wgpu::Extent3d {
+                                    width: render_w,
+                                    height: render_h,
+                                    depth_or_array_layers: 1,
+                                },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: fmt,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                    | wgpu::TextureUsages::COPY_DST,
+                                view_formats: &[],
+                            });
+                            let view = tex.create_view(&Default::default());
+                            (tex, view)
+                        };
+                        let (color, color_view) = make_hist("sevyn-game-taa-history", HDR_FORMAT);
+                        let (depth, depth_view) =
+                            make_hist("sevyn-game-taa-history-depth", LINEAR_DEPTH_FORMAT);
+                        *hist_guard = Some(TaaHistory {
+                            color,
+                            color_view,
+                            depth,
+                            depth_view,
+                            width: render_w,
+                            height: render_h,
+                            valid: false,
+                            frames_since_reset: 0,
+                            last_frame_index: None,
+                        });
+                    }
+                    let hist = hist_guard.as_mut().unwrap();
+                    if self.postfx.apply_taa(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        hdr_views[hdr_current],
+                        hdr_views[1 - hdr_current],
+                        &hist.color_view,
+                        &hist.depth_view,
+                        velocity_view,
+                        linear_depth_view,
+                        render_w,
+                        render_h,
+                        &quality,
+                        taa_frames_since_reset,
+                        taa_history_valid,
+                    ) {
+                        hdr_current = 1 - hdr_current;
+                        // Seed next frame's history from the
+                        // resolved HDR + this frame's depth.
+                        if let Some(targets) = &scene_targets {
+                            let src_color = if hdr_current == 0 {
+                                &targets.0 .0
+                            } else {
+                                &targets.1 .0
+                            };
+                            let extent = wgpu::Extent3d {
+                                width: render_w,
+                                height: render_h,
+                                depth_or_array_layers: 1,
+                            };
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: src_color,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &hist.color,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                extent,
+                            );
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &targets.4 .0,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &hist.depth,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                extent,
+                            );
+                        }
+                        hist.valid = true;
+                        hist.frames_since_reset = if taa_history_valid {
+                            taa_frames_since_reset + 1
+                        } else {
+                            1
+                        };
+                        hist.last_frame_index = Some(lights.frame_index);
+                        let mut stats = self.stats.lock().unwrap();
+                        stats.taa_active = true;
+                        stats.taa_history_valid = taa_history_valid;
+                        stats.taa_frames_since_reset = hist.frames_since_reset;
+                    }
+                }
                 if self.postfx.apply_motion_blur(
                     &self.device,
                     &self.queue,
@@ -3514,6 +3712,12 @@ impl WgpuRenderer {
             let post_ms = post_start.elapsed().as_secs_f32() * 1000.0;
             self.record_stats(frame_start, shadow_ms, scene_ms, post_ms);
         } else {
+            // Quad-only frame: TAA history no longer
+            // describes the scene; invalidate it.
+            if let Some(h) = self.taa_history.lock().unwrap().as_mut() {
+                h.valid = false;
+                h.frames_since_reset = 0;
+            }
             // Quad-only legacy path: direct to final target,
             // painter order, sky clear (byte-identical to
             // pre-HDR for non-sRGB targets).
@@ -4452,6 +4656,111 @@ mod tests {
         let stats = renderer.frame_stats();
         assert!(stats.adaptive_enabled);
         assert_eq!(stats.effective_quality, state.effective);
+    }
+
+    #[test]
+    fn taa_accumulates_history_and_softens_edges() {
+        let Some(renderer) = renderer_or_skip() else {
+            return;
+        };
+        // Bright quad, camera angled so edges are diagonal
+        // (aliasing-prone). Adaptive off: deterministic scale.
+        let camera = Camera3d {
+            eye: [1.7, 1.1, 5.0],
+            target: [0.0, 0.0, 0.0],
+            fov_degrees: 50.0,
+            near: 0.1,
+            far: 50.0,
+            prev_eye: None,
+            prev_target: None,
+        };
+        let backdrop = black_backdrop(320.0, 240.0);
+        let hot = quad_model([8.0, 8.0, 8.0], 0, 1.0, 2.4);
+        let draws = [quad_draw(&hot, [0.0; 3])];
+        let mut lights = dark_lights();
+        lights.adaptive.enabled = false;
+        lights.quality.motion_blur_samples = 0;
+        lights.quality.ssao_scale = 0.0;
+        // Accumulate 24 jittered frames.
+        let mut accumulated = Vec::new();
+        for frame in 0..24u64 {
+            lights.frame_index = frame;
+            accumulated = renderer
+                .render_frame(&backdrop, &draws, Some(camera), &lights, 320, 240)
+                .expect("taa frame");
+        }
+        let stats = renderer.frame_stats();
+        assert!(stats.taa_active, "taa pass ran");
+        assert!(stats.taa_history_valid, "history accumulated");
+        assert!(
+            stats.taa_frames_since_reset >= 20,
+            "warmup complete: {}",
+            stats.taa_frames_since_reset
+        );
+        // Single unjittered frame, TAA off.
+        lights.quality.taa_enabled = false;
+        lights.frame_index = 100;
+        let sharp = renderer
+            .render_frame(&backdrop, &draws, Some(camera), &lights, 320, 240)
+            .expect("no-taa frame");
+        // Edge gradation: at the sharp frame's strong-edge
+        // pixels, the accumulated frame should sit at
+        // intermediate coverage values far more often than
+        // the aliased frame does (which is full-on/full-off
+        // there by construction).
+        let (mut edge_px, mut acc_mid, mut sharp_mid) = (0usize, 0usize, 0usize);
+        for y in 0..240usize {
+            for x in 0..319usize {
+                let at = (y * 320 + x) * 4;
+                let jump = (sharp[at] as i32 - sharp[at + 4] as i32).abs();
+                if jump > 80 {
+                    edge_px += 1;
+                    // Coverage gradation can land on either
+                    // side of the aliased edge position.
+                    for dx in [0usize, 1] {
+                        let v = accumulated[at + dx * 4];
+                        if v > 130 && v < 245 {
+                            acc_mid += 1;
+                        }
+                        let v = sharp[at + dx * 4];
+                        if v > 130 && v < 245 {
+                            sharp_mid += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let diff_px = accumulated
+            .chunks_exact(4)
+            .zip(sharp.chunks_exact(4))
+            .filter(|(a, b)| (a[0] as i32 - b[0] as i32).abs() > 10)
+            .count();
+        eprintln!(
+            "taa edge_px={edge_px} acc_mid={acc_mid} sharp_mid={sharp_mid} diff_px={diff_px}"
+        );
+        assert!(edge_px > 100, "scene has real edges: {edge_px}");
+        assert!(diff_px > 50, "accumulation changed edge pixels: {diff_px}");
+        assert!(
+            acc_mid > sharp_mid + edge_px / 4,
+            "TAA coverage gradation at edges: {acc_mid} vs {sharp_mid} of {edge_px}"
+        );
+        // Energy preserved (accumulation, not dimming).
+        let energy = |img: &[u8]| img.iter().map(|v| *v as u64).sum::<u64>();
+        let (ea, es) = (energy(&accumulated), energy(&sharp));
+        assert!(
+            ea > es * 85 / 100 && ea < es * 115 / 100,
+            "energy {ea} vs {es}"
+        );
+        // Cut: frame-index rewind invalidates history.
+        lights.quality.taa_enabled = true;
+        lights.frame_index = 3;
+        renderer
+            .render_frame(&backdrop, &draws, Some(camera), &lights, 320, 240)
+            .expect("cut frame");
+        assert!(
+            !renderer.frame_stats().taa_history_valid,
+            "cut resets history"
+        );
     }
 
     #[test]

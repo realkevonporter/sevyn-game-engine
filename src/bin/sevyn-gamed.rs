@@ -273,7 +273,7 @@ impl Daemon {
                 let stats = r.frame_stats();
                 let q = stats.effective_quality;
                 let adaptive = format!(
-                    "{{\"enabled\":{},\"targetMs\":{:.1},\"emaMs\":{},\"seedTier\":{},\"stepsDown\":{},\"stepsUp\":{},\"cooldownFrames\":{},\"lastStep\":{}}}",
+                    "{{\"enabled\":{},\"targetMs\":{:.1},\"emaMs\":{},\"seedTier\":{},\"stepsDown\":{},\"stepsUp\":{},\"cooldownFrames\":{},\"lastStep\":{},\"drsScale\":{:.3},\"drsSaturatedLow\":{}}}",
                     stats.adaptive_enabled,
                     stats.adaptive_target_ms,
                     stats
@@ -291,9 +291,11 @@ impl Daemon {
                         .adaptive_last_step
                         .map(|v| format!("\"{v}\""))
                         .unwrap_or_else(|| "null".to_string()),
+                    stats.drs_scale,
+                    stats.drs_saturated_low,
                 );
                 let effective = format!(
-                    "{{\"tier\":{},\"ssaoScale\":{},\"motionBlurSamples\":{},\"planarScale\":{},\"volumetricSteps\":{},\"volumetricScale\":{},\"shadowMapSize\":{},\"spotShadowCount\":{},\"spotShadowSize\":{},\"renderScale\":{}}}",
+                    "{{\"tier\":{},\"ssaoScale\":{},\"motionBlurSamples\":{},\"planarScale\":{},\"volumetricSteps\":{},\"volumetricScale\":{},\"shadowMapSize\":{},\"spotShadowCount\":{},\"spotShadowSize\":{},\"renderScale\":{},\"taa\":{},\"taaHistoryWeight\":{}}}",
                     q.tier,
                     q.ssao_scale,
                     q.motion_blur_samples,
@@ -304,9 +306,15 @@ impl Daemon {
                     q.spot_shadow_count,
                     q.spot_shadow_size,
                     q.render_scale,
+                    q.taa_enabled,
+                    q.taa_history_weight,
+                );
+                let temporal = format!(
+                    "{{\"taaActive\":{},\"taaHistoryValid\":{},\"taaFramesSinceReset\":{}}}",
+                    stats.taa_active, stats.taa_history_valid, stats.taa_frames_since_reset,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -324,6 +332,7 @@ impl Daemon {
                     stats.planar_cooldown_frames,
                     adaptive,
                     effective,
+                    temporal,
                     std::process::id(),
                     self.present_label()
                 )
