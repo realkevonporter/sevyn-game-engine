@@ -1622,7 +1622,10 @@ pub fn build_world_session(
                 let right0 = Vec3::new(rx, 0.0, rz);
                 let up0 = forward.cross(right0).normalized();
                 let right = (right0 * roll.cos() + up0 * roll.sin()).normalized();
-                let up = right.cross(forward).normalized();
+                // forward x right = up in this frame
+                // (right x forward points down — llvmpipe
+                // screenshot showed wheels/cabin inverted).
+                let up = forward.cross(right).normalized();
                 let centre = Vec3::new(car.x, car.y, car.z);
                 let axes = [right, up, forward];
                 let mut body = MeshBuilder::new();
@@ -1997,5 +2000,13 @@ mod tests {
             .flat_map(|m| m.vertices.iter().map(|v| v.pos[2]))).collect();
         assert!(zs.iter().all(|z| *z < 30.0), "stale vehicle must not teleport");
         assert!(zs.iter().any(|z| *z > 5.0), "vehicle dead-reckoned forward");
+        // Body basis is upright: cabin above body, wheels
+        // at the ground, nothing below the datum.
+        let ys: Vec<f32> = b0.draws.iter().flat_map(|d| d.model.meshes.iter()
+            .flat_map(|m| m.vertices.iter().map(|v| v.pos[1]))).collect();
+        let (ymin, ymax) = (ys.iter().cloned().fold(f32::MAX, f32::min),
+                            ys.iter().cloned().fold(f32::MIN, f32::max));
+        assert!(ymax > 1.0, "cabin top above body: ymax {ymax}");
+        assert!(ymin > -0.05, "nothing below ground datum: ymin {ymin}");
     }
 }
