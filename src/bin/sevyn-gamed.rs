@@ -47,6 +47,10 @@
 //! (terrain/water/sky/vegetation/crowd/actors + streaming
 //! knobs, world.rs) — expanded into daemon procedural meshes;
 //! reply gains "world" stats, STATUS gains worldProtocol:1.
+//! v0.18.0: "vehicle" actor kind (Underground player/traffic
+//! sync: synced pose or stateless step_vehicle re-sim,
+//! session seq/dead-reckoning applies); STATUS engineVersion
+//! 0.18.0.
 //! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -272,7 +276,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.17.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.18.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -337,7 +341,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.17.0\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.18.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),

@@ -55,6 +55,7 @@ pub mod present;
 pub mod probe_gi;
 pub mod protocol;
 pub mod ragdoll;
+pub mod ragdoll_twist;
 pub mod reflection_volumetric;
 pub mod render;
 pub mod rigid;

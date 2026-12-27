@@ -37,18 +37,94 @@
 //! the inverse inertia in the segment frame, and rotational
 //! kinetic energy counts toward settle detection.
 //!
+//! Twist (v0.18.0): each bone carries a
+//! `ragdoll_twist::TwistBoneState` (anatomical swing/twist
+//! budget by joint class, capsule inertia). The axial
+//! component of angular velocity integrates into the
+//! bone orientation in `derive_rotations`, clamped to
+//! the anatomical twist range, so a forearm pronates and
+//! a shin cannot spin without bound. Segment direction
+//! still owns swing; full rigid orientation remains what
+//! the rigid-world export is for.
+//!
 //! Honest limits: bone bodies are still particles with a
-//! radius (orientation is derived from the bone direction;
-//! twist about the segment axis is tracked as angular
-//! velocity/momentum but not integrated into orientation —
-//! full rigid orientation is what the rigid-world export
-//! is for); joint limits are cone / hinge clamps on
-//! segment directions, not anatomical twist limits.
+//! radius; joint limits on segment directions are cone /
+//! hinge clamps, with anatomical limits on twist.
 
 use crate::math3::{clamp, clamp01, Vec3};
-use crate::rigid::{
-    quat_from_axis_angle, quat_norm, quat_rotate, BodyDesc, JointKind, Quat, Shape, QUAT_IDENTITY,
+use crate::ragdoll_twist::{
+    decompose_swing_twist, JointClass, SwingTwistLimits, TwistBoneState,
 };
+use crate::rigid::{
+    quat_from_axis_angle, quat_mul, quat_norm, quat_rotate, BodyDesc, JointKind, Quat, Shape,
+    QUAT_IDENTITY,
+};
+
+/// Anatomical swing/twist budget for a bone, by name class
+/// with the authored joint as fallback. The joint on a bone
+/// limits the segment into it (see `humanoid`): the hand
+/// bone's segment is the forearm (pronation lives there),
+/// the foot bone's segment is the shin (knee twist budget).
+fn twist_limits_for(bone: &Bone) -> SwingTwistLimits {
+    let name = bone.name.as_str();
+    let class = if name.starts_with("head") || name.starts_with("neck") {
+        Some(JointClass::Neck)
+    } else if name.starts_with("chest") || name.starts_with("spine") || name.starts_with("pelvis") {
+        Some(JointClass::Spine)
+    } else if name.starts_with("shoulder") {
+        Some(JointClass::Shoulder)
+    } else if name.starts_with("elbow") {
+        Some(JointClass::Elbow)
+    } else if name.starts_with("hand") || name.starts_with("forearm") || name.starts_with("wrist") {
+        Some(JointClass::Forearm)
+    } else if name.starts_with("knee") || name.starts_with("thigh") || name.starts_with("hip") {
+        Some(JointClass::Hip)
+    } else if name.starts_with("foot") || name.starts_with("shin") || name.starts_with("ankle") {
+        Some(JointClass::Knee)
+    } else {
+        None
+    };
+    match class {
+        Some(c) => c.limits(),
+        None => match bone.joint {
+            BoneJoint::Ball { cone_deg } => SwingTwistLimits::new(cone_deg, -45.0, 45.0),
+            BoneJoint::Hinge { min_deg, max_deg, .. } => {
+                SwingTwistLimits::new(min_deg.abs().max(max_deg.abs()), -10.0, 10.0)
+            }
+        },
+    }
+}
+
+/// Fresh per-bone twist states: identity rest (twist is
+/// relative to the segment-derived orientation), bone axis
+/// = rest segment direction (child offset for roots),
+/// inertia from the capsule principal moments.
+fn fresh_twist_states(bones: &[Bone]) -> Vec<TwistBoneState> {
+    bones
+        .iter()
+        .enumerate()
+        .map(|(i, bone)| {
+            let axis = if bone.rest_offset.length_sq() > 1e-8 {
+                bone.rest_offset.normalized()
+            } else {
+                bones
+                    .iter()
+                    .find(|b| b.parent == Some(i))
+                    .map(|c| c.rest_offset.normalized())
+                    .filter(|a| a.length_sq() > 0.5)
+                    .unwrap_or(Vec3::UP)
+            };
+            let (axial, transverse) = bone.inertia_principal();
+            TwistBoneState::new(
+                QUAT_IDENTITY,
+                axis,
+                twist_limits_for(bone),
+                axial,
+                transverse,
+            )
+        })
+        .collect()
+}
 
 // ---------------------------------------------------------------- quat helpers
 // Same [x, y, z, w] layout as rigid::Quat / anim quaternions.
@@ -478,6 +554,9 @@ pub struct Ragdoll {
     velocities: Vec<Vec3>,
     rotations: Vec<Quat>,
     angular_velocities: Vec<Vec3>,
+    /// Per-bone anatomical twist state (v0.18.0), integrated
+    /// into `rotations` in `derive_rotations`.
+    twist_states: Vec<TwistBoneState>,
     /// Seed pose the segment rest directions are measured from.
     seed_positions: Vec<Vec3>,
     seed_rotations: Vec<Quat>,
@@ -489,6 +568,7 @@ impl Ragdoll {
     pub fn new(bones: Vec<Bone>) -> Self {
         let n = bones.len();
         let rest = Pose::rest(&bones, Vec3::ZERO);
+        let twist_states = fresh_twist_states(&bones);
         Self {
             bones,
             weights: vec![0.0; n],
@@ -509,6 +589,7 @@ impl Ragdoll {
             velocities: vec![Vec3::ZERO; n],
             rotations: rest.rotations.clone(),
             angular_velocities: vec![Vec3::ZERO; n],
+            twist_states,
             seed_positions: rest.positions,
             seed_rotations: rest.rotations,
             still_time: 0.0,
@@ -568,6 +649,7 @@ impl Ragdoll {
     /// standard ragdoll entry point: physics starts exactly
     /// where animation left the body, with its velocity).
     pub fn seed(&mut self, pose: &Pose, root_velocity: Vec3) {
+        self.twist_states = fresh_twist_states(&self.bones);
         for i in 0..self.bones.len() {
             let p = pose.positions.get(i).copied().unwrap_or(Vec3::ZERO);
             self.positions[i] = p;
@@ -703,6 +785,21 @@ impl Ragdoll {
             .get(bone)
             .copied()
             .unwrap_or(Vec3::ZERO)
+    }
+    /// Current anatomical twist of a bone about its segment
+    /// axis, radians relative to the segment-derived
+    /// orientation (v0.18.0). Bounded by the joint class
+    /// budget; zero before any axial angular velocity.
+    pub fn bone_twist_angle(&self, bone: usize) -> f32 {
+        match self.twist_states.get(bone) {
+            Some(state) => {
+                decompose_swing_twist(state.orientation, state.bone_axis).twist_angle_rad
+            }
+            None => 0.0,
+        }
+    }
+    pub fn bone_twist_state(&self, bone: usize) -> Option<&TwistBoneState> {
+        self.twist_states.get(bone)
     }
     pub fn physics_pose(&self) -> Pose {
         Pose {
@@ -1188,15 +1285,37 @@ impl Ragdoll {
                     None => (Vec3::UP, Vec3::UP),
                 },
             };
-            if seed_dir.length_sq() > 0.5 && now_dir.length_sq() > 0.5 {
+            let segment_rotation = if seed_dir.length_sq() > 0.5 && now_dir.length_sq() > 0.5 {
                 let turn = quat_from_unit_vectors(seed_dir, now_dir);
                 let seed = self.seed_rotations[i];
                 // turn * seed (apply seed first, then world turn).
-                self.rotations[i] = quat_norm(crate::rigid::quat_mul(turn, seed));
-            }
-            // Angular velocity decays; it is an impulse-response
-            // record for hosts, not integrated into orientation
-            // (the verlet core derives orientation from segments).
+                quat_norm(quat_mul(turn, seed))
+            } else {
+                self.rotations[i]
+            };
+            // Twist (v0.18.0): the axial component of angular
+            // velocity integrates into orientation through
+            // the anatomical budget. Swing stays owned by
+            // the segment direction above, so only the
+            // component along the current segment axis feeds
+            // the twist state; its orientation is relative
+            // (identity rest) and composes on the right,
+            // rotating about the local bone axis.
+            let axis_world = self.segment_axis(i);
+            let axial_omega = axis_world * self.angular_velocities[i].dot(axis_world);
+            let state = &mut self.twist_states[i];
+            // Twist state integrates in its rest frame; map
+            // the world axial spin into that frame via the
+            // segment rotation's inverse axis alignment:
+            // axial spin about the segment is the same
+            // scalar about the local bone axis.
+            let local_axis = state.bone_axis;
+            state.angular_velocity = local_axis * axial_omega.dot(axis_world);
+            let twist = state.integrate(h, Vec3::ZERO, 2.0);
+            self.rotations[i] = quat_norm(quat_mul(segment_rotation, twist));
+            // Angular velocity decays as an impulse-response
+            // record; the twist it produced persists in the
+            // orientation above.
             self.angular_velocities[i] = self.angular_velocities[i] * (1.0 - clamp01(2.0 * h));
         }
     }
@@ -1759,5 +1878,47 @@ mod tests {
         assert!(ragdoll.max_bone_error() < 0.05, "bone error {}", ragdoll.max_bone_error());
         // Settled on the ground, not launched by self-collision.
         assert!(pose.positions[0].y < 0.6, "pelvis y {}", pose.positions[0].y);
+    }
+
+    #[test]
+    fn axial_impulse_twists_orientation_within_anatomical_budget() {
+        // v0.18.0: twist about the segment axis integrates
+        // into orientation (previously tracked, never
+        // integrated), bounded by the joint-class budget.
+        let (mut ragdoll, anim) = standing();
+        ragdoll.activate(&anim, Vec3::ZERO, 1, Vec3::ZERO);
+        ragdoll.weights = vec![1.0; ragdoll.bones.len()];
+        ragdoll.state = RagdollState::Active;
+        // Hand bone (5): forearm segment along -X. Offset
+        // impulse producing torque about that axis:
+        // offset x impulse = (0,0.1,0) x (0,0,-10) = (-1,0,0).
+        ragdoll.apply_impulse(5, Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.1, 0.0));
+        assert!(ragdoll.bone_angular_velocity(5).x.abs() > 1.0);
+        for _ in 0..120 {
+            ragdoll.update(DT, &anim);
+        }
+        let twist = ragdoll.bone_twist_angle(5);
+        assert!(twist.abs() > 0.2, "forearm twist integrated: {twist}");
+        // Forearm budget is +-85 degrees.
+        assert!(twist.abs() <= 85f32.to_radians() + 1e-3, "twist {twist} over budget");
+        // Orientation really carries it: physics rotation
+        // differs from a twist-free segment rotation.
+        let pose = ragdoll.physics_pose();
+        assert!(quat_angle_to(pose.rotations[5], QUAT_IDENTITY) > 0.1);
+        // Shin (foot bone 10) budget is the knee's +-8 deg:
+        // even a huge axial spin rests on the stop.
+        let (mut ragdoll2, anim2) = standing();
+        ragdoll2.activate(&anim2, Vec3::ZERO, 1, Vec3::ZERO);
+        ragdoll2.weights = vec![1.0; ragdoll2.bones.len()];
+        ragdoll2.state = RagdollState::Active;
+        // Shin segment along -Y; offset x impulse about Y:
+        // (0.1,0,0) x (0,0,50) = (0,-5,0).
+        ragdoll2.apply_impulse(10, Vec3::new(0.0, 0.0, 50.0), Vec3::new(0.1, 0.0, 0.0));
+        for _ in 0..240 {
+            ragdoll2.update(DT, &anim2);
+        }
+        let shin = ragdoll2.bone_twist_angle(10);
+        assert!(shin.abs() > 0.05, "shin twist integrated: {shin}");
+        assert!(shin.abs() <= 8f32.to_radians() + 1e-3, "shin twist {shin} over knee budget");
     }
 }

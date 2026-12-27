@@ -1153,6 +1153,23 @@ mod realism12_tests {
         )
         .unwrap_err();
         assert!(err.contains("world requires camera3d"), "{err}");
+        // v0.18.0 vehicle actor kind over the wire.
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,5,20],"target":[0,1,0],"fov":62},
+                "world":{"v":1,"tier":1,"actors":[
+                  {"id":"player","seq":7,"kind":"vehicle","pos":[0,0,0],
+                   "heading":0.5,"vel":[1,0,9],"throttle":0.8,"steer":-0.2,
+                   "handbrake":false,"nitro":true,"simSeconds":0}]}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let world = frame.world.expect("vehicle world parsed");
+        assert_eq!(world.actors.len(), 1);
+        assert_eq!(world.actors[0].kind, crate::world::ActorKind::Vehicle);
+        assert_eq!(world.actors[0].id.as_deref(), Some("player"));
+        assert!((world.actors[0].heading - 0.5).abs() < 1e-6);
+        assert!(world.actors[0].nitro);
         // Legacy payload: world stays None.
         let legacy = parse_frame(r##"{"w":800,"h":600,"quads":[]}"##, &mut intern).unwrap();
         assert!(legacy.world.is_none());
