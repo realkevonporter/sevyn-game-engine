@@ -46,6 +46,7 @@
 
 use crate::light::RenderQuality;
 use crate::mesh::{mat_inverse, Camera3d, Mat4};
+use crate::temporal::TaaSettings;
 
 /// SSAO hemisphere kernel size (>= 16 per SPEC).
 pub const SSAO_KERNEL_SIZE: usize = 32;
@@ -416,6 +417,108 @@ fn fs_motion_gather(in: PostOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const TAA_SHADER: &str = r#"
+struct TaaUniforms {
+  // xy frame size, z history weight (warmup already folded
+  // in CPU-side), w history valid (0 = first frame / cut)
+  params: vec4<f32>,
+  // x depth rel threshold, y max velocity uv, z/w unused
+  params2: vec4<f32>,
+};
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var history_tex: texture_2d<f32>;
+@group(0) @binding(2) var vel_tex: texture_2d<f32>;
+@group(0) @binding(3) var depth_tex: texture_2d<f32>;
+@group(0) @binding(4) var history_depth_tex: texture_2d<f32>;
+@group(0) @binding(5) var samp: sampler;
+@group(0) @binding(6) var<uniform> u: TaaUniforms;
+
+fn smoothstepf(a: f32, b: f32, x: f32) -> f32 {
+  let t = clamp((x - a) / max(b - a, 0.000001), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+fn luminance(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Temporal resolve (temporal.rs CPU reference): 3x3
+// neighbourhood AABB + closest-depth velocity dilation,
+// velocity reprojection of history, Karis clipping,
+// depth/velocity disocclusion trust, luminance-agreement
+// weight. Velocity is NDC delta current-prev, so
+// prev_uv = uv + (-vel.x, +vel.y) / 2.
+@fragment
+fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
+  let size = u.params.xy;
+  let center_coord = vec2<i32>(clamp(in.uv * size,
+    vec2<f32>(0.0), size - vec2<f32>(1.0)));
+  let current = textureLoad(hdr_tex, center_coord, 0);
+  if (u.params.w < 0.5 || u.params.z <= 0.0) {
+    return current;
+  }
+  var nmin = vec3<f32>(1e30);
+  var nmax = vec3<f32>(-1e30);
+  var closest_depth = 1e30;
+  var closest_vel = vec2<f32>(0.0);
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let c = clamp(center_coord + vec2<i32>(dx, dy),
+        vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+      let col = textureLoad(hdr_tex, c, 0).rgb;
+      nmin = min(nmin, col);
+      nmax = max(nmax, col);
+      let d = textureLoad(depth_tex, c, 0).r;
+      if (d < closest_depth) {
+        closest_depth = d;
+        closest_vel = textureLoad(vel_tex, c, 0).xy;
+      }
+    }
+  }
+  let center_depth = textureLoad(depth_tex, center_coord, 0).r;
+  let prev_uv = in.uv + vec2<f32>(-closest_vel.x, closest_vel.y) * 0.5;
+  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+    return current;
+  }
+  let history = textureSample(history_tex, samp, prev_uv).rgb;
+  let prev_coord = vec2<i32>(clamp(prev_uv * size,
+    vec2<f32>(0.0), size - vec2<f32>(1.0)));
+  let history_depth = textureLoad(history_depth_tex, prev_coord, 0).r;
+  if (history_depth <= 0.0) {
+    return current;
+  }
+  // Karis clip toward the neighbourhood box centre.
+  let box_center = (nmin + nmax) * 0.5;
+  let half_extent = (nmax - nmin) * 0.5 + vec3<f32>(0.0001);
+  let dvec = history - box_center;
+  var t = 1.0;
+  t = min(t, half_extent.x / max(abs(dvec.x), 0.000001));
+  t = min(t, half_extent.y / max(abs(dvec.y), 0.000001));
+  t = min(t, half_extent.z / max(abs(dvec.z), 0.000001));
+  let history_clamped = select(history, box_center + dvec * t, t < 1.0);
+  // Disocclusion trust (mirrors temporal::history_trust).
+  // Sky sentinel: sky<->sky fully trusted, sky<->surface
+  // half trusted (silhouette pixels alternate under jitter
+  // and must accumulate; neighbourhood clipping bounds it).
+  let cur_sky = center_depth > 10000.0;
+  let hist_sky = history_depth > 10000.0;
+  var depth_trust = 0.5;
+  if (cur_sky && hist_sky) {
+    depth_trust = 1.0;
+  } else if (!cur_sky && !hist_sky) {
+    let rel = abs(center_depth - history_depth) / max(center_depth, history_depth);
+    depth_trust = 1.0 - smoothstepf(u.params2.x * 0.5, u.params2.x, rel);
+  }
+  let vel_uv = closest_vel * 0.5;
+  let speed = length(vel_uv);
+  let vel_trust = 1.0 - smoothstepf(u.params2.y * 0.7, u.params2.y, speed);
+  let trust = clamp(min(depth_trust, max(vel_trust, 0.15)), 0.0, 1.0);
+  let lum_diff = abs(luminance(current.rgb) - luminance(history_clamped));
+  let lum_factor = 1.0 - 0.5 * smoothstepf(0.25, 1.5, lum_diff);
+  let w = clamp(u.params.z * trust * lum_factor, 0.0, 0.98);
+  return vec4<f32>(mix(current.rgb, history_clamped, w), current.a);
+}
+"#;
+
 fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -458,12 +561,14 @@ pub struct PostFx {
     apply_layout: wgpu::BindGroupLayout,
     tile_layout: wgpu::BindGroupLayout,
     gather_layout: wgpu::BindGroupLayout,
+    taa_layout: wgpu::BindGroupLayout,
     ssao_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     apply_pipeline: wgpu::RenderPipeline,
     tile_pipeline: wgpu::RenderPipeline,
     neighbor_pipeline: wgpu::RenderPipeline,
     gather_pipeline: wgpu::RenderPipeline,
+    taa_pipeline: wgpu::RenderPipeline,
 }
 
 impl PostFx {
@@ -479,6 +584,7 @@ impl PostFx {
         let apply_shader = module("postfx-ssao-apply", SSAO_APPLY_SHADER);
         let tile_shader = module("postfx-motion-tile", TILE_SHADER);
         let gather_shader = module("postfx-motion-gather", GATHER_SHADER);
+        let taa_shader = module("postfx-taa", TAA_SHADER);
         let layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -522,6 +628,18 @@ impl PostFx {
                 tex_entry(3),
                 sampler_entry(4),
                 uniform_entry(5),
+            ],
+        );
+        let taa_layout = layout(
+            "postfx-taa-bind",
+            &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
+                sampler_entry(5),
+                uniform_entry(6),
             ],
         );
         let pipeline = |label: &str,
@@ -611,11 +729,19 @@ impl PostFx {
                 &gather_layout,
                 wgpu::TextureFormat::Rgba16Float,
             ),
+            taa_pipeline: pipeline(
+                "postfx-taa",
+                &taa_shader,
+                "fs_taa",
+                &taa_layout,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
             ssao_layout,
             blur_layout,
             apply_layout,
             tile_layout,
             gather_layout,
+            taa_layout,
         }
     }
 
@@ -1009,6 +1135,96 @@ impl PostFx {
             &gather_bind,
             hdr_out,
         );
+        true
+    }
+
+    /// Temporal resolve (Step 2): reproject `history`
+    /// through the velocity attachment, clip to the current
+    /// neighbourhood, blend by trust/warmup into hdr_out.
+    /// `history_valid` false (first frame, resize, cut)
+    /// writes current unchanged so the caller can seed
+    /// history from hdr_out. Returns false only when TAA is
+    /// disabled by quality (hdr_in stays current).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_taa(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr_in: &wgpu::TextureView,
+        hdr_out: &wgpu::TextureView,
+        history: &wgpu::TextureView,
+        history_depth: &wgpu::TextureView,
+        velocity: &wgpu::TextureView,
+        linear_depth: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        quality: &RenderQuality,
+        frames_since_reset: u32,
+        history_valid: bool,
+    ) -> bool {
+        if !quality.taa_enabled || width == 0 || height == 0 {
+            return false;
+        }
+        let settings = TaaSettings {
+            base_history_weight: quality.taa_history_weight,
+            ..Default::default()
+        };
+        let warmup = if settings.warmup_frames == 0 {
+            1.0
+        } else {
+            (frames_since_reset as f32 / settings.warmup_frames as f32).clamp(0.0, 1.0)
+        };
+        let weight = settings.base_history_weight.clamp(0.0, 0.98) * warmup;
+        let uniform = self.uniform_buffer(
+            device,
+            queue,
+            &[
+                width as f32,
+                height as f32,
+                weight,
+                if history_valid { 1.0 } else { 0.0 },
+                settings.depth_rel_threshold,
+                settings.max_velocity_uv,
+                0.0,
+                0.0,
+            ],
+        );
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postfx-taa-bind"),
+            layout: &self.taa_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(hdr_in),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(history),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(velocity),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(linear_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(history_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        self.pass(encoder, "postfx-taa", &self.taa_pipeline, &bind, hdr_out);
         true
     }
 }

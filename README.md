@@ -415,3 +415,66 @@ What changed:
   blend materials write their own normal/velocity/depth
   (replace, not blended); GF65 fps/proof still owed —
   llvmpipe numbers are not GF65 numbers.
+
+## TAA + DRS + benchmark profiles (2026-12-26, v0.11.0)
+
+Roadmap Step 2 (temporal reconstruction) + the Step 16
+upscaler interface baseline + Step 22 profile identity,
+wired into the frame graph — not dead modules:
+
+- **TAA** (`temporal.rs` policy + `postfx.rs` resolve):
+  Halton(2,3) jittered projection (8 phases native, 16/32
+  when upscaling), history reprojected through the SAME
+  velocity attachment motion blur consumes (velocity MVP
+  is unjittered so reprojection does not inherit jitter),
+  closest-depth velocity dilation, Karis neighbourhood-AABB
+  clipping, depth/velocity disocclusion trust, warmup ramp
+  after cuts (frame-index rewind/jump, resize, quad-only
+  frame all invalidate history). Runs after volumetrics,
+  before motion blur, in linear HDR. The seed frame renders
+  unjittered, so single-frame renders stay byte-stable;
+  accumulation starts frame two. On at every tier
+  (`quality.taa`, `quality.taaHistoryWeight` 0.88/0.92/0.95;
+  wire + TS mirror). STATUS: `temporal{taaActive,
+  taaHistoryValid, taaFramesSinceReset}`.
+- **DRS** (dynamic resolution scaling): a continuous
+  frame-time controller (deadband, fast-down/slow-up
+  asymmetric steps, per-scene scale memory keyed by
+  `lights.sceneId`) owns `renderScale` while
+  adaptive+`adaptive.drs`+TAA are on — it replaces the old
+  render-scale ladder rungs; the feature ladder still sheds
+  planar/volumetric/SSAO/motion/shadow cost. TAA
+  accumulation at render resolution absorbs scale changes;
+  composite bilinear-upscales, HUD native. STATUS:
+  `adaptive.drsScale/drsSaturatedLow`.
+- **Benchmark profile identity**: reuse is decided by the
+  full tuple (device fingerprint, game version, engine
+  version, driver version, resolution, refresh) — exact
+  tuple reuses with zero benchmark time, partial matches
+  seed-then-verify, anything else re-benchmarks. Tier is
+  assigned from measured per-system frame costs, never
+  spec lookup (`AdaptiveQuality::apply_benchmark`).
+  Persistence of profiles to disk is the host's job; the
+  identity/reuse logic is engine-side so every host decides
+  identically.
+- **Upscaler trait** (`temporal::Upscaler`): the open
+  Step 16 interface. The shipped implementation is
+  temporal accumulation + bilinear present. It is NOT FSR
+  and NOT a neural upscaler and is never labeled as either;
+  the FSR 3.1 WGSL port and the Sevyn neural model replace
+  it behind the same trait.
+- Honest limits: no reactive masks yet (particles/
+  transparency rely on neighbourhood clipping + trust);
+  HUD/quads are not
+  temporally accumulated (crisp by design); DRS target is
+  the sender `targetMs`, refresh/VRR-aware target selection
+  (`choose_target_fps`) is in the API but the daemon does
+  not yet feed it display refresh; GF65 fps/proof still
+  owed — llvmpipe accumulation proof is not GF65 proof.
+  Remaining roadmap (clustered lighting/shadow atlas, GPU
+  skinning/anim graph, probe GI/SSR, navmesh/AI, spatial
+  audio, streaming maturity, character/ragdoll/destruction,
+  terrain/water/sky, crowd/traffic, networking maturity,
+  cinematics, virtual geometry/texturing, hardware RT,
+  shader graph, FBX/USD) is NOT in this release and is not
+  claimed anywhere above.

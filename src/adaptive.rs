@@ -15,8 +15,10 @@
 //!   DOWN_FRAMES consecutive frames steps ONE feature down,
 //!   in this order: planar scale -> volumetric steps/scale
 //!   -> SSAO scale -> motion-blur samples -> spot shadow
-//!   count/size (+ directional shadow size) -> render scale
-//!   (1.0 -> 0.85 -> 0.7 -> 0.55 -> 0.5). Features step
+//!   count/size (+ directional shadow size). Render scale
+//!   is NOT a ladder rung: the DRS controller (temporal.rs)
+//!   owns it continuously against the same target while
+//!   adaptive+drs+TAA are on. Features step
 //!   through the tier values toward the tier0 floor; nothing
 //!   is ever disabled by adaptation (explicit sender 0 = off
 //!   stays off; the pre-existing planar auto-off is the only
@@ -24,8 +26,8 @@
 //! - Step up: EMA sustained below target*0.6 (hysteresis
 //!   band vs the 1.15 down threshold, so no oscillation at
 //!   the boundary) for UP_FRAMES frames steps one feature
-//!   back up toward the ceiling, reverse order (render
-//!   scale recovers first, planar last).
+//!   back up toward the ceiling, reverse order (planar
+//!   last; render scale recovers through DRS).
 //! - Cooldown after every step (DOWN_COOLDOWN /
 //!   UP_COOLDOWN frames) lets the EMA settle at the new
 //!   cost before the next verdict.
@@ -38,6 +40,10 @@
 //! drive step down/up/hysteresis without an adapter.
 
 use crate::light::{AdaptiveConfig, RenderQuality};
+use crate::temporal::{
+    assign_tier, DeviceProfile, DrsConfig, DrsController, FrameCosts, ProfileKey, ProfileStore,
+    ReuseDecision,
+};
 
 /// Sustained over-target frames before a step down
 /// (~1.5 s at 30 fps).
@@ -104,6 +110,8 @@ fn quality_min(a: RenderQuality, b: RenderQuality) -> RenderQuality {
         spot_shadow_count: a.spot_shadow_count.min(b.spot_shadow_count),
         spot_shadow_size: a.spot_shadow_size.min(b.spot_shadow_size),
         render_scale: a.render_scale.min(b.render_scale),
+        taa_enabled: a.taa_enabled && b.taa_enabled,
+        taa_history_weight: a.taa_history_weight.min(b.taa_history_weight),
     }
 }
 
@@ -220,23 +228,17 @@ fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
         }
         return Some("spot-shadows");
     }
-    if let Some(v) = next_lower_f32(q.render_scale, &[1.0, 0.85, 0.7, 0.55, 0.5], 0.5) {
-        q.render_scale = v;
-        return Some("render-scale");
-    }
+    // Render scale is NOT a ladder rung anymore: the DRS
+    // controller (temporal.rs) owns it continuously while
+    // adaptive+drs are enabled. This ladder sheds feature
+    // cost; DRS sheds pixels. Saturated DRS + ladder at
+    // floor = the honest bottom.
     None
 }
 
 /// One step up toward the ceiling, reverse order.
 fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static str> {
-    if let Some(v) = next_higher_f32(
-        q.render_scale,
-        &[0.5, 0.55, 0.7, 0.85, 1.0],
-        ceiling.render_scale,
-    ) {
-        q.render_scale = v;
-        return Some("render-scale");
-    }
+    // Render scale recovers through DRS, not this ladder.
     let count = next_higher_u32(q.spot_shadow_count, &[1, 2, 4], ceiling.spot_shadow_count);
     let spot_size = next_higher_u32(q.spot_shadow_size, &[512, 1024], ceiling.spot_shadow_size);
     let shadow_size = next_higher_u32(q.shadow_map_size, &[1024, 2048], ceiling.shadow_map_size);
@@ -294,8 +296,13 @@ pub struct AdaptiveState {
     pub steps_down: u64,
     pub steps_up: u64,
     pub cooldown_frames: u32,
-    /// Last feature stepped ("planar", "render-scale", ...).
+    /// Last feature stepped ("planar", "ssao", ...).
     pub last_step: Option<&'static str>,
+    /// DRS continuous render scale (temporal.rs); equals
+    /// effective.render_scale while DRS is active.
+    pub drs_scale: f32,
+    pub drs_saturated_low: bool,
+    pub drs_adjustments: u64,
 }
 
 pub struct AdaptiveQuality {
@@ -310,6 +317,9 @@ pub struct AdaptiveQuality {
     steps_down: u64,
     steps_up: u64,
     last_step: Option<&'static str>,
+    drs: DrsController,
+    scene_id: String,
+    profiles: ProfileStore,
 }
 
 impl AdaptiveQuality {
@@ -326,6 +336,9 @@ impl AdaptiveQuality {
             steps_down: 0,
             steps_up: 0,
             last_step: None,
+            drs: DrsController::new(DrsConfig::default(), 1.0),
+            scene_id: "default".to_string(),
+            profiles: ProfileStore::new(),
         }
     }
 
@@ -352,8 +365,68 @@ impl AdaptiveQuality {
         };
         let mut effective = effective;
         effective.tier = ceiling.tier;
+        // TAA switch/weight are sender intent, not cost:
+        // adaptation never toggles them.
+        effective.taa_enabled = ceiling.taa_enabled;
+        effective.taa_history_weight = ceiling.taa_history_weight;
+        // DRS owns render_scale while adaptive+drs+taa are
+        // on (TAA accumulation absorbs scale changes; without
+        // TAA a moving scale shimmers, so DRS stands down).
+        // The ceiling still caps it: DRS never renders above
+        // what the sender asked for.
+        if config.enabled && config.drs_enabled && ceiling.taa_enabled {
+            self.drs.config.target_frame_ms = config.target_ms;
+            self.drs.config.max_scale = ceiling.render_scale;
+            effective.render_scale = self.drs.scale().min(ceiling.render_scale);
+        } else {
+            effective.render_scale = ceiling.render_scale;
+            self.drs.reset_to(ceiling.render_scale);
+        }
         self.effective = Some(effective);
         effective
+    }
+
+    /// Scene-aware configure: per-scene DRS memory keys on
+    /// this id (SceneLights::scene_id).
+    pub fn configure_scene(
+        &mut self,
+        ceiling: RenderQuality,
+        config: AdaptiveConfig,
+        scene_id: &str,
+    ) -> RenderQuality {
+        self.scene_id = scene_id.to_string();
+        self.configure(ceiling, config)
+    }
+
+    /// Benchmark profile identity (§10.1): what should the
+    /// host do for this exact tuple?
+    pub fn profile_decision(&self, key: &ProfileKey) -> (ReuseDecision, Option<u8>) {
+        let (decision, profile) = self.profiles.lookup(key);
+        (decision, profile.map(|p| p.tier))
+    }
+
+    /// Record a measured benchmark: tier is assigned from
+    /// measured costs (never spec lookup), stored under the
+    /// full tuple, and seeds this controller's tier cap +
+    /// DRS starting scale. Returns the assigned tier.
+    pub fn apply_benchmark(&mut self, key: ProfileKey, costs: FrameCosts, target_ms: f32) -> u8 {
+        let tier = assign_tier(&costs, target_ms);
+        let initial_scale = match tier {
+            2 => 1.0,
+            1 => 0.85,
+            _ => 0.67,
+        };
+        self.profiles.insert(DeviceProfile {
+            key,
+            tier,
+            initial_render_scale: initial_scale,
+            costs,
+        });
+        self.seed_tier = Some(tier);
+        self.drs.reset_to(initial_scale);
+        // Force re-seed on next configure.
+        self.effective = None;
+        tier
     }
 
     fn seeded(&self, ceiling: RenderQuality) -> RenderQuality {
@@ -376,6 +449,12 @@ impl AdaptiveQuality {
             self.over_frames = 0;
             self.under_frames = 0;
             return None;
+        }
+        // DRS reacts continuously (own deadband/interval);
+        // the feature ladder below stays slow/cooldowned.
+        if self.config.drs_enabled && self.ceiling.map(|c| c.taa_enabled).unwrap_or(false) {
+            let scene = self.scene_id.clone();
+            self.drs.update(frame_ms, &scene);
         }
         let (Some(ceiling), Some(mut effective)) = (self.ceiling, self.effective) else {
             return None;
@@ -435,6 +514,9 @@ impl AdaptiveQuality {
             steps_up: self.steps_up,
             cooldown_frames: self.cooldown_frames,
             last_step: self.last_step,
+            drs_scale: self.drs.scale(),
+            drs_saturated_low: self.drs.saturated_low(),
+            drs_adjustments: self.drs.adjustments,
         }
     }
 }
@@ -447,6 +529,7 @@ mod tests {
         AdaptiveConfig {
             enabled: true,
             target_ms: 33.3,
+            drs_enabled: true,
         }
     }
 
@@ -496,7 +579,8 @@ mod tests {
                 ceiling,
                 AdaptiveConfig {
                     enabled: false,
-                    target_ms: 33.3
+                    target_ms: 33.3,
+                    drs_enabled: true,
                 }
             ),
             ceiling
@@ -521,12 +605,8 @@ mod tests {
                 "motion",
                 "spot-shadows",
                 "spot-shadows",
-                "render-scale",
-                "render-scale",
-                "render-scale",
-                "render-scale",
             ],
-            "documented order, tier rungs, render scale last"
+            "documented order, tier rungs; render scale is DRS-owned, not a rung"
         );
         let eff = c.state().effective;
         let f = RenderQuality::for_tier(0);
@@ -536,7 +616,7 @@ mod tests {
         assert_eq!(eff.motion_blur_samples, f.motion_blur_samples);
         assert_eq!(eff.spot_shadow_count, f.spot_shadow_count);
         assert_eq!(eff.shadow_map_size, f.shadow_map_size);
-        assert_eq!(eff.render_scale, 0.5, "render scale floor");
+        assert_eq!(eff.render_scale, 0.5, "DRS saturated at its floor");
         assert!(
             eff.ssao_scale > 0.0 && eff.planar_scale > 0.0,
             "never disables"
@@ -618,6 +698,7 @@ mod tests {
             AdaptiveConfig {
                 enabled: false,
                 target_ms: 33.3,
+                drs_enabled: true,
             },
         );
         assert_eq!(eff, RenderQuality::for_tier(2));
@@ -628,9 +709,76 @@ mod tests {
             AdaptiveConfig {
                 enabled: false,
                 target_ms: 33.3,
+                drs_enabled: true,
             },
         );
         let eff = cpu.configure(RenderQuality::for_tier(2), on());
         assert_eq!(eff.ssao_scale, 0.25, "re-enable reseeds Cpu to tier0");
+    }
+    #[test]
+    fn drs_owns_render_scale_continuously() {
+        let ceiling = RenderQuality::for_tier(2);
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        // Slow frames: scale falls smoothly (not ladder
+        // rungs) well before the feature ladder finishes.
+        let mut scales = Vec::new();
+        for _ in 0..120 {
+            scales.push(c.configure(ceiling, on()).render_scale);
+            c.update(60.0);
+        }
+        assert!(scales[0] == 1.0);
+        assert!(*scales.last().unwrap() < 0.85, "{scales:?}");
+        assert!(c.state().drs_adjustments > 3, "continuous adjustments");
+        // DRS off: scale pinned at ceiling however slow.
+        let mut off = AdaptiveQuality::new(AdapterClass::Discrete);
+        let cfg = AdaptiveConfig {
+            drs_enabled: false,
+            ..on()
+        };
+        for _ in 0..200 {
+            assert_eq!(off.configure(ceiling, cfg).render_scale, 1.0);
+            off.update(60.0);
+        }
+        // TAA off: DRS stands down (moving scale would shimmer).
+        let mut no_taa = AdaptiveQuality::new(AdapterClass::Discrete);
+        let ceiling_no_taa = RenderQuality {
+            taa_enabled: false,
+            ..ceiling
+        };
+        for _ in 0..200 {
+            assert_eq!(no_taa.configure(ceiling_no_taa, on()).render_scale, 1.0);
+            no_taa.update(60.0);
+        }
+    }
+
+    #[test]
+    fn benchmark_profile_seeds_tier_and_reuse() {
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        let key = ProfileKey {
+            device_fingerprint: "test-gpu".into(),
+            game_version: "g1".into(),
+            engine_version: "0.11.0".into(),
+            driver_version: "1".into(),
+            resolution: (1920, 1080),
+            refresh_hz: 60,
+        };
+        assert_eq!(c.profile_decision(&key).0, ReuseDecision::Benchmark);
+        let heavy = FrameCosts {
+            scene_ms: 25.0,
+            post_ms: 4.0,
+            shadow_ms: 3.0,
+            cpu_ms: 5.0,
+        };
+        assert_eq!(c.apply_benchmark(key.clone(), heavy, 16.67), 0);
+        assert_eq!(c.profile_decision(&key), (ReuseDecision::Reuse, Some(0)));
+        // Seeded: tier2 ceiling renders at tier0 scales +
+        // benchmark initial scale.
+        let eff = c.configure(RenderQuality::for_tier(2), on());
+        assert_eq!(eff.ssao_scale, 0.25);
+        assert!((eff.render_scale - 0.67).abs() < 1e-6);
+        // Driver change: seed-then-verify, not reuse.
+        let mut moved = key.clone();
+        moved.driver_version = "2".into();
+        assert_eq!(c.profile_decision(&moved).0, ReuseDecision::SeedThenVerify);
     }
 }

@@ -59,6 +59,15 @@ pub struct RenderQuality {
     /// adaptive controller (adaptive.rs) or an explicit
     /// sender value lowers it.
     pub render_scale: f32,
+    /// Temporal anti-aliasing (temporal.rs/postfx.rs):
+    /// jittered projection + velocity-reprojected history
+    /// accumulation. On at every tier (it is what makes
+    /// render_scale < 1 presentable); false is the explicit
+    /// sender off switch (deterministic single frames).
+    pub taa_enabled: bool,
+    /// Steady-state TAA history weight 0..0.98 (higher =
+    /// smoother, more ghost risk on disocclusion).
+    pub taa_history_weight: f32,
 }
 
 impl RenderQuality {
@@ -81,6 +90,8 @@ impl RenderQuality {
                 spot_shadow_count: 1,
                 spot_shadow_size: 512,
                 render_scale: 1.0,
+                taa_enabled: true,
+                taa_history_weight: 0.88,
             },
             2 => RenderQuality {
                 tier: 2,
@@ -93,6 +104,8 @@ impl RenderQuality {
                 spot_shadow_count: 4,
                 spot_shadow_size: 1024,
                 render_scale: 1.0,
+                taa_enabled: true,
+                taa_history_weight: 0.95,
             },
             // 1 and anything unknown = default tier.
             _ => RenderQuality {
@@ -106,6 +119,8 @@ impl RenderQuality {
                 spot_shadow_count: 2,
                 spot_shadow_size: 1024,
                 render_scale: 1.0,
+                taa_enabled: true,
+                taa_history_weight: 0.92,
             },
         }
     }
@@ -145,6 +160,11 @@ impl RenderQuality {
         } else {
             1.0
         };
+        self.taa_history_weight = if self.taa_history_weight.is_finite() {
+            self.taa_history_weight.clamp(0.0, 0.98)
+        } else {
+            0.92
+        };
         self
     }
 }
@@ -165,6 +185,11 @@ impl Default for RenderQuality {
 pub struct AdaptiveConfig {
     pub enabled: bool,
     pub target_ms: f32,
+    /// Dynamic resolution scaling (temporal.rs): while on,
+    /// a continuous controller owns render_scale against
+    /// target_ms (TAA absorbs the changes). Off = render
+    /// scale stays at the sender ceiling value.
+    pub drs_enabled: bool,
 }
 
 impl Default for AdaptiveConfig {
@@ -172,6 +197,7 @@ impl Default for AdaptiveConfig {
         AdaptiveConfig {
             enabled: true,
             target_ms: 33.3,
+            drs_enabled: true,
         }
     }
 }
@@ -296,6 +322,10 @@ pub struct SceneLights {
     /// Adaptive quality (adaptive.rs). Default enabled,
     /// 33.3 ms target; quality above is the ceiling.
     pub adaptive: AdaptiveConfig,
+    /// Stable scene/area id for per-scene DRS scale memory
+    /// (temporal.rs). Senders set it per level/district;
+    /// "default" is one implicit scene.
+    pub scene_id: String,
 }
 
 impl Default for SceneLights {
@@ -333,6 +363,7 @@ impl Default for SceneLights {
             planar_budget_ms: 33.3,
             volumetric_strength: 1.0,
             adaptive: AdaptiveConfig::default(),
+            scene_id: "default".to_string(),
         }
     }
 }

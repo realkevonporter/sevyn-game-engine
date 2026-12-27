@@ -1744,6 +1744,12 @@ export interface RenderQuality {
    * targets, composite upscales, HUD native). Tier presets
    * keep 1 — adaptive quality lowers it under load. */
   renderScale?: number;
+  /** Temporal anti-aliasing: jittered projection +
+   * velocity-reprojected history (on at every tier;
+   * false = explicit off for deterministic frames). */
+  taa?: boolean;
+  /** Steady-state TAA history weight 0..0.98. */
+  taaHistoryWeight?: number;
 }
 
 /** Adaptive quality (adaptive.rs mirror): the sent quality
@@ -1759,6 +1765,9 @@ export interface RenderQuality {
 export interface AdaptiveQuality {
   enabled?: boolean;
   targetMs?: number;
+  /** Dynamic resolution scaling: continuous render-scale
+   * controller against targetMs (needs TAA on). */
+  drs?: boolean;
 }
 
 /** Tier presets, identical to RenderQuality::for_tier. */
@@ -1768,17 +1777,20 @@ export function renderQualityForTier(tier: number): Required<RenderQuality> {
       tier: 0, ssaoScale: 0.25, motionBlurSamples: 8, planarScale: 0.5,
       volumetricSteps: 16, volumetricScale: 0.5, shadowMapSize: 1024,
       spotShadowCount: 1, spotShadowSize: 512, renderScale: 1,
+      taa: true, taaHistoryWeight: 0.88,
     };
   if (tier >= 2)
     return {
       tier: 2, ssaoScale: 1, motionBlurSamples: 16, planarScale: 1,
       volumetricSteps: 40, volumetricScale: 0.5, shadowMapSize: 2048,
       spotShadowCount: 4, spotShadowSize: 1024, renderScale: 1,
+      taa: true, taaHistoryWeight: 0.95,
     };
   return {
     tier: 1, ssaoScale: 0.5, motionBlurSamples: 12, planarScale: 0.5,
     volumetricSteps: 24, volumetricScale: 0.5, shadowMapSize: 2048,
     spotShadowCount: 2, spotShadowSize: 1024, renderScale: 1,
+    taa: true, taaHistoryWeight: 0.92,
   };
 }
 
@@ -1828,6 +1840,8 @@ export interface SceneLights {
   /** Adaptive quality ceiling walk (default enabled,
    * 33.3 ms target). See AdaptiveQuality. */
   adaptive?: AdaptiveQuality;
+  /** Stable scene/area id for per-scene DRS memory. */
+  sceneId?: string;
 }
 
 /** Runner daytime rig with the shadow cascade fitted around
