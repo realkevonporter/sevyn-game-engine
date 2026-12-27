@@ -18,20 +18,20 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "vehicle-actor.png".into());
     let payload = r#"{"w":960,"h":540,"quads":[],
-        "camera3d":{"eye":[14,7,18],"target":[0,1,-6],"fov":58},
+        "camera3d":{"eye":[11,5,13],"target":[0,1,-4],"fov":58},
         "world":{"v":1,"tier":2,"time":4.0,
-          "terrain":{"seed":7,"size":300,"amplitude":3,"center":[0,-40],"chunks":2},
+          "terrain":{"seed":7,"size":300,"amplitude":0,"center":[0,-40],"chunks":2},
           "sky":{"timeHours":17.8,"latitude":41.76,"dayOfYear":200,"driveLights":true},
           "actors":[
-            {"id":"player","seq":10,"kind":"vehicle","pos":[-4,0.4,-2],"heading":0.35,
+            {"id":"player","seq":10,"kind":"vehicle","pos":[-4,0,-2],"heading":0.35,
              "vel":[2,0,6],"color":[0.15,0.35,0.95],"steerAngle":0.25,"wheelSpin":1.2,
              "pitch":0.02,"roll":-0.03,"simSeconds":0},
-            {"id":"traffic-1","seq":10,"kind":"vehicle","pos":[4,0.4,-14],"heading":3.0,
+            {"id":"traffic-1","seq":10,"kind":"vehicle","pos":[4,0,-14],"heading":3.0,
              "vel":[-1,0,-8],"color":[0.9,0.25,0.2],"simSeconds":0},
-            {"id":"traffic-2","seq":10,"kind":"vehicle","pos":[1,0.4,4],"heading":-0.2,
+            {"id":"traffic-2","seq":10,"kind":"vehicle","pos":[1,0,4],"heading":-0.2,
              "color":[0.95,0.75,0.15],"throttle":1,"steer":0.4,"simSeconds":0.8},
-            {"kind":"character","pos":[-8,0.4,-8]},
-            {"kind":"ragdoll","pos":[8,0.4,-6],"blend":0.8,"impulse":[60,40,0],"simSeconds":0.6}],
+            {"kind":"character","pos":[-8,0,-8]},
+            {"kind":"ragdoll","pos":[8,0,-6],"blend":0.8,"impulse":[60,40,0],"simSeconds":0.6}],
           "streaming":{"cellSize":100}}}"#;
     let mut intern = HashMap::new();
     let frame = parse_frame(payload, &mut intern).expect("parse vehicle frame");
