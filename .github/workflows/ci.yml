@@ -23,6 +23,15 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install Mesa llvmpipe (software Vulkan/GL adapter)
+        # Without this the runner has no wgpu adapter at all
+        # and every render/daemon step honest-skips; with it
+        # sevyn-gamed + examples run on llvmpipe (software,
+        # labeled in STATUS/logs — not GF65).
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libegl1 libgles2 mesa-vulkan-drivers libvulkan1
+          ls /usr/share/vulkan/icd.d/ || true
       - name: Test the engine core
         run: cargo test
       - name: Test the wgpu backend + build sevyn-gamed
