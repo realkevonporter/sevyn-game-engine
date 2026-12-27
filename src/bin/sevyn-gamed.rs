@@ -172,6 +172,8 @@ struct Daemon {
     /// Cached static scenes by id (Underground slice): a city
     /// uploaded once, referenced per frame, replaced on stream.
     static_scenes: HashMap<String, Vec<sevyn_game_engine::protocol::MeshInstanceReq>>,
+    /// v0.16 world session: actor sync + streaming residency.
+    world_session: sevyn_game_engine::world::WorldSession,
 }
 
 /// Live direct-present state: Wayland toplevel + wgpu surface
@@ -270,7 +272,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.15.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.16.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -335,7 +337,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.15.0\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.16.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -866,11 +868,26 @@ impl Daemon {
             // object into daemon procedural models (kept alive
             // in world_build until after render).
             let world_build = frame.world.as_ref().map(|w| {
-                sevyn_game_engine::world::build_world(
+                sevyn_game_engine::world::build_world_session(
                     w,
                     frame.camera.map(|c| c.eye).unwrap_or([0.0, 0.0, 0.0]),
+                    Some(&mut self.world_session),
                 )
             });
+            // Cinematic camera blend (v0.16): seamless handoff.
+            if let (Some(build), Some(cam)) = (&world_build, frame.camera.as_mut()) {
+                if let Some((pose, weight)) = build.cinematic_camera {
+                    let gameplay = sevyn_game_engine::cinematic::CameraPose::new(
+                        sevyn_game_engine::math3::Vec3::new(cam.eye[0], cam.eye[1], cam.eye[2]),
+                        sevyn_game_engine::math3::Vec3::new(cam.target[0], cam.target[1], cam.target[2]),
+                        cam.fov_degrees,
+                    );
+                    let blended = sevyn_game_engine::cinematic::blend_cameras(gameplay, pose, weight);
+                    cam.eye = [blended.position.x, blended.position.y, blended.position.z];
+                    cam.target = [blended.look_at.x, blended.look_at.y, blended.look_at.z];
+                    cam.fov_degrees = blended.fov_deg;
+                }
+            }
             let world_fragment = world_build
                 .as_ref()
                 .map(|b| format!(",{}", b.stats.to_json()))
@@ -1423,6 +1440,7 @@ fn main() {
         net: None,
         net_events: Vec::new(),
         static_scenes: HashMap::new(),
+        world_session: sevyn_game_engine::world::WorldSession::new(),
         present: None,
         present_error: None,
     };

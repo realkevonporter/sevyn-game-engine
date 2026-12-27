@@ -3819,6 +3819,12 @@ export interface WorldCrowd {
   center?: [number, number];
 }
 export interface WorldActor {
+  /** Stable sync id (v0.16); absent = stateless actor. */
+  id?: string;
+  /** Monotonic per-actor sequence; stale updates rejected. */
+  seq?: number;
+  /** Velocity m/s for daemon dead-reckoning. */
+  vel?: [number, number, number];
   kind: "character" | "ragdoll" | "cloth";
   pos: [number, number, number];
   rotY?: number;
@@ -3837,6 +3843,11 @@ export interface WorldStreaming {
   virtualTexture?: boolean;
   gpuVirtual?: boolean;
   textureBudgetMb?: number;
+  /** Residency planning (v0.16). */
+  focus?: [number, number];
+  radius?: number;
+  budgetMb?: number;
+  cells?: WorldStreamCell[];
 }
 export interface WorldRequest {
   v?: 1;
@@ -3849,6 +3860,27 @@ export interface WorldRequest {
   crowd?: WorldCrowd;
   actors?: WorldActor[];
   streaming?: WorldStreaming;
+  cinematic?: WorldCinematic;
+}
+
+export interface WorldStreamCell {
+  id: number;
+  center: [number, number];
+  bytes: number;
+  tris?: number;
+}
+
+export interface WorldCinematic {
+  t: number;
+  prevT?: number;
+  duration: number;
+  blendIn?: number;
+  blendOut?: number;
+  camera?: Array<{ t: number; pos: [number,number,number]; lookAt?: [number,number,number]; fov?: number; roll?: number; easing?: string }>;
+  subtitles?: Array<{ start: number; end: number; speaker?: string; text: string }>;
+  events?: Array<{ t: number; name: string; actor?: string }>;
+  audio?: Array<{ t: number; clip: string; volume?: number; actor?: string }>;
+  anim?: Array<{ actor: string; clip: number; start: number; duration: number; blend?: number; rate?: number }>;
 }
 
 /** Tier tables mirroring the Rust knobs (terrain/water-sky/
@@ -4007,6 +4039,18 @@ export interface WorldReplyStats {
   actorsCloth?: number;
   streamingCells?: number;
   streamingDegraded?: boolean;
+  actorSyncAccepted?: number;
+  actorSyncStale?: number;
+  actorsTracked?: number;
+  residentCells?: number;
+  residentBytes?: number;
+  residencyEvicted?: number;
+  residencyRejected?: number;
+  cinematicWeight?: number;
+  cinematicEvents?: string[];
+  cinematicAudio?: string[];
+  cinematicSubtitle?: string | null;
+  cinematicAnim?: number;
   labels?: string[];
 }
 
@@ -4031,6 +4075,8 @@ export function worldLabel(reply: {
   const actors = (w.actorsCharacter ?? 0) + (w.actorsRagdoll ?? 0) + (w.actorsCloth ?? 0);
   if (actors) parts.push(`actors ${actors}`);
   const soft = reply.software ? ", software GL" : "";
+  if (w.residentCells) parts.push(`resident ${w.residentCells} cells`);
+  if (w.cinematicWeight) parts.push(`cinematic ${Math.round(w.cinematicWeight * 100)}%`);
   const degraded = w.streamingDegraded ? ", streaming degraded" : "";
   return `daemon world tier ${w.tier}: ${parts.join(" + ") || "empty"}${soft}${degraded}`;
 }

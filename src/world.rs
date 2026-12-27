@@ -28,7 +28,9 @@ use crate::light::{DirectionalLight, SceneLights};
 use crate::math3::{clamp, clamp01, Vec3};
 use crate::mesh::{AlphaMode, Bounds, DrawMesh, MeshVertex, Model, TextureImage};
 use crate::ragdoll::{Pose, Ragdoll};
-use crate::streaming_maturity::StreamingQuality;
+use crate::cinematic::{AnimClipSpan, AnimEvent, AudioCue, CameraKey, CameraPose, Easing, Sequence, Subtitle};
+use crate::streaming_maturity::{ResidencyManager, StreamingQuality};
+use std::collections::HashMap;
 use crate::terrain::{
     build_chunk_mesh, default_splat_rules, splat_weights, Heightmap, TerrainCounters,
     TerrainQuality,
@@ -45,6 +47,10 @@ use crate::water_sky::{
 };
 
 pub const WORLD_PROTOCOL_VERSION: u32 = 1;
+/// v0.16 additions ride the same v1 envelope: actor state
+/// sync, streaming residency, cinematic tracks.
+pub const MAX_STREAM_CELLS: usize = 256;
+pub const MAX_TRACKED_ACTORS: usize = 128;
 pub const MAX_ACTORS: usize = 32;
 pub const MAX_VEGETATION_MERGED: usize = 4000;
 pub const MAX_TERRAIN_CHUNKS_PER_SIDE: usize = 4;
@@ -102,6 +108,12 @@ pub enum ActorKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorReq {
+    /// Stable sync id; absent = stateless v0.15 actor.
+    pub id: Option<String>,
+    /// Monotonic per-actor sequence; stale updates rejected.
+    pub seq: u64,
+    /// Velocity m/s for dead-reckoning between syncs.
+    pub vel: [f32; 3],
     pub kind: ActorKind,
     pub pos: [f32; 3],
     pub rot_y: f32,
@@ -117,6 +129,14 @@ pub struct ActorReq {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StreamCellReq {
+    pub id: u64,
+    pub center: [f32; 2],
+    pub bytes: usize,
+    pub tris: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct StreamingReq {
     pub cell_size_m: f32,
     pub hlod: bool,
@@ -124,9 +144,22 @@ pub struct StreamingReq {
     pub virtual_texture: bool,
     pub gpu_virtual: bool,
     pub texture_budget_mb: Option<f32>,
+    /// Residency planning (v0.16): focus point, load radius,
+    /// byte budget, declared cells. Empty cells = v0.15 knobs.
+    pub focus: [f32; 2],
+    pub radius_m: f32,
+    pub budget_mb: Option<f32>,
+    pub cells: Vec<StreamCellReq>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+pub struct CinematicReq {
+    pub t: f32,
+    pub prev_t: f32,
+    pub sequence: Sequence,
+}
+
+#[derive(Clone, Debug)]
 pub struct WorldRequest {
     pub tier: u8,
     pub time_s: f32,
@@ -137,6 +170,7 @@ pub struct WorldRequest {
     pub crowd: Option<CrowdReq>,
     pub actors: Vec<ActorReq>,
     pub streaming: Option<StreamingReq>,
+    pub cinematic: Option<CinematicReq>,
 }
 
 fn f32_of(v: Option<&Json>, default: f32) -> f32 {
@@ -179,6 +213,7 @@ pub fn parse_world(root: &Json) -> Result<Option<WorldRequest>, String> {
         crowd: None,
         actors: Vec::new(),
         streaming: None,
+        cinematic: None,
     };
     if let Some(t) = w.get("terrain") {
         req.terrain = Some(TerrainReq {
@@ -239,6 +274,9 @@ pub fn parse_world(root: &Json) -> Result<Option<WorldRequest>, String> {
                 .and_then(|p| p.as_f32s::<3>())
                 .ok_or_else(|| format!("world.actors[{i}].pos must be [x,y,z]"))?;
             req.actors.push(ActorReq {
+                id: a.get("id").and_then(|v| v.as_str()).map(|v| v.chars().take(64).collect()),
+                seq: usize_of(a.get("seq"), 0) as u64,
+                vel: a.get("vel").and_then(|c| c.as_f32s::<3>()).unwrap_or([0.0; 3]),
                 kind,
                 pos,
                 rot_y: f32_of(a.get("rotY"), 0.0),
@@ -272,9 +310,248 @@ pub fn parse_world(root: &Json) -> Result<Option<WorldRequest>, String> {
                 .get("textureBudgetMb")
                 .and_then(|v| v.as_f64())
                 .map(|n| (n as f32).clamp(16.0, 8192.0)),
+            focus: center_of(s.get("focus")),
+            radius_m: f32_of(s.get("radius"), 400.0).clamp(10.0, 8000.0),
+            budget_mb: s.get("budgetMb").and_then(|v| v.as_f64())
+                .map(|n| (n as f32).clamp(1.0, 8192.0)),
+            cells: parse_stream_cells(s)?,
         });
     }
+    if let Some(c) = w.get("cinematic") {
+        req.cinematic = Some(parse_cinematic(c)?);
+    }
     Ok(Some(req))
+}
+
+fn parse_stream_cells(s: &Json) -> Result<Vec<StreamCellReq>, String> {
+    let Some(cells) = s.get("cells") else { return Ok(Vec::new()) };
+    let arr = cells.as_arr().ok_or("world.streaming.cells must be an array")?;
+    if arr.len() > MAX_STREAM_CELLS {
+        return Err(format!("too many stream cells ({})", arr.len()));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, c) in arr.iter().enumerate() {
+        let id = c.get("id").and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("world.streaming.cells[{i}].id required"))?;
+        out.push(StreamCellReq {
+            id: id.max(0.0) as u64,
+            center: center_of(c.get("center")),
+            bytes: usize_of(c.get("bytes"), 1_048_576).clamp(1, 512 * 1024 * 1024),
+            tris: usize_of(c.get("tris"), 0),
+        });
+    }
+    Ok(out)
+}
+
+fn str_of(v: Option<&Json>, default: &str) -> String {
+    v.and_then(|j| j.as_str()).unwrap_or(default).chars().take(256).collect()
+}
+
+/// Cinematic tracks over the protocol (v0.16): camera keys,
+/// subtitles, events, audio cues, anim spans -> real Sequence.
+fn parse_cinematic(c: &Json) -> Result<CinematicReq, String> {
+    let duration = f32_of(c.get("duration"), 10.0).clamp(0.1, 3600.0);
+    let mut seq = Sequence {
+        duration,
+        blend_in: f32_of(c.get("blendIn"), 0.5).clamp(0.0, 10.0),
+        blend_out: f32_of(c.get("blendOut"), 0.5).clamp(0.0, 10.0),
+        ..Default::default()
+    };
+    if let Some(keys) = c.get("camera") {
+        let arr = keys.as_arr().ok_or("world.cinematic.camera must be an array")?;
+        if arr.len() > 128 { return Err("too many camera keys".into()); }
+        for (i, k) in arr.iter().enumerate() {
+            let pos = k.get("pos").and_then(|v| v.as_f32s::<3>())
+                .ok_or_else(|| format!("cinematic.camera[{i}].pos required"))?;
+            let look = k.get("lookAt").and_then(|v| v.as_f32s::<3>()).unwrap_or([0.0; 3]);
+            seq.camera.push(CameraKey {
+                time: f32_of(k.get("t"), 0.0).clamp(0.0, duration),
+                position: Vec3::new(pos[0], pos[1], pos[2]),
+                look_at: Vec3::new(look[0], look[1], look[2]),
+                fov_deg: f32_of(k.get("fov"), 55.0).clamp(10.0, 140.0),
+                roll_deg: f32_of(k.get("roll"), 0.0).clamp(-90.0, 90.0),
+                easing: match k.get("easing").and_then(|v| v.as_str()) {
+                    Some("linear") => Easing::Linear,
+                    Some("easeIn") => Easing::EaseIn,
+                    Some("easeOut") => Easing::EaseOut,
+                    Some("easeInOut") => Easing::EaseInOut,
+                    _ => Easing::Smooth,
+                },
+            });
+        }
+    }
+    if let Some(subs) = c.get("subtitles") {
+        let arr = subs.as_arr().ok_or("world.cinematic.subtitles must be an array")?;
+        if arr.len() > 256 { return Err("too many subtitles".into()); }
+        for sub in arr {
+            seq.subtitles.push(Subtitle {
+                start: f32_of(sub.get("start"), 0.0).clamp(0.0, duration),
+                end: f32_of(sub.get("end"), duration).clamp(0.0, duration),
+                speaker: str_of(sub.get("speaker"), ""),
+                text: str_of(sub.get("text"), ""),
+            });
+        }
+    }
+    if let Some(events) = c.get("events") {
+        let arr = events.as_arr().ok_or("world.cinematic.events must be an array")?;
+        if arr.len() > 256 { return Err("too many cinematic events".into()); }
+        for e in arr {
+            seq.events.push(AnimEvent {
+                time: f32_of(e.get("t"), 0.0).clamp(0.0, duration),
+                name: str_of(e.get("name"), ""),
+                actor: str_of(e.get("actor"), ""),
+            });
+        }
+    }
+    if let Some(cues) = c.get("audio") {
+        let arr = cues.as_arr().ok_or("world.cinematic.audio must be an array")?;
+        if arr.len() > 256 { return Err("too many audio cues".into()); }
+        for a in arr {
+            seq.audio.push(AudioCue {
+                time: f32_of(a.get("t"), 0.0).clamp(0.0, duration),
+                clip: str_of(a.get("clip"), ""),
+                volume: clamp01(f32_of(a.get("volume"), 1.0)),
+                actor: str_of(a.get("actor"), ""),
+            });
+        }
+    }
+    if let Some(spans) = c.get("anim") {
+        let arr = spans.as_arr().ok_or("world.cinematic.anim must be an array")?;
+        if arr.len() > 128 { return Err("too many anim spans".into()); }
+        for a in arr {
+            let mut span = AnimClipSpan::new(
+                &str_of(a.get("actor"), ""),
+                usize_of(a.get("clip"), 0),
+                f32_of(a.get("start"), 0.0).clamp(0.0, duration),
+                f32_of(a.get("duration"), 1.0).clamp(0.01, duration),
+                f32_of(a.get("blend"), 0.25).clamp(0.0, 5.0),
+            );
+            span.rate = f32_of(a.get("rate"), 1.0).clamp(0.05, 8.0);
+            seq.anim_spans.push(span);
+        }
+    }
+    seq.sort_tracks();
+    Ok(CinematicReq {
+        t: f32_of(c.get("t"), 0.0).clamp(0.0, duration),
+        prev_t: f32_of(c.get("prevT"), -1.0).clamp(-1.0, duration),
+        sequence: seq,
+    })
+}
+
+// ------------------------------------------------------------- session
+
+#[derive(Clone, Debug)]
+struct TrackedActor { seq: u64, pos: [f32; 3], vel: [f32; 3], time_s: f32 }
+
+/// Daemon session state (v0.16): actor state sync with
+/// sequence rejection + dead-reckoning, and streaming
+/// residency planned through the real ResidencyManager.
+/// One per daemon; survives across RENDER frames, dies with
+/// the daemon (clients re-sync, seq restarts are accepted
+/// only for unknown ids — honest, documented).
+#[derive(Default)]
+pub struct WorldSession {
+    actors: HashMap<String, TrackedActor>,
+    residency: Option<ResidencyManager>,
+    residency_budget: usize,
+    known_cells: std::collections::HashSet<u64>,
+    pub frames: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionStats {
+    pub actor_sync_accepted: usize,
+    pub actor_sync_stale: usize,
+    pub actors_tracked: usize,
+    pub resident_cells: usize,
+    pub resident_bytes: usize,
+    pub residency_evicted: usize,
+    pub residency_rejected: usize,
+    pub residency_degraded: bool,
+}
+
+impl WorldSession {
+    pub fn new() -> Self { Self::default() }
+
+    /// Apply actor sync + residency for one frame. Returns
+    /// stats and dead-reckoned positions keyed by actor index
+    /// (only for tracked actors whose update was stale or
+    /// whose pos should extrapolate to `time_s`).
+    pub fn apply(&mut self, req: &WorldRequest) -> (SessionStats, HashMap<usize, [f32; 3]>) {
+        self.frames += 1;
+        let mut stats = SessionStats::default();
+        let mut corrected = HashMap::new();
+        for (i, actor) in req.actors.iter().enumerate() {
+            let Some(id) = &actor.id else { continue };
+            match self.actors.get(id) {
+                Some(prev) if actor.seq <= prev.seq && prev.seq != 0 => {
+                    stats.actor_sync_stale += 1;
+                    let dt = (req.time_s - prev.time_s).clamp(0.0, 2.0);
+                    corrected.insert(i, [
+                        prev.pos[0] + prev.vel[0] * dt,
+                        prev.pos[1] + prev.vel[1] * dt,
+                        prev.pos[2] + prev.vel[2] * dt,
+                    ]);
+                }
+                _ => {
+                    if self.actors.len() >= MAX_TRACKED_ACTORS && !self.actors.contains_key(id) {
+                        stats.actor_sync_stale += 1;
+                        continue;
+                    }
+                    stats.actor_sync_accepted += 1;
+                    self.actors.insert(id.clone(), TrackedActor {
+                        seq: actor.seq, pos: actor.pos, vel: actor.vel, time_s: req.time_s,
+                    });
+                }
+            }
+        }
+        stats.actors_tracked = self.actors.len();
+
+        if let Some(s) = &req.streaming {
+            if !s.cells.is_empty() {
+                let budget = s.budget_mb
+                    .map(|mb| (mb * 1024.0 * 1024.0) as usize)
+                    .unwrap_or_else(|| StreamingQuality::for_tier(req.tier).texture_budget_bytes);
+                if self.residency.is_none() || self.residency_budget != budget {
+                    self.residency = Some(ResidencyManager::new(budget));
+                    self.residency_budget = budget;
+                }
+                let mgr = self.residency.as_mut().unwrap();
+                let evictions_before = mgr.evictions;
+                let rejections_before = mgr.rejections;
+                // Nearest-first within radius; coverage from
+                // distance falloff so eviction keeps near cells.
+                let mut wanted: Vec<(&StreamCellReq, f32)> = s.cells.iter()
+                    .map(|c| {
+                        let dx = c.center[0] - s.focus[0];
+                        let dz = c.center[1] - s.focus[1];
+                        (c, (dx * dx + dz * dz).sqrt())
+                    })
+                    .filter(|(_, d)| *d <= s.radius_m)
+                    .collect();
+                wanted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let wanted_ids: std::collections::HashSet<u64> =
+                    wanted.iter().map(|(c, _)| c.id).collect();
+                // Release resident cells that left the radius.
+                for c in &s.cells { self.known_cells.insert(c.id); }
+                let resident: Vec<u64> = self.known_cells.iter().copied()
+                    .filter(|id| mgr.is_resident(*id) && !wanted_ids.contains(id)).collect();
+                for id in resident { mgr.release(id); }
+                for (cell, dist) in &wanted {
+                    let coverage = clamp01(1.0 - dist / s.radius_m.max(1.0));
+                    if mgr.request_with_coverage(cell.id, cell.bytes, *dist < s.radius_m * 0.25, coverage).is_err() {
+                        stats.residency_degraded = true;
+                    }
+                }
+                stats.resident_cells = mgr.page_count();
+                stats.resident_bytes = mgr.resident_bytes();
+                stats.residency_evicted = (mgr.evictions - evictions_before) as usize;
+                stats.residency_rejected = (mgr.rejections - rejections_before) as usize;
+                if stats.residency_rejected > 0 { stats.residency_degraded = true; }
+            }
+        }
+        (stats, corrected)
+    }
 }
 
 // ------------------------------------------------------------- stats
@@ -299,6 +576,18 @@ pub struct WorldStats {
     pub actor_sim_steps: usize,
     pub streaming_cells: usize,
     pub streaming_degraded: bool,
+    pub actor_sync_accepted: usize,
+    pub actor_sync_stale: usize,
+    pub actors_tracked: usize,
+    pub resident_cells: usize,
+    pub resident_bytes: usize,
+    pub residency_evicted: usize,
+    pub residency_rejected: usize,
+    pub cinematic_weight: f32,
+    pub cinematic_events: Vec<String>,
+    pub cinematic_audio: Vec<String>,
+    pub cinematic_subtitle: Option<String>,
+    pub cinematic_anim: usize,
     pub labels: Vec<&'static str>,
 }
 
@@ -311,6 +600,11 @@ impl WorldStats {
             .iter()
             .map(|l| l.to_string())
             .collect();
+        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+        let events: Vec<String> = self.cinematic_events.iter().map(|e| format!("\"{}\"", esc(e))).collect();
+        let audio: Vec<String> = self.cinematic_audio.iter().map(|e| format!("\"{}\"", esc(e))).collect();
+        let subtitle = self.cinematic_subtitle.as_ref()
+            .map(|t| format!("\"{}\"", esc(t))).unwrap_or_else(|| "null".into());
         format!(
             "\"world\":{{\"v\":{},\"tier\":{},\"terrainChunks\":{},\"terrainTris\":{},\
              \"terrainLodLevels\":[{}],\"waterVerts\":{},\"waterWaves\":{},\
@@ -318,7 +612,12 @@ impl WorldStats {
              \"crowdPedestrians\":{},\"crowdVehicles\":{},\"crowdPedCap\":{},\
              \"crowdVehicleCap\":{},\"actorsCharacter\":{},\"actorsRagdoll\":{},\
              \"actorsCloth\":{},\"actorSimSteps\":{},\"streamingCells\":{},\
-             \"streamingDegraded\":{},\"labels\":[{}]}}",
+             \"streamingDegraded\":{},\"actorSyncAccepted\":{},\"actorSyncStale\":{},\
+             \"actorsTracked\":{},\"residentCells\":{},\"residentBytes\":{},\
+             \"residencyEvicted\":{},\"residencyRejected\":{},\
+             \"cinematicWeight\":{:.3},\"cinematicEvents\":[{}],\
+             \"cinematicAudio\":[{}],\"cinematicSubtitle\":{},\
+             \"cinematicAnim\":{},\"labels\":[{}]}}",
             WORLD_PROTOCOL_VERSION,
             self.tier,
             self.terrain_chunks,
@@ -338,6 +637,18 @@ impl WorldStats {
             self.actor_sim_steps,
             self.streaming_cells,
             self.streaming_degraded,
+            self.actor_sync_accepted,
+            self.actor_sync_stale,
+            self.actors_tracked,
+            self.resident_cells,
+            self.resident_bytes,
+            self.residency_evicted,
+            self.residency_rejected,
+            self.cinematic_weight,
+            events.join(","),
+            audio.join(","),
+            subtitle,
+            self.cinematic_anim,
             labels.join(","),
         )
     }
@@ -358,6 +669,9 @@ pub struct WorldBuild {
     /// Sky-driven lights, applied by the daemon only when the
     /// sender sent no explicit `lights` object.
     pub sky_lights: Option<SceneLights>,
+    /// Cinematic camera pose + weight; daemon blends with
+    /// gameplay camera via cinematic::blend_cameras.
+    pub cinematic_camera: Option<(CameraPose, f32)>,
 }
 
 // ------------------------------------------------------------- mesh helpers
@@ -568,6 +882,14 @@ fn splat_texture(hm: &Heightmap, edge: u32) -> TextureImage {
 // ------------------------------------------------------------- build
 
 pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
+    build_world_session(req, camera_eye, None)
+}
+
+pub fn build_world_session(
+    req: &WorldRequest,
+    camera_eye: [f32; 3],
+    session: Option<&mut WorldSession>,
+) -> WorldBuild {
     let tier = req.tier.min(2);
     let mut stats = WorldStats {
         tier,
@@ -575,6 +897,42 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
     };
     let mut draws: Vec<WorldDraw> = Vec::new();
     let mut sky_lights = None;
+    let mut cinematic_camera = None;
+    // v0.16 session: actor sync + streaming residency.
+    let mut corrected_pos: HashMap<usize, [f32; 3]> = HashMap::new();
+    if let Some(session) = session {
+        let (ss, corrected) = session.apply(req);
+        corrected_pos = corrected;
+        stats.actor_sync_accepted = ss.actor_sync_accepted;
+        stats.actor_sync_stale = ss.actor_sync_stale;
+        stats.actors_tracked = ss.actors_tracked;
+        stats.resident_cells = ss.resident_cells;
+        stats.resident_bytes = ss.resident_bytes;
+        stats.residency_evicted = ss.residency_evicted;
+        stats.residency_rejected = ss.residency_rejected;
+        if ss.residency_degraded { stats.streaming_degraded = true; }
+        if ss.actors_tracked > 0 { stats.labels.push("actors:state-sync"); }
+        if ss.resident_cells > 0 { stats.labels.push("streaming:residency-planned"); }
+    }
+    // v0.16 cinematic tracks: evaluate real Sequence.
+    if let Some(c) = &req.cinematic {
+        let frame = c.sequence.evaluate(c.t);
+        stats.cinematic_weight = frame.cinematic_weight;
+        stats.cinematic_subtitle = frame.subtitle.map(|sub| {
+            if sub.speaker.is_empty() { sub.text } else { format!("{}: {}", sub.speaker, sub.text) }
+        });
+        stats.cinematic_anim = frame.anim.len();
+        if c.prev_t >= 0.0 {
+            stats.cinematic_events = c.sequence.events_between(c.prev_t, c.t)
+                .iter().map(|e| e.name.clone()).collect();
+            stats.cinematic_audio = c.sequence.audio_between(c.prev_t, c.t)
+                .iter().map(|a| a.clip.clone()).collect();
+        }
+        if let Some(pose) = frame.camera {
+            cinematic_camera = Some((pose, frame.cinematic_weight));
+        }
+        stats.labels.push("cinematic:sequence-evaluated");
+    }
     let eye = Vec3::new(camera_eye[0], camera_eye[1], camera_eye[2]);
 
     // Streaming/virtualized knobs: parsed + budget-checked;
@@ -596,7 +954,7 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
         let estimated = (streaming_q.hlod_atlas_cap_px as usize).pow(2) * 4
             + vt.atlas_bytes(4) as usize
             + vg.residency_budget_bytes as usize;
-        stats.streaming_degraded = estimated > budget + vg.residency_budget_bytes as usize;
+        stats.streaming_degraded |= estimated > budget + vg.residency_budget_bytes as usize;
         if s.gpu_virtual {
             stats.labels.push("gpu-virtual:knobs-parsed");
         }
@@ -993,8 +1351,9 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
     }
 
     // Actors: character / ragdoll / cloth (stateless re-sim).
-    for actor in &req.actors {
-        let pos = Vec3::new(actor.pos[0], actor.pos[1], actor.pos[2]);
+    for (actor_idx, actor) in req.actors.iter().enumerate() {
+        let base = corrected_pos.get(&actor_idx).copied().unwrap_or(actor.pos);
+        let pos = Vec3::new(base[0], base[1], base[2]);
         let color = [actor.color[0], actor.color[1], actor.color[2], 1.0];
         match actor.kind {
             ActorKind::Character => {
@@ -1019,7 +1378,7 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
                             head.finish("world-character-head", [0.85, 0.65, 0.5, 1.0], 0.8),
                         ],
                     ),
-                    sort_z: actor.pos[2],
+                    sort_z: base[2],
                     cast_shadow: true,
                 });
             }
@@ -1028,7 +1387,7 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
                 let pelvis = pos + Vec3::new(0.0, 0.95, 0.0);
                 let mut ragdoll = Ragdoll::humanoid(pelvis);
                 ragdoll.set_tier(tier);
-                ragdoll.colliders = vec![crate::ragdoll::RagdollCollider::ground(actor.pos[1])];
+                ragdoll.colliders = vec![crate::ragdoll::RagdollCollider::ground(base[1])];
                 for cap in &mut ragdoll.weight_caps {
                     *cap = actor.blend;
                 }
@@ -1061,7 +1420,7 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
                         "world-ragdoll",
                         vec![body.finish("world-ragdoll-body", color, 0.75)],
                     ),
-                    sort_z: actor.pos[2],
+                    sort_z: base[2],
                     cast_shadow: true,
                 });
             }
@@ -1131,7 +1490,7 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
                 stats.labels.push("cloth:stateless-resim");
                 draws.push(WorldDraw {
                     model: model("world-cloth", vec![mesh]),
-                    sort_z: actor.pos[2],
+                    sort_z: base[2],
                     cast_shadow: true,
                 });
             }
@@ -1144,6 +1503,7 @@ pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
         draws,
         stats,
         sky_lights,
+        cinematic_camera,
     }
 }
 
@@ -1282,5 +1642,82 @@ mod tests {
             (centroid_x(&pushed) - centroid_x(&still)).abs() > 0.05,
             "impulse/wind must move the simulated meshes"
         );
+    }
+    #[test]
+    fn actor_state_sync_rejects_stale_and_dead_reckons() {
+        let mut session = WorldSession::new();
+        let f1 = parse(r#"{"world":{"tier":1,"time":10,"actors":[
+            {"id":"hero","seq":5,"kind":"character","pos":[0,0,0],"vel":[2,0,0]}]}}"#);
+        let b1 = build_world_session(&f1, [0.0,5.0,20.0], Some(&mut session));
+        assert_eq!(b1.stats.actor_sync_accepted, 1);
+        assert_eq!(b1.stats.actors_tracked, 1);
+        // Stale seq at t=11: rejected, pos dead-reckoned +2m.
+        let f2 = parse(r#"{"world":{"tier":1,"time":11,"actors":[
+            {"id":"hero","seq":3,"kind":"character","pos":[99,0,0],"vel":[0,0,0]}]}}"#);
+        let b2 = build_world_session(&f2, [0.0,5.0,20.0], Some(&mut session));
+        assert_eq!(b2.stats.actor_sync_stale, 1);
+        assert_eq!(b2.stats.actor_sync_accepted, 0);
+        let xs: Vec<f32> = b2.draws.iter().flat_map(|d| d.model.meshes.iter()
+            .flat_map(|m| m.vertices.iter().map(|v| v.pos[0]))).collect();
+        assert!(xs.iter().all(|x| *x < 10.0), "stale pos must not teleport: {xs:?}");
+        assert!(xs.iter().any(|x| *x > 1.0), "dead reckoning must advance");
+        // Fresh seq accepted again.
+        let f3 = parse(r#"{"world":{"tier":1,"time":12,"actors":[
+            {"id":"hero","seq":6,"kind":"character","pos":[4,0,0],"vel":[2,0,0]}]}}"#);
+        let b3 = build_world_session(&f3, [0.0,5.0,20.0], Some(&mut session));
+        assert_eq!(b3.stats.actor_sync_accepted, 1);
+        assert!(b3.stats.to_json().contains("\"actorSyncAccepted\":1"));
+    }
+
+    #[test]
+    fn streaming_residency_plans_evicts_and_degrades() {
+        let mut session = WorldSession::new();
+        // Budget 3MB, four 1MB cells in radius: nearest 3 resident.
+        let req = parse(r#"{"world":{"tier":1,"streaming":{"focus":[0,0],"radius":500,"budgetMb":3,
+            "cells":[{"id":1,"center":[0,0],"bytes":1048576,"tris":100},
+                     {"id":2,"center":[100,0],"bytes":1048576,"tris":100},
+                     {"id":3,"center":[200,0],"bytes":1048576,"tris":100},
+                     {"id":4,"center":[300,0],"bytes":1048576,"tris":100},
+                     {"id":5,"center":[5000,0],"bytes":1048576,"tris":100}]}}}"#);
+        let b = build_world_session(&req, [0.0,5.0,20.0], Some(&mut session));
+        assert_eq!(b.stats.resident_cells, 3);
+        assert!(b.stats.resident_bytes <= 3 * 1024 * 1024);
+        assert!(b.stats.labels.contains(&"streaming:residency-planned"));
+        // Move focus far away: old cells released, cell 5 loads.
+        let req2 = parse(r#"{"world":{"tier":1,"streaming":{"focus":[5000,0],"radius":500,"budgetMb":3,
+            "cells":[{"id":1,"center":[0,0],"bytes":1048576},
+                     {"id":5,"center":[5000,0],"bytes":1048576}]}}}"#);
+        let b2 = build_world_session(&req2, [0.0,5.0,20.0], Some(&mut session));
+        assert_eq!(b2.stats.resident_cells, 1);
+        // Oversize cell rejected + degraded, never panic.
+        let req3 = parse(r#"{"world":{"tier":1,"streaming":{"focus":[0,0],"radius":500,"budgetMb":1,
+            "cells":[{"id":9,"center":[0,0],"bytes":104857600}]}}}"#);
+        let b3 = build_world_session(&req3, [0.0,5.0,20.0], Some(&mut session));
+        assert!(b3.stats.residency_rejected >= 1);
+        assert!(b3.stats.streaming_degraded);
+    }
+
+    #[test]
+    fn cinematic_tracks_evaluate_over_protocol() {
+        let req = parse(r#"{"world":{"tier":1,"cinematic":{"t":5,"prevT":4,"duration":10,
+            "blendIn":1,"blendOut":1,
+            "camera":[{"t":0,"pos":[0,2,10],"lookAt":[0,1,0],"fov":50},
+                      {"t":10,"pos":[10,4,10],"lookAt":[0,1,0],"fov":70}],
+            "subtitles":[{"start":4,"end":6,"speaker":"Hero","text":"We go."}],
+            "events":[{"t":4.5,"name":"door-open","actor":"hero"}],
+            "audio":[{"t":4.8,"clip":"sting","volume":0.8}],
+            "anim":[{"actor":"hero","clip":2,"start":4,"duration":3,"blend":0.25}]}}}"#);
+        let b = build_world(&req, [0.0,5.0,20.0]);
+        assert!(b.stats.cinematic_weight > 0.9);
+        assert_eq!(b.stats.cinematic_subtitle.as_deref(), Some("Hero: We go."));
+        assert_eq!(b.stats.cinematic_events, vec!["door-open".to_string()]);
+        assert_eq!(b.stats.cinematic_audio, vec!["sting".to_string()]);
+        assert_eq!(b.stats.cinematic_anim, 1);
+        let (pose, w) = b.cinematic_camera.expect("cinematic camera");
+        assert!(w > 0.9 && pose.position.x > 3.0 && pose.position.x < 7.0);
+        assert!(b.stats.to_json().contains("door-open"));
+        // Bad cinematic shape errors, never panics.
+        let root = crate::json::parse(r#"{"world":{"cinematic":{"camera":[{"t":0}]}}}"#).unwrap();
+        assert!(parse_world(&root).is_err());
     }
 }
