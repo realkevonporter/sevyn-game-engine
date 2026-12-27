@@ -43,6 +43,11 @@
 //! {"ok":false,"code":"probing",...} (the host client times out
 //! at 1s); apps re-probe until it resolves to ok or a final
 //! {"ok":false,"code":"no-adapter","error":<both reasons>}.
+//! v0.15.0 world protocol: RENDER payload may add "world"
+//! (terrain/water/sky/vegetation/crowd/actors + streaming
+//! knobs, world.rs) — expanded into daemon procedural meshes;
+//! reply gains "world" stats, STATUS gains worldProtocol:1.
+//! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
 
@@ -265,7 +270,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.15.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -330,7 +335,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.15.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -857,6 +862,19 @@ impl Daemon {
                     }
                 }
             }
+            // v0.15.0 world protocol: expand the optional world
+            // object into daemon procedural models (kept alive
+            // in world_build until after render).
+            let world_build = frame.world.as_ref().map(|w| {
+                sevyn_game_engine::world::build_world(
+                    w,
+                    frame.camera.map(|c| c.eye).unwrap_or([0.0, 0.0, 0.0]),
+                )
+            });
+            let world_fragment = world_build
+                .as_ref()
+                .map(|b| format!(",{}", b.stats.to_json()))
+                .unwrap_or_default();
             // Load/cache glTF models first (mutable cache), then
             // borrow the renderer. Model stats ride the reply so
             // the editor inspector shows real numbers.
@@ -962,7 +980,7 @@ impl Daemon {
                     posed_models.push(None);
                 }
             }
-            let draws: Vec<MeshDraw> = frame
+            let mut draws: Vec<MeshDraw> = frame
                 .meshes
                 .iter()
                 .zip(loaded.iter())
@@ -983,10 +1001,7 @@ impl Daemon {
                     cast_shadow: req.cast_shadow,
                     paint: req.paint.unwrap_or([1.0, 1.0, 1.0]),
                     neon: req.neon.unwrap_or([0.0, 0.0, 0.0]),
-                    skin_palettes: posed
-                        .as_ref()
-                        .map(|(_, p)| p.clone())
-                        .unwrap_or_default(),
+                    skin_palettes: posed.as_ref().map(|(_, p)| p.clone()).unwrap_or_default(),
                     // Velocity buffer: previous instance
                     // transform when the sender supplied prevPos
                     // (rotations default to current, scale is
@@ -1002,7 +1017,28 @@ impl Daemon {
                     }),
                 })
                 .collect();
-            let mut lights = frame.lights.clone().unwrap_or_default();
+            if let Some(build) = &world_build {
+                for wd in &build.draws {
+                    draws.push(MeshDraw {
+                        model: &wd.model,
+                        cache_key: 0,
+                        transform: mat_instance([0.0, 0.0, 0.0], 0.0, 0.0, 1.0),
+                        wireframe: false,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        sort_z: wd.sort_z,
+                        cast_shadow: wd.cast_shadow,
+                        paint: [1.0, 1.0, 1.0],
+                        neon: [0.0, 0.0, 0.0],
+                        skin_palettes: Vec::new(),
+                        prev_transform: None,
+                    });
+                }
+            }
+            let mut lights = frame
+                .lights
+                .clone()
+                .or_else(|| world_build.as_ref().and_then(|b| b.sky_lights.clone()))
+                .unwrap_or_default();
             if lights.frame_index == 0 {
                 // Temporal jitter phase for volumetrics/SSAO
                 // when the sender does not count frames.
@@ -1019,13 +1055,14 @@ impl Daemon {
                         self.frames += 1;
                         let renderer = self.renderer_or_err().unwrap();
                         return format!(
-                            "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]}}",
+                            "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]{}}}",
                             frame_no,
                             json_escape(&renderer.info.backend),
                             json_escape(&renderer.info.name),
                             json_escape(&renderer.info.device_type),
                             renderer.info.software,
-                            model_stats.join(",")
+                            model_stats.join(","),
+                            world_fragment
                         );
                     }
                     Err(e) => {
@@ -1054,13 +1091,14 @@ impl Daemon {
             let frame_no = seg.frame_no;
             let renderer = self.renderer_or_err().unwrap();
             return format!(
-                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]}}",
+                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]{}}}",
                 frame_no,
                 json_escape(&renderer.info.backend),
                 json_escape(&renderer.info.name),
                 json_escape(&renderer.info.device_type),
                 renderer.info.software,
-                model_stats.join(",")
+                model_stats.join(","),
+                world_fragment
             );
         }
         "{\"ok\":false,\"error\":\"unknown verb\"}".into()
