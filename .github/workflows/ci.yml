@@ -53,9 +53,16 @@ jobs:
           env = dict(os.environ, SEVYN_GAME_SOCK=sock)
           proc = subprocess.Popen(["./target/release/sevyn-gamed"], env=env)
           def ask(line):
-              c = socket.socket(socket.AF_UNIX); c.settimeout(2)
+              # RENDER on llvmpipe first frame takes >2s and
+              # replies exceed 8k: read to newline, 60s cap.
+              c = socket.socket(socket.AF_UNIX); c.settimeout(60)
               c.connect(sock); c.sendall((line + "\n").encode())
-              data = c.recv(8192).decode(); c.close(); return json.loads(data)
+              data = b""
+              while not data.endswith(b"\n"):
+                  chunk = c.recv(65536)
+                  if not chunk: break
+                  data += chunk
+              c.close(); return json.loads(data)
           try:
               for _ in range(100):
                   if os.path.exists(sock): break
