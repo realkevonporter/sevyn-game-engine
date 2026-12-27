@@ -1,0 +1,1286 @@
+//! Daemon-rendered world systems (v0.15.0, track 3): the
+//! `"world"` object in a sevyn-gamed RENDER payload.
+//!
+//! Until now the v0.13/v0.14 systems (terrain, water/sky,
+//! vegetation, character/ragdoll/cloth, crowd/traffic,
+//! streaming/virtualized) were Rust-core only; Underground/Hero
+//! consumed them as TS knob mirrors and the daemon rendered
+//! none of it. This module is the bridge: `parse_world` turns
+//! the wire object into a clamped `WorldRequest`, and
+//! `build_world` expands it into procedural `Model`s from the
+//! real modules, drawn through the existing wgpu PBR path
+//! (depth, shadows, fog, TAA all apply).
+//!
+//! Honest labels (also returned in stats): vegetation/crowd are
+//! CPU-merged meshes, not GPU instancing; water is a
+//! CPU-displaced Gerstner grid, not a water shader; sky is a
+//! gradient dome; ragdoll/cloth are stateless re-sims per frame
+//! (same inputs = same pose, no daemon actor state);
+//! virtual-geometry/VT residency for procedural meshes is
+//! planned-only — knobs are parsed, budgets checked, caps
+//! applied, and the stats say so.
+
+use crate::character::CapsuleConfig;
+use crate::cloth::{Cloth, ClothEnv};
+use crate::crowd_traffic::CrowdTrafficConfig;
+use crate::json::Json;
+use crate::light::{DirectionalLight, SceneLights};
+use crate::math3::{clamp, clamp01, Vec3};
+use crate::mesh::{AlphaMode, Bounds, DrawMesh, MeshVertex, Model, TextureImage};
+use crate::ragdoll::{Pose, Ragdoll};
+use crate::streaming_maturity::StreamingQuality;
+use crate::terrain::{
+    build_chunk_mesh, default_splat_rules, splat_weights, Heightmap, TerrainCounters,
+    TerrainQuality,
+};
+use crate::vegetation::{
+    scatter_for_quality, wind_sway, DensityMask, ScatterParams, VegetationCounters,
+    VegetationQuality, WindParams,
+};
+use crate::virtual_geometry::VirtualGeometryConfig;
+use crate::virtual_texture::VirtualTextureConfig;
+use crate::water_sky::{
+    default_gerstner_waves, default_waves, evaluate_water_surface, sky_gradient, sky_state,
+    WaterSkyCounters, WaterSkyQuality,
+};
+
+pub const WORLD_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_ACTORS: usize = 32;
+pub const MAX_VEGETATION_MERGED: usize = 4000;
+pub const MAX_TERRAIN_CHUNKS_PER_SIDE: usize = 4;
+
+// ------------------------------------------------------------- request
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainReq {
+    pub seed: u64,
+    pub size_m: f32,
+    pub amplitude_m: f32,
+    pub center: [f32; 2],
+    pub chunks_per_side: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaterReq {
+    pub level_m: f32,
+    pub size_m: f32,
+    pub center: [f32; 2],
+    pub waves: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkyReq {
+    pub time_hours: f32,
+    pub latitude_deg: f32,
+    pub day_of_year: u32,
+    pub drive_lights: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VegetationReq {
+    pub density_per_m2: f32,
+    pub seed: u64,
+    pub max_instances: usize,
+    pub wind_speed: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrowdReq {
+    pub pedestrians: usize,
+    pub vehicles: usize,
+    pub seed: u64,
+    pub area_m: f32,
+    pub center: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorKind {
+    Character,
+    Ragdoll,
+    Cloth,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorReq {
+    pub kind: ActorKind,
+    pub pos: [f32; 3],
+    pub rot_y: f32,
+    pub color: [f32; 3],
+    /// Ragdoll blend target 0..1 (weight cap scale).
+    pub blend: f32,
+    pub impulse: [f32; 3],
+    pub sim_seconds: f32,
+    /// Cloth size + wind.
+    pub width_m: f32,
+    pub height_m: f32,
+    pub wind: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamingReq {
+    pub cell_size_m: f32,
+    pub hlod: bool,
+    pub virtual_geometry: bool,
+    pub virtual_texture: bool,
+    pub gpu_virtual: bool,
+    pub texture_budget_mb: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldRequest {
+    pub tier: u8,
+    pub time_s: f32,
+    pub terrain: Option<TerrainReq>,
+    pub water: Option<WaterReq>,
+    pub sky: Option<SkyReq>,
+    pub vegetation: Option<VegetationReq>,
+    pub crowd: Option<CrowdReq>,
+    pub actors: Vec<ActorReq>,
+    pub streaming: Option<StreamingReq>,
+}
+
+fn f32_of(v: Option<&Json>, default: f32) -> f32 {
+    v.and_then(|j| j.as_f64())
+        .map(|n| n as f32)
+        .unwrap_or(default)
+}
+fn usize_of(v: Option<&Json>, default: usize) -> usize {
+    v.and_then(|j| j.as_f64())
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(default)
+}
+fn bool_of(v: Option<&Json>, default: bool) -> bool {
+    v.and_then(|j| j.as_bool()).unwrap_or(default)
+}
+fn center_of(v: Option<&Json>) -> [f32; 2] {
+    v.and_then(|j| j.as_f32s::<2>()).unwrap_or([0.0, 0.0])
+}
+
+/// Parse the `"world"` object. Every field optional, wild
+/// values clamp (protocol.rs house style); structurally bad
+/// shapes (unknown actor kind, missing actor pos, too many
+/// actors) are errors, never panics.
+pub fn parse_world(root: &Json) -> Result<Option<WorldRequest>, String> {
+    let Some(w) = root.get("world") else {
+        return Ok(None);
+    };
+    let version = usize_of(w.get("v"), WORLD_PROTOCOL_VERSION as usize);
+    if version != WORLD_PROTOCOL_VERSION as usize {
+        return Err(format!("world.v {version} unsupported"));
+    }
+    let tier = (usize_of(w.get("tier"), 1)).min(2) as u8;
+    let mut req = WorldRequest {
+        tier,
+        time_s: f32_of(w.get("time"), 0.0).clamp(0.0, 86_400.0),
+        terrain: None,
+        water: None,
+        sky: None,
+        vegetation: None,
+        crowd: None,
+        actors: Vec::new(),
+        streaming: None,
+    };
+    if let Some(t) = w.get("terrain") {
+        req.terrain = Some(TerrainReq {
+            seed: usize_of(t.get("seed"), 7) as u64,
+            size_m: f32_of(t.get("size"), 600.0).clamp(20.0, 4000.0),
+            amplitude_m: f32_of(t.get("amplitude"), 42.0).clamp(0.0, 400.0),
+            center: center_of(t.get("center")),
+            chunks_per_side: usize_of(t.get("chunks"), 2).clamp(1, MAX_TERRAIN_CHUNKS_PER_SIDE),
+        });
+    }
+    if let Some(t) = w.get("water") {
+        req.water = Some(WaterReq {
+            level_m: f32_of(t.get("level"), 0.0).clamp(-100.0, 500.0),
+            size_m: f32_of(t.get("size"), 600.0).clamp(20.0, 4000.0),
+            center: center_of(t.get("center")),
+            waves: usize_of(t.get("waves"), 4).clamp(1, 8),
+        });
+    }
+    if let Some(s) = w.get("sky") {
+        req.sky = Some(SkyReq {
+            time_hours: f32_of(s.get("timeHours"), 12.0).clamp(0.0, 24.0),
+            latitude_deg: f32_of(s.get("latitude"), 41.76).clamp(-89.0, 89.0),
+            day_of_year: (usize_of(s.get("dayOfYear"), 200)).clamp(1, 366) as u32,
+            drive_lights: bool_of(s.get("driveLights"), true),
+        });
+    }
+    if let Some(v) = w.get("vegetation") {
+        req.vegetation = Some(VegetationReq {
+            density_per_m2: f32_of(v.get("density"), 0.02).clamp(0.0, 2.0),
+            seed: usize_of(v.get("seed"), 3) as u64,
+            max_instances: usize_of(v.get("maxInstances"), 800).min(MAX_VEGETATION_MERGED),
+            wind_speed: f32_of(v.get("windSpeed"), 3.0).clamp(0.0, 30.0),
+        });
+    }
+    if let Some(c) = w.get("crowd") {
+        req.crowd = Some(CrowdReq {
+            pedestrians: usize_of(c.get("pedestrians"), 0),
+            vehicles: usize_of(c.get("vehicles"), 0),
+            seed: usize_of(c.get("seed"), 5) as u64,
+            area_m: f32_of(c.get("area"), 140.0).clamp(10.0, 1000.0),
+            center: center_of(c.get("center")),
+        });
+    }
+    if let Some(actors) = w.get("actors") {
+        let arr = actors.as_arr().ok_or("world.actors must be an array")?;
+        if arr.len() > MAX_ACTORS {
+            return Err(format!("too many world actors ({})", arr.len()));
+        }
+        for (i, a) in arr.iter().enumerate() {
+            let kind = match a.get("kind").and_then(|k| k.as_str()) {
+                Some("character") => ActorKind::Character,
+                Some("ragdoll") => ActorKind::Ragdoll,
+                Some("cloth") => ActorKind::Cloth,
+                other => return Err(format!("world.actors[{i}] unknown kind {other:?}")),
+            };
+            let pos = a
+                .get("pos")
+                .and_then(|p| p.as_f32s::<3>())
+                .ok_or_else(|| format!("world.actors[{i}].pos must be [x,y,z]"))?;
+            req.actors.push(ActorReq {
+                kind,
+                pos,
+                rot_y: f32_of(a.get("rotY"), 0.0),
+                color: a
+                    .get("color")
+                    .and_then(|c| c.as_f32s::<3>())
+                    .unwrap_or([0.75, 0.25, 0.3]),
+                blend: clamp01(f32_of(a.get("blend"), 1.0)),
+                impulse: a
+                    .get("impulse")
+                    .and_then(|c| c.as_f32s::<3>())
+                    .unwrap_or([60.0, 40.0, 0.0]),
+                sim_seconds: f32_of(a.get("simSeconds"), 0.6).clamp(0.0, 3.0),
+                width_m: f32_of(a.get("width"), 1.2).clamp(0.1, 10.0),
+                height_m: f32_of(a.get("height"), 1.6).clamp(0.1, 10.0),
+                wind: a
+                    .get("wind")
+                    .and_then(|c| c.as_f32s::<3>())
+                    .unwrap_or([3.0, 0.0, 1.0]),
+            });
+        }
+    }
+    if let Some(s) = w.get("streaming") {
+        req.streaming = Some(StreamingReq {
+            cell_size_m: f32_of(s.get("cellSize"), 100.0).clamp(10.0, 1000.0),
+            hlod: bool_of(s.get("hlod"), true),
+            virtual_geometry: bool_of(s.get("virtualGeometry"), true),
+            virtual_texture: bool_of(s.get("virtualTexture"), true),
+            gpu_virtual: bool_of(s.get("gpuVirtual"), true),
+            texture_budget_mb: s
+                .get("textureBudgetMb")
+                .and_then(|v| v.as_f64())
+                .map(|n| (n as f32).clamp(16.0, 8192.0)),
+        });
+    }
+    Ok(Some(req))
+}
+
+// ------------------------------------------------------------- stats
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorldStats {
+    pub tier: u8,
+    pub terrain_chunks: usize,
+    pub terrain_tris: usize,
+    pub terrain_lod_levels: Vec<usize>,
+    pub water_verts: usize,
+    pub water_waves: usize,
+    pub sky_drives_lights: bool,
+    pub vegetation_instances: usize,
+    pub crowd_pedestrians: usize,
+    pub crowd_vehicles: usize,
+    pub crowd_ped_cap: usize,
+    pub crowd_vehicle_cap: usize,
+    pub actors_character: usize,
+    pub actors_ragdoll: usize,
+    pub actors_cloth: usize,
+    pub actor_sim_steps: usize,
+    pub streaming_cells: usize,
+    pub streaming_degraded: bool,
+    pub labels: Vec<&'static str>,
+}
+
+impl WorldStats {
+    /// Reply fragment: `"world":{...}` (no leading comma).
+    pub fn to_json(&self) -> String {
+        let labels: Vec<String> = self.labels.iter().map(|l| format!("\"{l}\"")).collect();
+        let lods: Vec<String> = self
+            .terrain_lod_levels
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        format!(
+            "\"world\":{{\"v\":{},\"tier\":{},\"terrainChunks\":{},\"terrainTris\":{},\
+             \"terrainLodLevels\":[{}],\"waterVerts\":{},\"waterWaves\":{},\
+             \"skyDrivesLights\":{},\"vegetationInstances\":{},\
+             \"crowdPedestrians\":{},\"crowdVehicles\":{},\"crowdPedCap\":{},\
+             \"crowdVehicleCap\":{},\"actorsCharacter\":{},\"actorsRagdoll\":{},\
+             \"actorsCloth\":{},\"actorSimSteps\":{},\"streamingCells\":{},\
+             \"streamingDegraded\":{},\"labels\":[{}]}}",
+            WORLD_PROTOCOL_VERSION,
+            self.tier,
+            self.terrain_chunks,
+            self.terrain_tris,
+            lods.join(","),
+            self.water_verts,
+            self.water_waves,
+            self.sky_drives_lights,
+            self.vegetation_instances,
+            self.crowd_pedestrians,
+            self.crowd_vehicles,
+            self.crowd_ped_cap,
+            self.crowd_vehicle_cap,
+            self.actors_character,
+            self.actors_ragdoll,
+            self.actors_cloth,
+            self.actor_sim_steps,
+            self.streaming_cells,
+            self.streaming_degraded,
+            labels.join(","),
+        )
+    }
+}
+
+/// One daemon-generated draw: model + painter/shadow metadata.
+/// The daemon turns these into `MeshDraw`s with identity
+/// transform (vertices are already world-space).
+pub struct WorldDraw {
+    pub model: Model,
+    pub sort_z: f32,
+    pub cast_shadow: bool,
+}
+
+pub struct WorldBuild {
+    pub draws: Vec<WorldDraw>,
+    pub stats: WorldStats,
+    /// Sky-driven lights, applied by the daemon only when the
+    /// sender sent no explicit `lights` object.
+    pub sky_lights: Option<SceneLights>,
+}
+
+// ------------------------------------------------------------- mesh helpers
+
+fn draw_mesh(
+    name: &str,
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+    base_color: [f32; 4],
+    roughness: f32,
+) -> DrawMesh {
+    DrawMesh {
+        name: name.to_string(),
+        vertices,
+        indices,
+        base_color,
+        texture: None,
+        double_sided: false,
+        material_name: name.to_string(),
+        metallic: 0.0,
+        roughness,
+        metallic_roughness_texture: None,
+        normal_texture: None,
+        normal_scale: 1.0,
+        emissive: [0.0, 0.0, 0.0],
+        emissive_texture: None,
+        paint_slot: 0,
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        joints: Vec::new(),
+        joint_weights: Vec::new(),
+        skin: None,
+        morph_targets: Vec::new(),
+        node: 0,
+        dynamic: false,
+    }
+}
+
+fn model(name: &str, meshes: Vec<DrawMesh>) -> Model {
+    let mut bounds = Bounds::empty();
+    for m in &meshes {
+        for v in &m.vertices {
+            bounds.grow(v.pos);
+        }
+    }
+    Model {
+        name: name.to_string(),
+        meshes,
+        bounds,
+        warnings: Vec::new(),
+        camera: None,
+        node_count: 1,
+        material_count: 1,
+        texture_count: 0,
+        nodes: Vec::new(),
+        skins: Vec::new(),
+        animations: Vec::new(),
+        lights: SceneLights::default(),
+        has_lights: false,
+    }
+}
+
+struct MeshBuilder {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+}
+
+impl MeshBuilder {
+    fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+    fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3) {
+        let n = (b - a).cross(c - a).normalized();
+        let base = self.vertices.len() as u32;
+        for p in [a, b, c] {
+            self.vertices.push(MeshVertex {
+                pos: [p.x, p.y, p.z],
+                normal: [n.x, n.y, n.z],
+                uv: [0.0, 0.0],
+            });
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    /// Axis-aligned box centred at `c`, half extents `h`.
+    fn box_at(&mut self, c: Vec3, h: Vec3) {
+        let (x0, x1) = (c.x - h.x, c.x + h.x);
+        let (y0, y1) = (c.y - h.y, c.y + h.y);
+        let (z0, z1) = (c.z - h.z, c.z + h.z);
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        // top / bottom
+        self.tri(v(x0, y1, z0), v(x0, y1, z1), v(x1, y1, z1));
+        self.tri(v(x0, y1, z0), v(x1, y1, z1), v(x1, y1, z0));
+        self.tri(v(x0, y0, z0), v(x1, y0, z1), v(x0, y0, z1));
+        self.tri(v(x0, y0, z0), v(x1, y0, z0), v(x1, y0, z1));
+        // sides
+        self.tri(v(x0, y0, z1), v(x1, y0, z1), v(x1, y1, z1));
+        self.tri(v(x0, y0, z1), v(x1, y1, z1), v(x0, y1, z1));
+        self.tri(v(x1, y0, z0), v(x0, y0, z0), v(x0, y1, z0));
+        self.tri(v(x1, y0, z0), v(x0, y1, z0), v(x1, y1, z0));
+        self.tri(v(x1, y0, z1), v(x1, y0, z0), v(x1, y1, z0));
+        self.tri(v(x1, y0, z1), v(x1, y1, z0), v(x1, y1, z1));
+        self.tri(v(x0, y0, z0), v(x0, y0, z1), v(x0, y1, z1));
+        self.tri(v(x0, y0, z0), v(x0, y1, z1), v(x0, y1, z0));
+    }
+    /// Box segment from `a` to `b` with square cross-section
+    /// half-width `r` (ragdoll bones, limbs).
+    fn segment(&mut self, a: Vec3, b: Vec3, r: f32) {
+        let axis = (b - a).normalized();
+        if axis == Vec3::ZERO {
+            return;
+        }
+        let helper = if axis.y.abs() > 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let u = axis.cross(helper).normalized() * r;
+        let w = axis.cross(u.normalized()).normalized() * r;
+        let corners = |p: Vec3| [p + u + w, p + u - w, p - u - w, p - u + w];
+        let (ca, cb) = (corners(a), corners(b));
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            self.tri(ca[i], cb[i], cb[j]);
+            self.tri(ca[i], cb[j], ca[j]);
+        }
+        self.tri(ca[0], ca[2], ca[1]);
+        self.tri(ca[0], ca[3], ca[2]);
+        self.tri(cb[0], cb[1], cb[2]);
+        self.tri(cb[0], cb[2], cb[3]);
+    }
+    fn finish(self, name: &str, color: [f32; 4], roughness: f32) -> DrawMesh {
+        draw_mesh(name, self.vertices, self.indices, color, roughness)
+    }
+}
+
+fn hash01(seed: u64, i: u64) -> f32 {
+    let mut h = seed ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((h ^ (h >> 31)) % 10_000) as f32 / 10_000.0
+}
+
+// ------------------------------------------------------------- terrain
+
+/// Seeded analytic heightfield: island falloff + ridged sines,
+/// phase-shifted by seed. Same seed = same terrain everywhere.
+fn terrain_heightmap(req: &TerrainReq) -> Heightmap {
+    let phase = (req.seed % 628) as f32 / 100.0;
+    let amp = req.amplitude_m;
+    let mut hm = Heightmap::from_fn(257, 257, req.size_m, |u, v| {
+        let (x, z) = ((u - 0.5) * 2.0, (v - 0.5) * 2.0);
+        let r = (x * x + z * z).sqrt();
+        let hills = (x * 5.1 + phase).sin() * (z * 4.3 + phase * 0.7).cos() * 0.34
+            + (x * 11.0 + z * 7.0 + phase).sin() * 0.12
+            + (x * 43.0 + phase).sin() * (z * 39.0).cos() * 0.035
+            + (1.0 - r).max(0.0).powf(1.6) * 1.3;
+        (hills - r * r * 0.9 - 0.14) * amp
+    });
+    hm.origin_x = req.center[0] - req.size_m / 2.0;
+    hm.origin_z = req.center[1] - req.size_m / 2.0;
+    hm
+}
+
+const SPLAT_PALETTE: [[f32; 3]; 5] = [
+    [0.76, 0.70, 0.50], // sand
+    [0.25, 0.45, 0.20], // grass
+    [0.16, 0.30, 0.16], // forest floor
+    [0.42, 0.40, 0.38], // rock
+    [0.92, 0.94, 0.97], // snow
+];
+
+/// Bake splat weights into an albedo texture over the whole
+/// heightmap; chunk UVs (0..1 per chunk) are remapped into it.
+fn splat_texture(hm: &Heightmap, edge: u32) -> TextureImage {
+    let rules = default_splat_rules();
+    let mut rgba = Vec::with_capacity((edge * edge * 4) as usize);
+    for j in 0..edge {
+        for i in 0..edge {
+            let x = hm.origin_x + hm.world_size_x * i as f32 / (edge - 1) as f32;
+            let z = hm.origin_z + hm.world_size_z * j as f32 / (edge - 1) as f32;
+            let weights = splat_weights(&rules, hm.sample_world(x, z), hm.slope_world(x, z));
+            let mut col = [0.0f32; 3];
+            for (k, w) in weights.iter().enumerate() {
+                let p = SPLAT_PALETTE[k.min(SPLAT_PALETTE.len() - 1)];
+                for c in 0..3 {
+                    col[c] += p[c] * w;
+                }
+            }
+            rgba.extend_from_slice(&[
+                (clamp01(col[0]) * 255.0) as u8,
+                (clamp01(col[1]) * 255.0) as u8,
+                (clamp01(col[2]) * 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    TextureImage {
+        width: edge,
+        height: edge,
+        rgba,
+        name: "world-terrain-splat".to_string(),
+    }
+}
+
+// ------------------------------------------------------------- build
+
+pub fn build_world(req: &WorldRequest, camera_eye: [f32; 3]) -> WorldBuild {
+    let tier = req.tier.min(2);
+    let mut stats = WorldStats {
+        tier,
+        ..Default::default()
+    };
+    let mut draws: Vec<WorldDraw> = Vec::new();
+    let mut sky_lights = None;
+    let eye = Vec3::new(camera_eye[0], camera_eye[1], camera_eye[2]);
+
+    // Streaming/virtualized knobs: parsed + budget-checked;
+    // caps below are where they bite today.
+    let streaming_q = StreamingQuality::for_tier(tier);
+    let vg = VirtualGeometryConfig::for_tier(tier);
+    let vt = VirtualTextureConfig::for_tier(tier);
+    if let Some(s) = &req.streaming {
+        let extent = req.terrain.as_ref().map(|t| t.size_m).unwrap_or(600.0);
+        let per_side = (extent / s.cell_size_m).ceil().max(1.0) as usize;
+        stats.streaming_cells = per_side * per_side;
+        let budget = s
+            .texture_budget_mb
+            .map(|mb| (mb * 1024.0 * 1024.0) as usize)
+            .unwrap_or(streaming_q.texture_budget_bytes);
+        // Estimated resident set: splat atlas + VT atlas +
+        // cluster residency; over budget = degraded (tier caps
+        // already applied), never silently over.
+        let estimated = (streaming_q.hlod_atlas_cap_px as usize).pow(2) * 4
+            + vt.atlas_bytes(4) as usize
+            + vg.residency_budget_bytes as usize;
+        stats.streaming_degraded = estimated > budget + vg.residency_budget_bytes as usize;
+        if s.gpu_virtual {
+            stats.labels.push("gpu-virtual:knobs-parsed");
+        }
+        stats.labels.push("streaming:caps-applied");
+        if s.virtual_geometry {
+            stats.labels.push("virtual-geometry:planned-only");
+        }
+        if s.virtual_texture {
+            stats.labels.push("virtual-texture:planned-only");
+        }
+        if s.hlod {
+            stats.labels.push("hlod:cell-plan");
+        }
+    }
+
+    // Terrain (+ heightmap kept for vegetation/crowd seating).
+    let mut heightmap: Option<Heightmap> = None;
+    if let Some(t) = &req.terrain {
+        let hm = terrain_heightmap(t);
+        let quality = TerrainQuality::for_tier(tier);
+        let lod_config = quality.lod_config();
+        let rules = default_splat_rules();
+        let tex_edge = match tier {
+            0 => 128,
+            1 => 256,
+            _ => 512,
+        };
+        let texture = splat_texture(&hm, tex_edge);
+        let mut counters = TerrainCounters::default();
+        let chunk_m = t.size_m / t.chunks_per_side as f32;
+        let mut meshes = Vec::new();
+        for cz in 0..t.chunks_per_side {
+            for cx in 0..t.chunks_per_side {
+                let x0 = hm.origin_x + cx as f32 * chunk_m;
+                let z0 = hm.origin_z + cz as f32 * chunk_m;
+                let centre = Vec3::new(x0 + chunk_m / 2.0, 0.0, z0 + chunk_m / 2.0);
+                let lod = lod_config.select(eye.distance(centre));
+                let chunk = build_chunk_mesh(
+                    &hm,
+                    x0,
+                    z0,
+                    x0 + chunk_m,
+                    z0 + chunk_m,
+                    lod,
+                    &lod_config,
+                    &quality,
+                    &rules,
+                    &mut counters,
+                );
+                stats.terrain_chunks += 1;
+                stats.terrain_tris += chunk.indices.len() / 3;
+                if !stats.terrain_lod_levels.contains(&chunk.lod_level) {
+                    stats.terrain_lod_levels.push(chunk.lod_level);
+                }
+                let vertices: Vec<MeshVertex> = chunk
+                    .positions
+                    .iter()
+                    .zip(&chunk.normals)
+                    .zip(&chunk.uvs)
+                    .map(|((p, n), uv)| MeshVertex {
+                        pos: [p.x, p.y, p.z],
+                        normal: [n.x, n.y, n.z],
+                        // Chunk UV -> whole-heightmap UV.
+                        uv: [
+                            (cx as f32 + uv.x) / t.chunks_per_side as f32,
+                            (cz as f32 + uv.y) / t.chunks_per_side as f32,
+                        ],
+                    })
+                    .collect();
+                let mut mesh = draw_mesh(
+                    "world-terrain",
+                    vertices,
+                    chunk.indices,
+                    [1.0, 1.0, 1.0, 1.0],
+                    0.95,
+                );
+                mesh.texture = Some(texture.clone());
+                meshes.push(mesh);
+            }
+        }
+        stats.labels.push("terrain:daemon-mesh");
+        draws.push(WorldDraw {
+            model: model("world-terrain", meshes),
+            sort_z: t.center[1],
+            cast_shadow: true,
+        });
+        heightmap = Some(hm);
+    }
+
+    // Water: Gerstner-displaced grid.
+    if let Some(w) = &req.water {
+        let quality = WaterSkyQuality::for_tier(tier);
+        let mut gerstner = default_gerstner_waves();
+        gerstner.truncate(w.waves.max(1));
+        while gerstner.len() < w.waves {
+            let mut extra = gerstner[gerstner.len() - 1];
+            extra.wavelength_m *= 0.6;
+            extra.amplitude_m *= 0.6;
+            gerstner.push(extra);
+        }
+        let detail = default_waves();
+        let res = match tier {
+            0 => 33usize,
+            1 => 65,
+            _ => 97,
+        };
+        let mut counters = WaterSkyCounters::default();
+        let mut vertices = Vec::with_capacity(res * res);
+        for j in 0..res {
+            for i in 0..res {
+                let x = w.center[0] - w.size_m / 2.0 + w.size_m * i as f32 / (res - 1) as f32;
+                let z = w.center[1] - w.size_m / 2.0 + w.size_m * j as f32 / (res - 1) as f32;
+                let sample = evaluate_water_surface(
+                    &gerstner,
+                    &detail,
+                    Vec3::new(x, w.level_m, z),
+                    req.time_s,
+                    &quality,
+                    &mut counters,
+                );
+                let p = Vec3::new(x, w.level_m, z) + sample.displacement;
+                vertices.push(MeshVertex {
+                    pos: [p.x, p.y, p.z],
+                    normal: [sample.normal.x, sample.normal.y, sample.normal.z],
+                    uv: [i as f32 / (res - 1) as f32, j as f32 / (res - 1) as f32],
+                });
+            }
+        }
+        let mut indices = Vec::new();
+        for j in 0..res - 1 {
+            for i in 0..res - 1 {
+                let a = (j * res + i) as u32;
+                let b = a + 1;
+                let c = a + res as u32;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        stats.water_verts = vertices.len();
+        stats.water_waves = gerstner.len().min(quality.max_gerstner_waves);
+        let mut mesh = draw_mesh(
+            "world-water",
+            vertices,
+            indices,
+            [0.05, 0.22, 0.38, 0.82],
+            0.08,
+        );
+        mesh.alpha_mode = AlphaMode::Blend;
+        mesh.double_sided = true;
+        stats.labels.push("water:gerstner-cpu-displaced");
+        draws.push(WorldDraw {
+            model: model("world-water", vec![mesh]),
+            sort_z: w.center[1],
+            cast_shadow: false,
+        });
+    }
+
+    // Sky dome + optional light driving.
+    if let Some(s) = &req.sky {
+        let state = sky_state(s.time_hours, s.latitude_deg, s.day_of_year);
+        // Vertical gradient texture sampled by dome UV.y.
+        let rows = 64u32;
+        let mut rgba = Vec::with_capacity((rows * 4) as usize);
+        for j in 0..rows {
+            let y = j as f32 / (rows - 1) as f32; // 0 horizon, 1 zenith
+            let dir = Vec3::new(0.0, y, -((1.0 - y * y).max(0.0)).sqrt());
+            let col = sky_gradient(&state, dir);
+            rgba.extend_from_slice(&[
+                (clamp01(col.x) * 255.0) as u8,
+                (clamp01(col.y) * 255.0) as u8,
+                (clamp01(col.z) * 255.0) as u8,
+                255,
+            ]);
+        }
+        let gradient = TextureImage {
+            width: 1,
+            height: rows,
+            rgba,
+            name: "world-sky-gradient".to_string(),
+        };
+        // Inverted sphere around the camera, inside far plane.
+        let radius = 350.0f32;
+        let (rings, segs) = (12usize, 24usize);
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for ring in 0..=rings {
+            let phi = std::f32::consts::PI * ring as f32 / rings as f32;
+            for seg in 0..=segs {
+                let theta = std::f32::consts::TAU * seg as f32 / segs as f32;
+                let dir = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+                let p = eye + dir * radius;
+                vertices.push(MeshVertex {
+                    pos: [p.x, p.y, p.z],
+                    normal: [-dir.x, -dir.y, -dir.z],
+                    uv: [0.0, clamp01(dir.y)],
+                });
+            }
+        }
+        for ring in 0..rings {
+            for seg in 0..segs {
+                let a = (ring * (segs + 1) + seg) as u32;
+                let b = a + 1;
+                let c = a + (segs + 1) as u32;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, c, b, d, c]);
+            }
+        }
+        let mut mesh = draw_mesh("world-sky", vertices, indices, [0.0, 0.0, 0.0, 1.0], 1.0);
+        mesh.emissive = [1.0, 1.0, 1.0];
+        mesh.emissive_texture = Some(gradient);
+        mesh.double_sided = true;
+        stats.labels.push("sky:gradient-dome");
+        draws.push(WorldDraw {
+            model: model("world-sky", vec![mesh]),
+            sort_z: f32::MIN / 2.0,
+            cast_shadow: false,
+        });
+        if s.drive_lights {
+            stats.sky_drives_lights = true;
+            let mut lights = SceneLights::default();
+            lights.directional = Some(DirectionalLight {
+                direction: [
+                    state.sun.direction.x,
+                    state.sun.direction.y.max(0.05),
+                    state.sun.direction.z,
+                ],
+                color: [state.sun_colour.x, state.sun_colour.y, state.sun_colour.z],
+                intensity: state.sun_intensity,
+                cast_shadow: state.sun_intensity > 0.05,
+            });
+            lights.ambient_sky = [
+                state.ambient_colour.x,
+                state.ambient_colour.y,
+                state.ambient_colour.z,
+            ];
+            lights.ambient_intensity = state.ambient_intensity;
+            lights.fog_color = [state.fog_colour.x, state.fog_colour.y, state.fog_colour.z];
+            lights.fog_density = 0.0016;
+            lights.fog_height_falloff = 0.08;
+            lights.time = req.time_s;
+            sky_lights = Some(lights);
+        }
+    }
+
+    // Vegetation: scatter on the terrain heightmap, merged.
+    if let (Some(v), Some(hm)) = (&req.vegetation, &heightmap) {
+        let quality = VegetationQuality::for_tier(tier);
+        let params = ScatterParams {
+            density_per_m2: v.density_per_m2,
+            seed: v.seed,
+            max_instances: v.max_instances.min(MAX_VEGETATION_MERGED),
+            min_height: 0.5,
+            ..ScatterParams::default()
+        };
+        let mut counters = VegetationCounters::default();
+        let instances = scatter_for_quality(
+            hm,
+            &DensityMask::uniform(1.0),
+            hm.origin_x,
+            hm.origin_z,
+            hm.origin_x + hm.world_size_x,
+            hm.origin_z + hm.world_size_z,
+            &params,
+            &quality,
+            &mut counters,
+        );
+        let wind = WindParams {
+            speed: v.wind_speed,
+            ..WindParams::for_quality(&quality)
+        };
+        let mut trunks = MeshBuilder::new();
+        let mut canopies = MeshBuilder::new();
+        for inst in &instances {
+            let s = inst.scale;
+            let sway = wind_sway(inst.position, inst.phase, 1.0, req.time_s, &wind);
+            let base = inst.position;
+            trunks.box_at(
+                base + Vec3::new(0.0, 0.9 * s, 0.0),
+                Vec3::new(0.12 * s, 0.9 * s, 0.12 * s),
+            );
+            // Two stacked cones (4-sided pyramids) as canopy.
+            for (h0, h1, r) in [(1.4, 3.4, 1.15), (2.6, 4.6, 0.8)] {
+                let apex = base + Vec3::new(sway.x, h1 * s, sway.z);
+                let ring = [
+                    base + Vec3::new(r * s, h0 * s, 0.0),
+                    base + Vec3::new(0.0, h0 * s, r * s),
+                    base + Vec3::new(-r * s, h0 * s, 0.0),
+                    base + Vec3::new(0.0, h0 * s, -r * s),
+                ];
+                for i in 0..4 {
+                    canopies.tri(ring[i], ring[(i + 1) % 4], apex);
+                }
+            }
+        }
+        stats.vegetation_instances = instances.len();
+        if !instances.is_empty() {
+            stats.labels.push("vegetation:cpu-merged");
+            draws.push(WorldDraw {
+                model: model(
+                    "world-vegetation",
+                    vec![
+                        trunks.finish("world-trunks", [0.32, 0.22, 0.14, 1.0], 0.95),
+                        canopies.finish("world-canopy", [0.16, 0.34, 0.16, 1.0], 0.9),
+                    ],
+                ),
+                sort_z: 0.0,
+                cast_shadow: true,
+            });
+        }
+    } else if req.vegetation.is_some() {
+        stats.labels.push("vegetation:needs-terrain");
+    }
+
+    // Crowd/traffic: deterministic seeded agents, tier caps.
+    if let Some(c) = &req.crowd {
+        let config = CrowdTrafficConfig::for_tier(tier);
+        stats.crowd_ped_cap = config.effective_max_pedestrians();
+        stats.crowd_vehicle_cap = config.effective_max_vehicles();
+        let peds = c.pedestrians.min(stats.crowd_ped_cap);
+        let vehicles = c.vehicles.min(stats.crowd_vehicle_cap);
+        stats.crowd_pedestrians = peds;
+        stats.crowd_vehicles = vehicles;
+        let ground = |x: f32, z: f32| -> f32 {
+            heightmap
+                .as_ref()
+                .map(|hm| hm.sample_world(x, z).max(0.0))
+                .unwrap_or(0.0)
+        };
+        let palette: [[f32; 4]; 4] = [
+            [0.75, 0.3, 0.3, 1.0],
+            [0.3, 0.45, 0.8, 1.0],
+            [0.85, 0.7, 0.25, 1.0],
+            [0.4, 0.75, 0.45, 1.0],
+        ];
+        let mut builders: Vec<MeshBuilder> = (0..4).map(|_| MeshBuilder::new()).collect();
+        let mut heads = MeshBuilder::new();
+        for i in 0..peds {
+            let lane = (hash01(c.seed, i as u64) - 0.5) * c.area_m;
+            let speed = 1.1 + hash01(c.seed, 1000 + i as u64) * 0.7;
+            let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let along = ((hash01(c.seed, 2000 + i as u64) * c.area_m + dir * req.time_s * speed)
+                .rem_euclid(c.area_m))
+                - c.area_m / 2.0;
+            let (x, z) = (c.center[0] + lane * 0.35, c.center[1] + along);
+            let y = ground(x, z);
+            let bob = (req.time_s * 7.0 + i as f32).sin().abs() * 0.05;
+            builders[i % 4].box_at(Vec3::new(x, y + 0.85 + bob, z), Vec3::new(0.21, 0.55, 0.14));
+            heads.box_at(Vec3::new(x, y + 1.62 + bob, z), Vec3::new(0.13, 0.15, 0.13));
+        }
+        let mut car_bodies: Vec<MeshBuilder> = (0..4).map(|_| MeshBuilder::new()).collect();
+        let mut cabins = MeshBuilder::new();
+        for i in 0..vehicles {
+            let lane_x = c.center[0] + ((i % 4) as f32 - 1.5) * 4.2;
+            let speed = 7.0 + hash01(c.seed, 3000 + i as u64) * 6.0;
+            let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let along = ((hash01(c.seed, 4000 + i as u64) * c.area_m + dir * req.time_s * speed)
+                .rem_euclid(c.area_m))
+                - c.area_m / 2.0;
+            let z = c.center[1] + along;
+            let y = ground(lane_x, z);
+            car_bodies[i % 4].box_at(Vec3::new(lane_x, y + 0.55, z), Vec3::new(0.92, 0.38, 2.2));
+            cabins.box_at(
+                Vec3::new(lane_x, y + 1.05, z - dir * 0.15),
+                Vec3::new(0.8, 0.3, 1.05),
+            );
+        }
+        if peds + vehicles > 0 {
+            stats.labels.push("crowd:daemon-procedural-agents");
+            let mut meshes: Vec<DrawMesh> = builders
+                .into_iter()
+                .enumerate()
+                .filter(|(_, b)| !b.indices.is_empty())
+                .map(|(i, b)| b.finish("world-pedestrians", palette[i], 0.85))
+                .collect();
+            if !heads.indices.is_empty() {
+                meshes.push(heads.finish("world-heads", [0.85, 0.65, 0.5, 1.0], 0.8));
+            }
+            meshes.extend(
+                car_bodies
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, b)| !b.indices.is_empty())
+                    .map(|(i, b)| b.finish("world-vehicles", palette[(i + 1) % 4], 0.35)),
+            );
+            if !cabins.indices.is_empty() {
+                meshes.push(cabins.finish("world-cabins", [0.1, 0.12, 0.16, 1.0], 0.15));
+            }
+            draws.push(WorldDraw {
+                model: model("world-crowd", meshes),
+                sort_z: c.center[1],
+                cast_shadow: true,
+            });
+        }
+    }
+
+    // Actors: character / ragdoll / cloth (stateless re-sim).
+    for actor in &req.actors {
+        let pos = Vec3::new(actor.pos[0], actor.pos[1], actor.pos[2]);
+        let color = [actor.color[0], actor.color[1], actor.color[2], 1.0];
+        match actor.kind {
+            ActorKind::Character => {
+                stats.actors_character += 1;
+                let cfg = CapsuleConfig::default();
+                let mut body = MeshBuilder::new();
+                body.segment(
+                    pos + Vec3::new(0.0, cfg.radius, 0.0),
+                    pos + Vec3::new(0.0, cfg.height - cfg.radius, 0.0),
+                    cfg.radius * 0.82,
+                );
+                let mut head = MeshBuilder::new();
+                head.box_at(
+                    pos + Vec3::new(0.0, cfg.height + 0.12, 0.0),
+                    Vec3::new(0.14, 0.16, 0.14),
+                );
+                draws.push(WorldDraw {
+                    model: model(
+                        "world-character",
+                        vec![
+                            body.finish("world-character-body", color, 0.7),
+                            head.finish("world-character-head", [0.85, 0.65, 0.5, 1.0], 0.8),
+                        ],
+                    ),
+                    sort_z: actor.pos[2],
+                    cast_shadow: true,
+                });
+            }
+            ActorKind::Ragdoll => {
+                stats.actors_ragdoll += 1;
+                let pelvis = pos + Vec3::new(0.0, 0.95, 0.0);
+                let mut ragdoll = Ragdoll::humanoid(pelvis);
+                ragdoll.set_tier(tier);
+                ragdoll.colliders = vec![crate::ragdoll::RagdollCollider::ground(actor.pos[1])];
+                for cap in &mut ragdoll.weight_caps {
+                    *cap = actor.blend;
+                }
+                let rest = Pose::rest(&ragdoll.bones, pelvis);
+                ragdoll.activate(
+                    &rest,
+                    Vec3::ZERO,
+                    1, // chest
+                    Vec3::new(actor.impulse[0], actor.impulse[1], actor.impulse[2]),
+                );
+                let steps = ((actor.sim_seconds * 60.0).round() as usize).min(match tier {
+                    0 => 30,
+                    1 => 60,
+                    _ => 120,
+                });
+                let mut pose = rest.clone();
+                for _ in 0..steps {
+                    pose = ragdoll.update(1.0 / 60.0, &rest);
+                }
+                stats.actor_sim_steps += steps;
+                let mut body = MeshBuilder::new();
+                for (i, bone) in ragdoll.bones.iter().enumerate() {
+                    if let Some(parent) = bone.parent {
+                        body.segment(pose.positions[parent], pose.positions[i], bone.radius);
+                    }
+                }
+                stats.labels.push("ragdoll:stateless-resim");
+                draws.push(WorldDraw {
+                    model: model(
+                        "world-ragdoll",
+                        vec![body.finish("world-ragdoll-body", color, 0.75)],
+                    ),
+                    sort_z: actor.pos[2],
+                    cast_shadow: true,
+                });
+            }
+            ActorKind::Cloth => {
+                stats.actors_cloth += 1;
+                let (cols, rows) = match tier {
+                    0 => (9usize, 11usize),
+                    1 => (13, 17),
+                    _ => (17, 23),
+                };
+                let spacing_x = actor.width_m / (cols - 1) as f32;
+                let origin = pos + Vec3::new(-actor.width_m / 2.0, actor.height_m, 0.0);
+                let mut cloth = Cloth::grid(cols, rows, spacing_x, origin, true);
+                cloth.set_tier(tier);
+                let env = ClothEnv {
+                    wind: Vec3::new(actor.wind[0], actor.wind[1], actor.wind[2]),
+                    ..ClothEnv::default()
+                };
+                let steps = ((actor.sim_seconds * 60.0).round() as usize).min(match tier {
+                    0 => 30,
+                    1 => 60,
+                    _ => 120,
+                });
+                for _ in 0..steps {
+                    cloth.step(1.0 / 60.0, &env);
+                }
+                stats.actor_sim_steps += steps;
+                let positions = cloth.positions();
+                let mut vertices = Vec::with_capacity(positions.len());
+                for (idx, p) in positions.iter().enumerate() {
+                    let col = idx % cols;
+                    let row = idx / cols;
+                    let right = positions
+                        .get(idx + 1)
+                        .filter(|_| col + 1 < cols)
+                        .copied()
+                        .unwrap_or(*p)
+                        - *p;
+                    let down = positions
+                        .get(idx + cols)
+                        .filter(|_| row + 1 < rows)
+                        .copied()
+                        .unwrap_or(*p)
+                        - *p;
+                    let n = right.cross(down).normalized();
+                    let n = if n == Vec3::ZERO {
+                        Vec3::new(0.0, 0.0, 1.0)
+                    } else {
+                        n
+                    };
+                    vertices.push(MeshVertex {
+                        pos: [p.x, p.y, p.z],
+                        normal: [n.x, n.y, n.z],
+                        uv: [
+                            col as f32 / (cols - 1) as f32,
+                            row as f32 / (rows - 1) as f32,
+                        ],
+                    });
+                }
+                let indices: Vec<u32> = cloth
+                    .triangles
+                    .iter()
+                    .flat_map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
+                    .collect();
+                let mut mesh = draw_mesh("world-cloth", vertices, indices, color, 0.9);
+                mesh.double_sided = true;
+                stats.labels.push("cloth:stateless-resim");
+                draws.push(WorldDraw {
+                    model: model("world-cloth", vec![mesh]),
+                    sort_z: actor.pos[2],
+                    cast_shadow: true,
+                });
+            }
+        }
+    }
+    stats.labels.sort_unstable();
+    stats.labels.dedup();
+    let _ = clamp; // (kept for parity with sibling modules)
+    WorldBuild {
+        draws,
+        stats,
+        sky_lights,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> WorldRequest {
+        let root = crate::json::parse(json).unwrap();
+        parse_world(&root).unwrap().expect("world parsed")
+    }
+
+    const FULL: &str = r#"{"w":800,"h":600,"quads":[],
+        "camera3d":{"eye":[0,18,42],"target":[0,4,-40],"fov":62},
+        "world":{"v":1,"tier":1,"time":12.3,
+          "terrain":{"seed":7,"size":600,"amplitude":42,"center":[0,-80],"chunks":2},
+          "water":{"level":0,"size":600,"center":[0,-80],"waves":4},
+          "sky":{"timeHours":17.4,"latitude":41.76,"dayOfYear":200},
+          "vegetation":{"density":0.02,"seed":3,"maxInstances":800},
+          "crowd":{"pedestrians":40,"vehicles":12,"seed":5,"area":140,"center":[0,-40]},
+          "actors":[{"kind":"character","pos":[0,2,-20]},
+                    {"kind":"ragdoll","pos":[3,2,-22],"blend":0.8,"impulse":[60,40,0],"simSeconds":0.6},
+                    {"kind":"cloth","pos":[-3,4,-24],"wind":[3,0,1],"simSeconds":0.8}],
+          "streaming":{"cellSize":100}}}"#;
+
+    #[test]
+    fn parses_and_builds_full_world() {
+        let req = parse(FULL);
+        let build = build_world(&req, [0.0, 18.0, 42.0]);
+        let s = &build.stats;
+        assert_eq!(s.terrain_chunks, 4);
+        assert!(s.terrain_tris > 1000);
+        assert!(s.water_verts > 1000);
+        assert!(s.sky_drives_lights);
+        assert!(build.sky_lights.is_some());
+        assert!(s.vegetation_instances > 0);
+        assert_eq!(s.crowd_pedestrians, 40);
+        assert_eq!(s.crowd_vehicles, 12);
+        assert_eq!(s.actors_character, 1);
+        assert_eq!(s.actors_ragdoll, 1);
+        assert_eq!(s.actors_cloth, 1);
+        assert!(s.actor_sim_steps > 0);
+        assert_eq!(s.streaming_cells, 36);
+        assert!(s.labels.contains(&"terrain:daemon-mesh"));
+        assert!(s.labels.contains(&"virtual-geometry:planned-only"));
+        assert!(!build.draws.is_empty());
+        for draw in &build.draws {
+            assert!(draw.model.triangle_count() > 0, "{}", draw.model.name);
+        }
+        let json = s.to_json();
+        assert!(json.starts_with("\"world\":{"));
+        assert!(json.contains("\"tier\":1"));
+    }
+
+    #[test]
+    fn legacy_payload_has_no_world() {
+        let root = crate::json::parse(r#"{"w":10,"h":10,"quads":[]}"#).unwrap();
+        assert!(parse_world(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_world_shapes_error_never_panic() {
+        for bad in [
+            r#"{"world":{"v":99}}"#,
+            r#"{"world":{"actors":[{"kind":"dragon","pos":[0,0,0]}]}}"#,
+            r#"{"world":{"actors":[{"kind":"cloth"}]}}"#,
+            r#"{"world":{"actors":"nope"}}"#,
+        ] {
+            let root = crate::json::parse(bad).unwrap();
+            assert!(parse_world(&root).is_err(), "accepted: {bad}");
+        }
+        // Wild numbers clamp instead of erroring.
+        let req = parse(
+            r#"{"world":{"tier":99,"terrain":{"size":99999,"chunks":99},
+                        "crowd":{"pedestrians":99999,"vehicles":99999}}}"#,
+        );
+        assert_eq!(req.tier, 2);
+        assert_eq!(req.terrain.as_ref().unwrap().chunks_per_side, 4);
+        let build = build_world(&req, [0.0, 10.0, 30.0]);
+        assert!(build.stats.crowd_pedestrians <= build.stats.crowd_ped_cap);
+        assert!(build.stats.crowd_vehicles <= build.stats.crowd_vehicle_cap);
+    }
+
+    #[test]
+    fn tier_scaling_is_monotonic() {
+        let mut counts = Vec::new();
+        for tier in [0u8, 1, 2] {
+            let req = parse(&FULL.replace("\"tier\":1", &format!("\"tier\":{tier}")));
+            let build = build_world(&req, [0.0, 18.0, 42.0]);
+            counts.push((
+                build.stats.terrain_tris,
+                build.stats.water_verts,
+                build.stats.crowd_ped_cap,
+            ));
+        }
+        assert!(counts[0].0 <= counts[1].0 && counts[1].0 <= counts[2].0);
+        assert!(counts[0].1 < counts[1].1 && counts[1].1 < counts[2].1);
+        assert!(counts[0].2 < counts[1].2 && counts[1].2 < counts[2].2);
+    }
+
+    #[test]
+    fn deterministic_same_seed_same_stats() {
+        let req = parse(FULL);
+        let a = build_world(&req, [0.0, 18.0, 42.0]).stats;
+        let b = build_world(&req, [0.0, 18.0, 42.0]).stats;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ragdoll_and_cloth_actually_move() {
+        // Zero impulse / zero wind vs pushed: vertex clouds differ.
+        let still = parse(
+            r#"{"world":{"tier":1,"actors":[
+                {"kind":"ragdoll","pos":[0,0,0],"impulse":[0,0,0],"simSeconds":0.6},
+                {"kind":"cloth","pos":[5,0,0],"wind":[0,0,0],"simSeconds":0.8}]}}"#,
+        );
+        let pushed = parse(
+            r#"{"world":{"tier":1,"actors":[
+                {"kind":"ragdoll","pos":[0,0,0],"impulse":[120,60,0],"simSeconds":0.6},
+                {"kind":"cloth","pos":[5,0,0],"wind":[8,0,4],"simSeconds":0.8}]}}"#,
+        );
+        let centroid_x = |req: &WorldRequest| -> f32 {
+            let build = build_world(req, [0.0, 5.0, 20.0]);
+            let (mut sum, mut n) = (0.0f32, 0usize);
+            for draw in &build.draws {
+                for mesh in &draw.model.meshes {
+                    for v in &mesh.vertices {
+                        sum += v.pos[0] + v.pos[2];
+                        n += 1;
+                    }
+                }
+            }
+            sum / n.max(1) as f32
+        };
+        assert!(
+            (centroid_x(&pushed) - centroid_x(&still)).abs() > 0.05,
+            "impulse/wind must move the simulated meshes"
+        );
+    }
+}

@@ -9,6 +9,11 @@
 //! rejects anything malformed with a reason, never a panic.
 //! Colour strings are interned by the caller (the daemon leaks
 //! one copy per distinct colour, bounded by the palette).
+//! v0.15.0: optional top-level "world" object (world.rs) —
+//! daemon-rendered terrain/water/sky/vegetation/crowd/actors
+//! with streaming/virtualized knobs; requires camera3d. Old
+//! daemons ignore the key; the reply's "world" stats block is
+//! the proof it rendered (absent = knob-mirror fallback).
 
 use std::collections::HashMap;
 
@@ -280,6 +285,8 @@ pub struct Frame {
     /// replace the cached set under the same id).
     pub static_scene: Option<(String, Vec<MeshInstanceReq>)>,
     pub use_static: Option<String>,
+    /// v0.15.0 world protocol request (world.rs).
+    pub world: Option<crate::world::WorldRequest>,
 }
 
 /// Cap on static + dynamic instances merged in one frame.
@@ -300,17 +307,20 @@ pub fn parse_frame(
         lights: None,
         static_scene: None,
         use_static: None,
+        world: None,
     };
     if !json.contains("\"meshes\"")
         && !json.contains("\"camera3d\"")
         && !json.contains("\"lights\"")
         && !json.contains("\"staticScene\"")
         && !json.contains("\"useStatic\"")
+        && !json.contains("\"world\"")
     {
         return Ok(frame);
     }
     let root = crate::json::parse(json).map_err(|e| format!("frame payload: {e}"))?;
     frame.lights = parse_lights(&root)?;
+    frame.world = crate::world::parse_world(&root)?;
     if let Some(cam) = root.get("camera3d") {
         let eye = cam
             .get("eye")
@@ -380,6 +390,9 @@ pub fn parse_frame(
             .unwrap_or(0);
     if total > MAX_FRAME_INSTANCES {
         return Err(format!("too many instances ({total})"));
+    }
+    if frame.world.is_some() && frame.camera.is_none() {
+        return Err("world requires camera3d".into());
     }
     if (!frame.meshes.is_empty() || frame.static_scene.is_some() || frame.use_static.is_some())
         && frame.camera.is_none()
@@ -1117,5 +1130,31 @@ mod realism12_tests {
         assert_eq!(lights.quality.render_scale, 0.5, "floor clamp");
         assert!(!lights.adaptive.enabled);
         assert_eq!(lights.adaptive.target_ms, 250.0, "target clamp");
+    }
+
+    #[test]
+    fn parses_world_frame_and_requires_camera() {
+        let mut intern = HashMap::new();
+        let frame = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],
+                "camera3d":{"eye":[0,18,42],"target":[0,4,-40],"fov":62},
+                "world":{"v":1,"tier":1,"terrain":{"seed":7},
+                         "actors":[{"kind":"ragdoll","pos":[3,2,-22]}]}}"##,
+            &mut intern,
+        )
+        .unwrap();
+        let world = frame.world.expect("world parsed");
+        assert_eq!(world.tier, 1);
+        assert_eq!(world.actors.len(), 1);
+        // World without camera is a sender bug, rejected loudly.
+        let err = parse_frame(
+            r##"{"w":800,"h":600,"quads":[],"world":{"v":1,"tier":1}}"##,
+            &mut intern,
+        )
+        .unwrap_err();
+        assert!(err.contains("world requires camera3d"), "{err}");
+        // Legacy payload: world stays None.
+        let legacy = parse_frame(r##"{"w":800,"h":600,"quads":[]}"##, &mut intern).unwrap();
+        assert!(legacy.world.is_none());
     }
 }

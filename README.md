@@ -668,3 +668,22 @@ G0) still owed for everything; llvmpipe dispatch in CI is a
 correctness proof, not device performance. Showcase +
 benchmarks: `cargo run --features wgpu --example
 render_virtualized -- out.png` (software adapter labeled).
+
+## sevyn-gamed world protocol (v0.15.0)
+
+RENDER payloads may add an optional top-level `"world"` object
+(requires `camera3d`): terrain, water, sky, vegetation,
+crowd/traffic, character/ragdoll/cloth actors, and
+streaming/virtualized knobs, tier-scaled and capped. The daemon
+expands it into procedural meshes from the real v0.13/v0.14
+modules through the existing wgpu PBR path; the reply gains a
+`"world"` stats block with honest fallback labels, and STATUS
+reports `"worldProtocol":1,"engineVersion":"0.15.0"`. An old
+daemon ignores the key and renders none of it — absent stats
+mean knob-mirror fallback, never daemon-rendered. TS surface:
+`WorldRequest`, `worldQualityForTier`, `undergroundWorld` /
+`heroWorld` presets, `frameJsonWithWorld`, `worldLabel` in
+`ts/engine.ts`. Honest limits: CPU-merged vegetation/crowd,
+CPU-displaced water, gradient sky dome, stateless ragdoll/cloth
+re-sim, virtual-geometry/VT residency planned-only for
+procedural meshes; GF65 proof owed (llvmpipe labeled).

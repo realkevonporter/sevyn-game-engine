@@ -73,6 +73,7 @@ pub mod vehicle;
 pub mod virtual_geometry;
 pub mod virtual_texture;
 pub mod water_sky;
+pub mod world;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 
