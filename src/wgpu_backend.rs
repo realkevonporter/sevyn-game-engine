@@ -573,6 +573,13 @@ pub struct WgpuRenderer {
     /// the pass is off (shader gates on lights.misc.w).
     black_hdr_texture: wgpu::TextureView,
     pub info: AdapterInfo,
+    /// Last uncaptured wgpu error / device-lost reason
+    /// (v0.19.1). Without a handler wgpu panics on
+    /// validation/OOM errors — release panic=abort killed
+    /// sevyn-gamed mid-frame (GF65 flash-then-dark). The
+    /// handler records instead; render calls surface it as
+    /// Err so the daemon can fall back to software.
+    gpu_error: std::sync::Arc<Mutex<Option<String>>>,
     /// The adapter the device came from (surface capability
     /// checks for direct present).
     pub adapter: wgpu::Adapter,
@@ -1396,6 +1403,17 @@ pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 pub const LINEAR_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const SKY_LINEAR_DEPTH: f64 = 30000.0;
 
+/// Is this adapter software rendering? Cpu device type, or a
+/// known software rasterizer name (llvmpipe reports Cpu on GL
+/// but not on every Mesa version; lavapipe is Vulkan CPU).
+pub fn is_software_adapter(name: &str, device_type: wgpu::DeviceType) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let n = name.to_ascii_lowercase();
+    n.contains("llvmpipe") || n.contains("lavapipe") || n.contains("swiftshader")
+}
+
 fn request_adapter(instance: &wgpu::Instance, fallback: bool) -> Option<wgpu::Adapter> {
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1431,6 +1449,49 @@ impl WgpuRenderer {
         Self::with_instance(None)
     }
 
+    /// Renderer on a REAL software adapter only (v0.19.1):
+    /// GL backend only (Vulkan would pick the hardware GPU —
+    /// the old LIBGL_ALWAYS_SOFTWARE env fallback never
+    /// engaged on Vulkan, so a hardware render crash
+    /// crash-looped), enumerate adapters, require a
+    /// Cpu/llvmpipe one. No software adapter = honest Err
+    /// naming what was found, never silent hardware.
+    pub fn new_software() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::GL,
+            ..Default::default()
+        });
+        let adapters = instance.enumerate_adapters(wgpu::Backends::GL);
+        let mut seen: Vec<String> = Vec::new();
+        for adapter in adapters {
+            let ai = adapter.get_info();
+            seen.push(format!("{} {:?} {:?}", ai.name, ai.backend, ai.device_type));
+            if is_software_adapter(&ai.name, ai.device_type) {
+                return Self::from_adapter(adapter);
+            }
+        }
+        // force_fallback_adapter as a second chance (some
+        // drivers only expose llvmpipe that way), still
+        // verified software before use.
+        if let Some(adapter) = request_adapter(&instance, true) {
+            let ai = adapter.get_info();
+            if is_software_adapter(&ai.name, ai.device_type) {
+                return Self::from_adapter(adapter);
+            }
+            seen.push(format!("fallback {} {:?}", ai.name, ai.device_type));
+        }
+        Err(format!(
+            "no software (llvmpipe/Cpu) GL adapter; found [{}]",
+            seen.join(", ")
+        ))
+    }
+
+    /// Take the last uncaptured GPU error / device-lost
+    /// reason, if any (v0.19.1).
+    pub fn take_gpu_error(&self) -> Option<String> {
+        self.gpu_error.lock().ok().and_then(|mut g| g.take())
+    }
+
     /// Renderer bound to an existing wgpu Instance (direct
     /// swapchain present: the surface and device must share an
     /// instance). `instance` None = create our own.
@@ -1453,7 +1514,7 @@ impl WgpuRenderer {
             backend: format!("{:?}", ai.backend),
             name: ai.name.clone(),
             device_type: format!("{:?}", ai.device_type),
-            software: ai.device_type == wgpu::DeviceType::Cpu,
+            software: is_software_adapter(&ai.name, ai.device_type),
         };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -1471,6 +1532,39 @@ impl WgpuRenderer {
         ))
         .map_err(|e| format!("wgpu device request failed: {e}"))?;
 
+        // v0.19.1: uncaptured-error + device-lost handlers.
+        // Default wgpu behaviour panics on validation/OOM
+        // errors; with panic=abort that killed sevyn-gamed
+        // after ~one frame on the GF65 and the supervisor
+        // respawned into the same hardware crash forever.
+        // Record the reason instead; render calls return it
+        // as Err and the daemon falls back to software.
+        let gpu_error: std::sync::Arc<Mutex<Option<String>>> =
+            std::sync::Arc::new(Mutex::new(None));
+        {
+            let slot = gpu_error.clone();
+            device.on_uncaptured_error(Box::new(move |e: wgpu::Error| {
+                let msg = format!("gpu error: {e}");
+                eprintln!("GAMED {msg}");
+                if let Ok(mut g) = slot.lock() {
+                    if g.is_none() {
+                        *g = Some(msg);
+                    }
+                }
+            }));
+        }
+        {
+            let slot = gpu_error.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                let msg = format!("gpu device lost: {reason:?} {message}");
+                eprintln!("GAMED {msg}");
+                if let Ok(mut g) = slot.lock() {
+                    if g.is_none() {
+                        *g = Some(msg);
+                    }
+                }
+            });
+        }
         let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sevyn-game-quads"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -1909,6 +2003,7 @@ impl WgpuRenderer {
             gpu_models: Mutex::new(HashMap::new()),
             stats: Mutex::new(FrameStats::default()),
             info,
+            gpu_error,
             adapter,
         };
         // STATUS before the first frame must already report
@@ -2318,7 +2413,7 @@ impl WgpuRenderer {
     /// (row-major, alpha 255). Sky clears the frame.
     pub fn render(&self, quads: &[Quad], width: u32, height: u32) -> Result<Vec<u8>, String> {
         let instances = instances_from_draw_list(quads);
-        self.render_ops(
+        let out = self.render_ops(
             &instances,
             &[],
             None,
@@ -2326,7 +2421,20 @@ impl WgpuRenderer {
             width,
             height,
             None,
-        )
+        );
+        self.surface_gpu_error(out)
+    }
+
+    /// v0.19.1: an uncaptured wgpu error during a frame is
+    /// a frame Err (daemon falls back to software), not a
+    /// panic/abort. Poll first so async validation errors
+    /// delivered on completion are seen this frame.
+    fn surface_gpu_error<T>(&self, out: Result<T, String>) -> Result<T, String> {
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        if let Some(e) = self.take_gpu_error() {
+            return Err(e);
+        }
+        out
     }
 
     pub fn render_instances(
@@ -2363,7 +2471,8 @@ impl WgpuRenderer {
             return Err("mesh draws require a camera".into());
         }
         let instances = instances_from_draw_list(quads);
-        self.render_ops(&instances, draws, camera, lights, width, height, None)
+        let out = self.render_ops(&instances, draws, camera, lights, width, height, None);
+        self.surface_gpu_error(out)
     }
 
     /// Same frame rendered into an external view (direct
@@ -2383,16 +2492,18 @@ impl WgpuRenderer {
             return Err("mesh draws require a camera".into());
         }
         let instances = instances_from_draw_list(quads);
-        self.render_ops(
-            &instances,
-            draws,
-            camera,
-            lights,
-            width,
-            height,
-            Some((view, format)),
-        )
-        .map(|_| ())
+        let out = self
+            .render_ops(
+                &instances,
+                draws,
+                camera,
+                lights,
+                width,
+                height,
+                Some((view, format)),
+            )
+            .map(|_| ());
+        self.surface_gpu_error(out)
     }
 
     fn upload_texture(&self, tex: &crate::mesh::TextureImage) -> wgpu::TextureView {

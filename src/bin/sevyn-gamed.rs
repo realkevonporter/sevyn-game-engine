@@ -59,7 +59,17 @@
 //! in-process WgpuRenderer::new, cleared on success/clean
 //! failure; a marker left by a segfault/abort forces the
 //! labeled software-GL path on the next start instead of
-//! crashing on hardware again). STATUS engineVersion 0.19.0.
+//! crashing on hardware again).
+//! v0.19.1: marker covers RENDER, not just creation — kept
+//! until the first successful frame in this process (GF65:
+//! frame flashed then daemon died rendering, marker already
+//! cleared, respawn retried hardware forever). Software
+//! fallback is a real GL-only llvmpipe/Cpu adapter selection
+//! (env vars never engaged on Vulkan). Probe child renders
+//! a real mesh frame. Uncaptured wgpu errors/device-lost
+//! are recorded, returned as frame Err, and the daemon
+//! re-probes software-only in-process instead of aborting.
+//! STATUS engineVersion 0.19.1.
 //! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -169,7 +179,11 @@ struct Daemon {
     /// = final failure with both probe reasons, retried after a
     /// cooldown so a late-appearing GPU/driver can still heal.
     renderer: Option<Result<WgpuRenderer, String>>,
-    renderer_rx: Option<Receiver<Result<WgpuRenderer, String>>>,
+    renderer_rx: Option<Receiver<Result<(WgpuRenderer, RendererMode), String>>>,
+    /// Mode of the live renderer + whether it has rendered
+    /// a successful frame yet (v0.19.1 marker lifetime).
+    renderer_mode: Option<RendererMode>,
+    first_frame_done: bool,
     renderer_retry_at: Option<Instant>,
     segments: HashMap<u32, Segment>,
     intern: HashMap<String, &'static str>,
@@ -288,7 +302,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.19.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.19.1\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -353,7 +367,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.19.0\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.19.1\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -378,7 +392,7 @@ impl Daemon {
                 )
             }
             Some(Err(e)) => format!(
-                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.19.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.19.1\",\"pid\":{},{}}}",
                 json_escape(e),
                 std::process::id(),
                 self.present_label()
@@ -395,17 +409,24 @@ impl Daemon {
         if let Some(rx) = &self.renderer_rx {
             match rx.try_recv() {
                 Ok(result) => {
-                    match &result {
-                        Ok(r) => eprintln!(
-                            "GAMED renderer ready: backend={} device={} type={} software={}",
-                            r.info.backend, r.info.name, r.info.device_type, r.info.software
-                        ),
+                    match result {
+                        Ok((r, mode)) => {
+                            eprintln!(
+                                "GAMED renderer ready: backend={} device={} type={} software={} mode={}",
+                                r.info.backend, r.info.name, r.info.device_type, r.info.software,
+                                mode.label()
+                            );
+                            self.renderer_mode = Some(mode);
+                            self.first_frame_done = false;
+                            self.renderer = Some(Ok(r));
+                        }
                         Err(e) => {
                             eprintln!("GAMED no adapter: {e}; STATUS reports it, retry in 30s");
-                            self.renderer_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                            self.renderer_retry_at =
+                                Some(Instant::now() + Duration::from_secs(30));
+                            self.renderer = Some(Err(e));
                         }
                     }
-                    self.renderer = Some(result);
                     self.renderer_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -439,6 +460,36 @@ impl Daemon {
             Some(Err(e)) => Err(e.clone()),
             None => Err("game service probing GPU adapter".to_string()),
         }
+    }
+
+    /// v0.19.1: first successful frame clears the crash
+    /// marker — creation alone no longer does. A render
+    /// crash before this point leaves the marker, so the
+    /// next start forces software instead of crash-looping
+    /// hardware (GF65 flash-then-dark).
+    fn note_first_frame(&mut self) {
+        if !self.first_frame_done {
+            self.first_frame_done = true;
+            let marker = renderer_marker_path(&self.sock);
+            clear_renderer_marker(&marker);
+            eprintln!("GAMED first frame rendered; crash marker cleared");
+        }
+    }
+
+    /// v0.19.1: uncaptured GPU error / device lost during a
+    /// frame. Drop the renderer and re-probe in-process;
+    /// the still-present crash marker makes the re-probe
+    /// software-only after a hardware failure (and refuses
+    /// after a software failure). Daemon + socket stay up.
+    fn fail_renderer_gpu(&mut self, e: &str) {
+        eprintln!("GAMED renderer failed mid-frame: {e}; re-probing (marker forces fallback)");
+        self.present = None;
+        self.present_error = Some(e.to_string());
+        self.renderer = Some(Err(format!(
+            "game service restarting after GPU failure: {e}"
+        )));
+        self.renderer_mode = None;
+        self.renderer_retry_at = Some(Instant::now() + Duration::from_secs(1));
     }
 
     /// Pump networking, collecting events as JSON strings for
@@ -1086,6 +1137,7 @@ impl Daemon {
                 match self.render_present(&frame, &draws, &lights) {
                     Ok(frame_no) => {
                         self.frames += 1;
+                        self.note_first_frame();
                         let renderer = self.renderer_or_err().unwrap();
                         return format!(
                             "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]{}}}",
@@ -1104,12 +1156,23 @@ impl Daemon {
                     }
                 }
             }
-            let renderer = self.renderer_or_err().unwrap();
-            let rgba =
-                match renderer.render_frame(&frame.quads, &draws, frame.camera, &lights, w, h) {
-                    Ok(r) => r,
-                    Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
-                };
+            let render_result = {
+                let renderer = self.renderer_or_err().unwrap();
+                renderer.render_frame(&frame.quads, &draws, frame.camera, &lights, w, h)
+            };
+            let rgba = match render_result {
+                Ok(r) => r,
+                Err(e) => {
+                    if is_gpu_failure(&e) {
+                        self.fail_renderer_gpu(&e);
+                        return format!(
+                            "{{\"ok\":false,\"code\":\"game-restarting\",\"error\":\"{}\"}}",
+                            json_escape(&e)
+                        );
+                    }
+                    return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e));
+                }
+            };
             if !self.segments.contains_key(&id) {
                 match Segment::open(id) {
                     Ok(seg) => {
@@ -1120,8 +1183,9 @@ impl Daemon {
             }
             let seg = self.segments.get_mut(&id).unwrap();
             seg.publish(&rgba, w, h);
-            self.frames += 1;
             let frame_no = seg.frame_no;
+            self.frames += 1;
+            self.note_first_frame();
             let renderer = self.renderer_or_err().unwrap();
             return format!(
                 "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]{}}}",
@@ -1171,6 +1235,14 @@ fn serve_client(stream: UnixStream, daemon: &mut Daemon) {
     }
 }
 
+/// Frame errors that mean the GPU device itself failed
+/// (uncaptured wgpu error / device lost, wgpu_backend
+/// v0.19.1) vs a bad payload. Only these trigger the
+/// software re-probe.
+fn is_gpu_failure(e: &str) -> bool {
+    e.starts_with("gpu error:") || e.starts_with("gpu device lost:")
+}
+
 /// Run one adapter probe in a CHILD process (this same binary,
 /// --adapter-probe) so a driver panic/abort/segfault during
 /// Vulkan/EGL enumeration kills only the child. Returns Ok(info
@@ -1179,8 +1251,11 @@ fn serve_client(stream: UnixStream, daemon: &mut Daemon) {
 fn probe_child(software: bool) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--adapter-probe")
-        .stdin(std::process::Stdio::null())
+    cmd.arg("--adapter-probe");
+    if software {
+        cmd.arg("--software");
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if software {
@@ -1347,7 +1422,7 @@ fn renderer_plan(force_software: bool, marker: Option<RendererMode>) -> Renderer
 /// next start means creation crashed the daemon, and that
 /// start forces the labeled software path instead of crashing
 /// on hardware again (GF65 dark games, v0.19.0).
-fn create_renderer_safely(sock: &str) -> Result<WgpuRenderer, String> {
+fn create_renderer_safely(sock: &str) -> Result<(WgpuRenderer, RendererMode), String> {
     let force_software = std::env::var("SEVYN_GAMED_FORCE_SOFTWARE")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -1412,20 +1487,52 @@ fn create_renderer_safely(sock: &str) -> Result<WgpuRenderer, String> {
         RendererMode::Hardware
     };
     write_renderer_marker(&marker, mode);
-    let created = std::panic::catch_unwind(WgpuRenderer::new);
-    // Reached only on success or clean failure — a segfault or
-    // abort inside creation leaves the marker for the next start.
-    clear_renderer_marker(&marker);
+    let created = std::panic::catch_unwind(move || {
+        if software {
+            WgpuRenderer::new_software()
+        } else {
+            WgpuRenderer::new()
+        }
+    });
     match created {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(e)) => Err(format!(
-            "no wgpu adapter (probe passed but renderer creation failed: {e})"
-        )),
-        Err(_) => Err("no wgpu adapter (renderer creation panicked)".into()),
+        Ok(Ok(r)) => {
+            // v0.19.1: marker is NOT cleared here. It stays
+            // until the first successful frame
+            // (Daemon::note_first_frame); a render crash
+            // before that leaves it for the next start.
+            // Record the ACTUAL mode: a hardware-first probe
+            // on a software-only machine got llvmpipe, and
+            // its crash must not force a futile retry loop.
+            let actual = if r.info.software {
+                RendererMode::Software
+            } else {
+                RendererMode::Hardware
+            };
+            if software && actual != RendererMode::Software {
+                clear_renderer_marker(&marker);
+                return Err(format!(
+                    "no wgpu adapter (software path got non-software adapter {} {}; refusing silent hardware)",
+                    r.info.name, r.info.backend
+                ));
+            }
+            write_renderer_marker(&marker, actual);
+            Ok((r, actual))
+        }
+        Ok(Err(e)) => {
+            // Clean failure: no crash to remember.
+            clear_renderer_marker(&marker);
+            Err(format!(
+                "no wgpu adapter (probe passed but renderer creation failed: {e})"
+            ))
+        }
+        Err(_) => {
+            clear_renderer_marker(&marker);
+            Err("no wgpu adapter (renderer creation panicked)".into())
+        }
     }
 }
 
-fn spawn_renderer_probe(sock: String) -> Receiver<Result<WgpuRenderer, String>> {
+fn spawn_renderer_probe(sock: String) -> Receiver<Result<(WgpuRenderer, RendererMode), String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(create_renderer_safely(&sock));
@@ -1539,14 +1646,70 @@ fn claim_socket(sock: &str) -> Result<UnixListener, ClaimError> {
 /// Exit 0 = adapter works, 2 = clean no-adapter. A driver
 /// crash takes this process down with a signal, which the
 /// parent daemon reports honestly instead of dying with it.
-fn adapter_probe() -> i32 {
-    match std::panic::catch_unwind(WgpuRenderer::new) {
+fn adapter_probe(software: bool) -> i32 {
+    let created = std::panic::catch_unwind(move || {
+        if software {
+            WgpuRenderer::new_software()
+        } else {
+            WgpuRenderer::new()
+        }
+    });
+    match created {
         Ok(Ok(r)) => {
-            println!(
-                "PROBE_OK backend={} device={} type={} software={}",
-                r.info.backend, r.info.name, r.info.device_type, r.info.software
-            );
-            0
+            if software && !r.info.software {
+                println!(
+                    "PROBE_ERR software path got non-software adapter {} {}",
+                    r.info.name, r.info.backend
+                );
+                return 2;
+            }
+            // v0.19.1: probe RENDERS a real mesh frame (coin
+            // glTF, shadow/post path), not just creation —
+            // the GF65 daemon created fine and died rendering.
+            // A crash here kills only this child; the parent
+            // falls back to software.
+            let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let model = sevyn_game_engine::gltf::load_model_embedded(
+                    "coin.glb",
+                    &sevyn_game_engine::showcase::coin_glb(),
+                )?;
+                let draws = vec![MeshDraw {
+                    model: &model,
+                    cache_key: 1,
+                    transform: mat_instance([0.0, 0.9, -8.0], 0.5, 0.0, 1.0),
+                    wireframe: false,
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    sort_z: -8.0,
+                    cast_shadow: true,
+                    paint: [1.0, 1.0, 1.0],
+                    neon: [0.0, 0.0, 0.0],
+                    skin_palettes: Vec::new(),
+                    prev_transform: None,
+                }];
+                let camera = sevyn_game_engine::mesh::Camera3d::runner(0.0, 62.0);
+                r.render_frame(&[], &draws, Some(camera), &SceneLights::default(), 320, 240)
+            }));
+            match frame {
+                Ok(Ok(rgba)) if rgba.len() == 320 * 240 * 4 => {
+                    println!(
+                        "PROBE_OK backend={} device={} type={} software={} frame=320x240",
+                        r.info.backend, r.info.name, r.info.device_type, r.info.software
+                    );
+                    0
+                }
+                Ok(Ok(rgba)) => {
+                    println!("PROBE_ERR probe frame wrong size {}", rgba.len());
+                    2
+                }
+                Ok(Err(e)) => {
+                    println!("PROBE_ERR probe frame failed: {e}");
+                    2
+                }
+                Err(_) => {
+                    println!("PROBE_ERR probe frame panicked");
+                    2
+                }
+            }
         }
         Ok(Err(e)) => {
             println!("PROBE_ERR {e}");
@@ -1664,7 +1827,7 @@ fn main() {
         std::process::exit(sevyn_game_engine::cook::run_cli(&args[2..]));
     }
     if args.iter().any(|a| a == "--adapter-probe") {
-        std::process::exit(adapter_probe());
+        std::process::exit(adapter_probe(args.iter().any(|a| a == "--software")));
     }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest());
@@ -1704,6 +1867,8 @@ fn main() {
         renderer: None,
         renderer_rx: Some(spawn_renderer_probe(sock.clone())),
         renderer_retry_at: None,
+        renderer_mode: None,
+        first_frame_done: false,
         segments: HashMap::new(),
         intern: HashMap::new(),
         frames: 0,
@@ -1813,6 +1978,14 @@ mod tests {
         std::fs::write(&marker, "???\n").unwrap();
         assert_eq!(read_renderer_marker(&marker), Some(RendererMode::Hardware));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gpu_failure_classification() {
+        assert!(is_gpu_failure("gpu error: validation"));
+        assert!(is_gpu_failure("gpu device lost: Destroyed x"));
+        assert!(!is_gpu_failure("mesh draws require a camera"));
+        assert!(!is_gpu_failure("unknown static scene x"));
     }
 
     #[test]
