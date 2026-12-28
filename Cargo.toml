@@ -92,3 +92,7 @@ required-features = ["wgpu"]
 [[example]]
 name = "render_vehicle_actor"
 required-features = ["wgpu"]
+
+[[example]]
+name = "profile_both"
+required-features = ["wgpu"]
