@@ -45,13 +45,13 @@ fn main() {
         .iter()
         .map(|wd| MeshDraw {
             model: &wd.model,
-            cache_key: 0,
+            cache_key: wd.cache_key,
             transform: mat_instance([0.0, 0.0, 0.0], 0.0, 0.0, 1.0),
             wireframe: false,
             tint: [1.0; 4],
             sort_z: wd.sort_z,
             cast_shadow: wd.cast_shadow,
-            paint: [1.0; 3],
+            paint: wd.paint,
             neon: [0.0; 3],
             skin_palettes: Vec::new(),
             prev_transform: None,

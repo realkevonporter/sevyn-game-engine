@@ -85,7 +85,7 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
-              assert last.get("engineVersion") in (None, "0.19.1"), last
+              assert last.get("engineVersion") in (None, "0.20.0"), last
               if last.get("ok"):
                   assert os.path.exists(marker), "crash marker cleared before first frame (v0.19.1)"
               if last.get("ok"):
@@ -159,10 +159,11 @@ jobs:
           cargo run --features textures --bin sevyn-cook -- "$RUNNER_TEMP/underground-models/car-coupe.glb" --out "$RUNNER_TEMP/cooked-car"
           cargo run --example gen_sounds -- "$RUNNER_TEMP/underground-sounds" engine-high nitro night-loop
           ls -l "$RUNNER_TEMP/underground-sounds"
-      - name: Vehicle actor render (v0.18.0, llvmpipe screenshot)
+      - name: Underground polish render (v0.20.0, llvmpipe screenshot)
         run: |
           cargo run --features wgpu --example render_vehicle_actor -- "$RUNNER_TEMP/vehicle-actor.png" | tee "$RUNNER_TEMP/vehicle-actor.log"
           grep -q '"actorsVehicle":3' "$RUNNER_TEMP/vehicle-actor.log"
+          grep -q 'vegetation:flat-seated' "$RUNNER_TEMP/vehicle-actor.log"
           grep -q "lit_px=" "$RUNNER_TEMP/vehicle-actor.log" && ls -l "$RUNNER_TEMP/vehicle-actor.png" || grep -q "honest skip" "$RUNNER_TEMP/vehicle-actor.log"
       - name: Upload vehicle actor screenshot
         if: always()
