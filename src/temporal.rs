@@ -300,7 +300,10 @@ impl Default for DrsConfig {
     fn default() -> Self {
         DrsConfig {
             target_frame_ms: 33.3,
-            min_scale: 0.5,
+            // v0.21.0: 0.67 floor (was 0.5 — half-res
+            // bilinear was the Hero blur; feature cost
+            // sheds first now, CAS sharpening in composite).
+            min_scale: 0.67,
             max_scale: 1.0,
             deadband_frac: 0.06,
             max_step_down: 0.08,
@@ -824,12 +827,12 @@ mod tests {
         };
         let mut c = DrsController::new(cfg, 1.0);
         let heavy = run_drs(&mut c, 30.0, "neon", 200);
-        assert!(heavy < 0.8 && heavy >= 0.5, "drops under load: {heavy}");
+        assert!(heavy < 0.8 && heavy >= 0.67, "drops to 0.67 floor: {heavy}");
         let light = run_drs(&mut c, 8.0, "outskirts", 400);
         assert!(light > heavy + 0.1, "recovers: {light}");
         let back = c.update(16.7, "neon");
         assert!(
-            back < 0.75 && back < light - 0.2,
+            back < 0.85 && back < light - 0.1,
             "scene memory recalled (blend toward {heavy}): {back}"
         );
         // Deadband: on-target frames move nothing.
@@ -851,7 +854,7 @@ mod tests {
         };
         let mut c = DrsController::new(cfg, 0.55);
         run_drs(&mut c, 40.0, "city", 300);
-        assert_eq!(c.scale(), 0.5);
+        assert_eq!(c.scale(), 0.67, "0.67 floor");
         assert!(c.saturated_low());
         assert_eq!(choose_target_fps(120.0, true, 40.0), 120.0);
         assert_eq!(choose_target_fps(120.0, false, 70.0), 60.0);

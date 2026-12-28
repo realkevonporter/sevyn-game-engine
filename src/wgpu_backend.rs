@@ -479,6 +479,13 @@ pub struct FrameStats {
     pub virtualized_atlas_format_reason: &'static str,
     pub virtualized_transcoded_uploads: u64,
     pub virtualized_compression_saved_bytes: u64,
+    /// v0.21.0 draw submission: draws that reached the main
+    /// pass vs frustum-culled draws (Underground submitted
+    /// every building behind the camera, each with its own
+    /// render pass + bind groups).
+    pub draws_submitted: u32,
+    pub draws_culled: u32,
+    pub submeshes_submitted: u32,
 }
 
 impl FrameStats {
@@ -597,6 +604,92 @@ pub struct WgpuRenderer {
     /// The adapter the device came from (surface capability
     /// checks for direct present).
     pub adapter: wgpu::Adapter,
+    /// v0.21.0: one frame at a time through render_ops — the
+    /// uniform arenas + target pool are shared scratch, and
+    /// the daemon is single-threaded anyway. Serializing
+    /// here makes the arena offsets sound.
+    frame_lock: Mutex<()>,
+    /// v0.21.0 uniform arenas: every mesh/shadow uniform of
+    /// a frame packs into ONE buffer at dynamic offsets
+    /// (was: a create_buffer + write_buffer + bind group per
+    /// submesh per pass — ~10k creations/frame Underground,
+    /// the dominant CPU cost on GF65 and llvmpipe alike).
+    mesh_arena: Mutex<Option<UniformArena>>,
+    shadow_arena: Mutex<Option<UniformArena>>,
+    /// Shared identity bone palette (non-skinned draws).
+    identity_palette: wgpu::Buffer,
+    /// Cached bind groups for GPU-cached models:
+    /// (cache_key, submesh, kind 0=mesh 1=shadow). The
+    /// uniform content rides the dynamic offset, textures
+    /// are the model's own, palette is identity — so the
+    /// bind group is frame-invariant. Cleared when its
+    /// arena buffer is recreated (grow).
+    bind_cache: Mutex<HashMap<(u64, usize, u8), wgpu::BindGroup>>,
+    /// v0.21.0: daemon-side frame overhead (parse + world
+    /// expansion + SHM publish, previous frame) fed into
+    /// the adaptive sample — adaptation was blind to the
+    /// dominant Hero cost (cloth re-sim) because it only
+    /// saw render_ops time.
+    frame_overhead_ms: Mutex<f32>,
+}
+
+/// One growable uniform buffer packed per frame.
+struct UniformArena {
+    buffer: wgpu::Buffer,
+    capacity: u64,
+}
+
+/// Mesh uniform size in bytes (DrawUniforms: 96 f32).
+pub const MESH_UNIFORM_BYTES: u64 = 384;
+/// Shadow uniform size in bytes (80 = 20 f32).
+pub const SHADOW_UNIFORM_BYTES: u64 = 80;
+
+/// Frustum planes from a view-projection matrix
+/// (Gribb-Hartmann, wgpu clip space: z in [0, w]).
+/// Each plane is normalized (nx, ny, nz, d); a point is
+/// inside when dot(n, p) + d >= 0 for every plane.
+pub fn frustum_planes(vp: &Mat4) -> [[f32; 4]; 6] {
+    let row = |i: usize| [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]];
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    let combine = |a: [f32; 4], b: [f32; 4], sign: f32| {
+        let p = [
+            a[0] + sign * b[0],
+            a[1] + sign * b[1],
+            a[2] + sign * b[2],
+            a[3] + sign * b[3],
+        ];
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-8);
+        [p[0] / len, p[1] / len, p[2] / len, p[3] / len]
+    };
+    [
+        combine(r3, r0, 1.0),       // left
+        combine(r3, r0, -1.0),      // right
+        combine(r3, r1, 1.0),       // bottom
+        combine(r3, r1, -1.0),      // top
+        combine(r2, [0.0; 4], 1.0), // near (z >= 0)
+        combine(r3, r2, -1.0),      // far
+    ]
+}
+
+/// Bounding-sphere frustum test for one draw: model bounds
+/// centre transformed, radius scaled by the largest basis
+/// column length. Empty bounds = always visible (never
+/// cull what we cannot bound).
+pub fn sphere_in_frustum(planes: &[[f32; 4]; 6], model: &Model, transform: &Mat4) -> bool {
+    if model.bounds.is_empty() {
+        return true;
+    }
+    let center = mat_transform_point(transform, model.bounds.center());
+    let col_len = |c: usize| {
+        (transform[c * 4] * transform[c * 4]
+            + transform[c * 4 + 1] * transform[c * 4 + 1]
+            + transform[c * 4 + 2] * transform[c * 4 + 2])
+            .sqrt()
+    };
+    let radius = model.bounds.radius() * col_len(0).max(col_len(1)).max(col_len(2));
+    planes
+        .iter()
+        .all(|p| p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3] >= -radius)
 }
 
 const MESH_SHADER: &str = r#"
@@ -1401,6 +1494,23 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
   let scene = textureSample(src_tex, src_samp, in.uv).rgb;
   let bloom = textureSample(bloom_tex, src_samp, in.uv).rgb;
   var mapped = aces((scene + bloom * params.amount) * params.extra.x);
+  // v0.21.0 CAS-style sharpening for DRS upscale (params._pad
+  // = amount, 0 at native res): unsharp against the 4 render-
+  // texel neighbours, clamped to the neighbour min/max so
+  // it cannot halo. Half/0.67-res bilinear + TAA was the
+  // Hero softness; this is the presentation half of the fix
+  // (the other half: DRS floor 0.67 + cost sheds first).
+  if (params._pad > 0.001) {
+    let t = params.texel;
+    let n0 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, 0.0)).rgb + bloom * params.amount) * params.extra.x);
+    let n1 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(t.x, 0.0)).rgb + bloom * params.amount) * params.extra.x);
+    let n2 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, t.y)).rgb + bloom * params.amount) * params.extra.x);
+    let n3 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(0.0, t.y)).rgb + bloom * params.amount) * params.extra.x);
+    let avg = (n0 + n1 + n2 + n3) * 0.25;
+    let lo = min(min(n0, n1), min(n2, n3));
+    let hi = max(max(n0, n1), max(n2, n3));
+    mapped = clamp(mapped + (mapped - avg) * params._pad, lo, hi);
+  }
   // v0.20.0 night grade (extra.w, atmosphere rigs only):
   // ACES desaturates; restore saturation + a gentle
   // contrast S so night city reads neon, not washed blue.
@@ -1710,7 +1820,8 @@ impl WgpuRenderer {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        // v0.21.0 uniform arena dynamic offset.
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -1849,7 +1960,7 @@ impl WgpuRenderer {
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: None,
                         },
                         count: None,
@@ -1994,6 +2105,19 @@ impl WgpuRenderer {
             });
             texture.create_view(&Default::default())
         };
+        let identity_palette = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("identity-palette"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        {
+            let mut bytes = Vec::with_capacity(64);
+            for f in mat_identity() {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            queue.write_buffer(&identity_palette, 0, &bytes);
+        }
         let postfx = crate::postfx::PostFx::new(&device);
         let rv = ReflectionVolumetric::new(&device);
         let renderer = Self {
@@ -2038,6 +2162,12 @@ impl WgpuRenderer {
             info,
             gpu_error,
             adapter,
+            frame_lock: Mutex::new(()),
+            mesh_arena: Mutex::new(None),
+            shadow_arena: Mutex::new(None),
+            identity_palette,
+            bind_cache: Mutex::new(HashMap::new()),
+            frame_overhead_ms: Mutex::new(0.0),
         };
         // STATUS before the first frame must already report
         // the adaptive seed/config, not FrameStats defaults.
@@ -2759,6 +2889,186 @@ impl WgpuRenderer {
         gpu
     }
 
+    /// v0.21.0: daemon frame overhead (parse/expansion/
+    /// publish) added to the adaptive sample. Set before
+    /// each RENDER with the previous frame's overhead.
+    pub fn set_frame_overhead_ms(&self, ms: f32) {
+        if ms.is_finite() && ms >= 0.0 {
+            *self.frame_overhead_ms.lock().unwrap() = ms;
+        }
+    }
+
+    /// Ensure a uniform arena holds `bytes`; returns a clone
+    /// of its buffer. Recreating (grow) clears that kind's
+    /// cached bind groups — they referenced the old buffer.
+    fn arena_buffer(
+        &self,
+        arena: &Mutex<Option<UniformArena>>,
+        bytes: u64,
+        kind: u8,
+        label: &'static str,
+    ) -> wgpu::Buffer {
+        let mut slot = arena.lock().unwrap();
+        let need = bytes.max(64 * 1024).next_power_of_two();
+        let recreate = match &*slot {
+            Some(a) => a.capacity < bytes,
+            None => true,
+        };
+        if recreate {
+            let capacity = match &*slot {
+                Some(a) => need.max(a.capacity * 2),
+                None => need,
+            };
+            *slot = Some(UniformArena {
+                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: capacity,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                capacity,
+            });
+            self.bind_cache
+                .lock()
+                .unwrap()
+                .retain(|(_, _, k), _| *k != kind);
+        }
+        slot.as_ref().unwrap().buffer.clone()
+    }
+
+    /// Mesh bind group for one submesh against the arena
+    /// buffer (dynamic offset supplies the uniform). Cached
+    /// for GPU-cached, non-skinned draws; created fresh for
+    /// dynamic models / real palettes.
+    fn mesh_bind_group(
+        &self,
+        arena: &wgpu::Buffer,
+        cache_key: u64,
+        sub_index: usize,
+        sub: &GpuSubMesh,
+        palette: Option<&wgpu::Buffer>,
+    ) -> wgpu::BindGroup {
+        if cache_key != 0 && palette.is_none() {
+            if let Some(hit) = self
+                .bind_cache
+                .lock()
+                .unwrap()
+                .get(&(cache_key, sub_index, 0))
+            {
+                return hit.clone();
+            }
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh-bind"),
+            layout: &self.mesh_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: arena,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(MESH_UNIFORM_BYTES),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        sub.texture_view.as_ref().unwrap_or(&self.white_texture),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        sub.mr_texture_view.as_ref().unwrap_or(&self.white_texture),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        sub.normal_texture_view
+                            .as_ref()
+                            .unwrap_or(&self.flat_normal_texture),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        sub.emissive_texture_view
+                            .as_ref()
+                            .unwrap_or(&self.white_texture),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: palette
+                        .unwrap_or(&self.identity_palette)
+                        .as_entire_binding(),
+                },
+            ],
+        });
+        if cache_key != 0 && palette.is_none() {
+            let mut cache = self.bind_cache.lock().unwrap();
+            if cache.len() > 8192 {
+                cache.clear();
+            }
+            cache.insert((cache_key, sub_index, 0), bind.clone());
+        }
+        bind
+    }
+
+    /// Shadow bind group (arena uniform + palette), cached
+    /// like mesh_bind_group.
+    fn shadow_bind_group(
+        &self,
+        arena: &wgpu::Buffer,
+        cache_key: u64,
+        sub_index: usize,
+        palette: Option<&wgpu::Buffer>,
+    ) -> wgpu::BindGroup {
+        if cache_key != 0 && palette.is_none() {
+            if let Some(hit) = self
+                .bind_cache
+                .lock()
+                .unwrap()
+                .get(&(cache_key, sub_index, 1))
+            {
+                return hit.clone();
+            }
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow-bind"),
+            layout: &self.shadow_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: arena,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(SHADOW_UNIFORM_BYTES),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: palette
+                        .unwrap_or(&self.identity_palette)
+                        .as_entire_binding(),
+                },
+            ],
+        });
+        if cache_key != 0 && palette.is_none() {
+            let mut cache = self.bind_cache.lock().unwrap();
+            if cache.len() > 8192 {
+                cache.clear();
+            }
+            cache.insert((cache_key, sub_index, 1), bind.clone());
+        }
+        bind
+    }
+
     /// Clustered-forward frame data (increment 2): unified
     /// point+spot storage lights, CPU cluster assignment
     /// (clustered.rs), flattened offsets/indices. Lights
@@ -3173,6 +3483,8 @@ impl WgpuRenderer {
         height: u32,
         target: Option<(&wgpu::TextureView, wgpu::TextureFormat)>,
     ) -> Result<Vec<u8>, String> {
+        // v0.21.0: serialize frames (shared uniform arenas).
+        let _frame_guard = self.frame_lock.lock().unwrap();
         let frame_start = std::time::Instant::now();
         if width == 0 || height == 0 || width > 3840 || height > 2160 {
             return Err(format!("bad frame size {width}x{height}"));
@@ -3631,12 +3943,15 @@ impl WgpuRenderer {
             draw: &'a MeshDraw<'a>,
             gpu: Arc<GpuModel>,
             bind_groups: Vec<wgpu::BindGroup>,
-            // Mirrored-camera bind groups for the planar pass
-            // (empty when planar is off; slice C).
-            planar_bind_groups: Vec<wgpu::BindGroup>,
-            shadow_binds: Vec<Vec<wgpu::BindGroup>>,
+            /// Dynamic offsets into the mesh uniform arena.
+            offsets: Vec<u32>,
+            planar_offsets: Vec<Option<u32>>,
+            shadow_binds: Vec<Vec<Option<wgpu::BindGroup>>>,
+            shadow_offsets: Vec<Vec<Option<u32>>>,
             _uniforms: Vec<wgpu::Buffer>,
             blend: bool,
+            visible: bool,
+            planar_visible: bool,
         }
         let aspect = render_w as f32 / render_h as f32;
         // TAA plan (temporal.rs): jitter only once history
@@ -3687,68 +4002,124 @@ impl WgpuRenderer {
             shadow_vps.push(shadow_vp);
         }
         shadow_vps.extend_from_slice(&spot_vps);
-        let mut prepared: Vec<Prepared> = Vec::new();
+        // v0.21.0 draw preparation: frustum-culled, uniforms
+        // packed into arenas at dynamic offsets, bind groups
+        // cached for GPU-cached models, shadow binds only for
+        // casters visible to that shadow map. Culled draws
+        // stay in `prepared` as markers (visible=false) so
+        // the painter quad interleave by sort_z is unchanged.
+        let main_planes = view_proj.map(|vp| frustum_planes(&vp));
+        let planar_planes = planar_vp.map(|vp| frustum_planes(&vp));
+        let shadow_planes: Vec<[[f32; 4]; 6]> = shadow_vps.iter().map(frustum_planes).collect();
+        let align = self
+            .device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(16) as u64;
+        let mesh_stride = MESH_UNIFORM_BYTES.div_ceil(align) * align;
+        let shadow_stride = SHADOW_UNIFORM_BYTES.div_ceil(align) * align;
+        // Upper-bound slot counts size the arenas once.
+        let total_submeshes: usize = draws.iter().map(|d| d.model.meshes.len()).sum();
+        let mesh_arena = self.arena_buffer(
+            &self.mesh_arena,
+            mesh_stride * (total_submeshes as u64 * 2).max(1),
+            0,
+            "mesh-uniform-arena",
+        );
+        let shadow_arena = self.arena_buffer(
+            &self.shadow_arena,
+            shadow_stride * (total_submeshes as u64 * shadow_vps.len() as u64).max(1),
+            1,
+            "shadow-uniform-arena",
+        );
+        let mut mesh_bytes: Vec<u8> = Vec::new();
+        let mut shadow_bytes: Vec<u8> = Vec::new();
+        let push_mesh_uniform = |bytes: &mut Vec<u8>, data: &[u8]| -> u32 {
+            let offset = bytes.len() as u32;
+            bytes.extend_from_slice(data);
+            bytes.resize(offset as usize + mesh_stride as usize, 0);
+            offset
+        };
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(draws.len());
+        let mut draws_culled = 0u32;
         for draw in draws {
+            let visible = main_planes
+                .map(|p| sphere_in_frustum(&p, draw.model, &draw.transform))
+                .unwrap_or(true);
+            let planar_visible = planar_planes
+                .map(|p| !draw.wireframe && sphere_in_frustum(&p, draw.model, &draw.transform))
+                .unwrap_or(false);
+            let shadow_visible: Vec<bool> = if draw.cast_shadow && !draw.wireframe {
+                shadow_planes
+                    .iter()
+                    .map(|p| sphere_in_frustum(p, draw.model, &draw.transform))
+                    .collect()
+            } else {
+                vec![false; shadow_vps.len()]
+            };
+            if !visible {
+                draws_culled += 1;
+            }
             let gpu = self.gpu_model(draw);
+            let blend = gpu
+                .submeshes
+                .iter()
+                .any(|s| s.alpha_mode == AlphaMode::Blend);
+            if !visible && !planar_visible && !shadow_visible.iter().any(|v| *v) {
+                prepared.push(Prepared {
+                    draw,
+                    gpu,
+                    bind_groups: Vec::new(),
+                    offsets: Vec::new(),
+                    planar_offsets: Vec::new(),
+                    shadow_binds: Vec::new(),
+                    shadow_offsets: Vec::new(),
+                    _uniforms: Vec::new(),
+                    blend,
+                    visible: false,
+                    planar_visible: false,
+                });
+                continue;
+            }
             let mvp = mat_mul(&view_proj.unwrap(), &draw.transform);
             let vel_mvp = mat_mul(&vel_view_proj.unwrap(), &draw.transform);
-            // Velocity: prev MVP from prev camera + prev object
-            // transform (None = current transform, so static
-            // objects get camera-motion-only velocity).
             let prev_mvp = mat_mul(
                 &prev_view_proj.unwrap(),
                 &draw.prev_transform.unwrap_or(draw.transform),
             );
             let planar_mvp = planar_vp.map(|vp| mat_mul(&vp, &draw.transform));
-            let mut bind_groups = Vec::new();
-            let mut planar_bind_groups = Vec::new();
-            let mut shadow_binds: Vec<Vec<wgpu::BindGroup>> =
+            let mut bind_groups = Vec::with_capacity(gpu.submeshes.len());
+            let mut offsets = Vec::with_capacity(gpu.submeshes.len());
+            let mut planar_offsets = Vec::with_capacity(gpu.submeshes.len());
+            let mut shadow_binds: Vec<Vec<Option<wgpu::BindGroup>>> =
+                shadow_vps.iter().map(|_| Vec::new()).collect();
+            let mut shadow_offsets: Vec<Vec<Option<u32>>> =
                 shadow_vps.iter().map(|_| Vec::new()).collect();
             let mut uniforms = Vec::new();
-            let mut blend = false;
-            for sub in &gpu.submeshes {
-                if sub.alpha_mode == AlphaMode::Blend {
-                    blend = true;
-                }
-                // GPU skinning palette for this submesh
-                // (increment 2): real joint matrices when the
-                // draw carries palettes for its skin, else a
-                // 1-entry identity dummy (flags.y = 0).
+            for (si, sub) in gpu.submeshes.iter().enumerate() {
                 let palette_mats: Option<&Vec<Mat4>> = sub
                     .skin
                     .and_then(|skin| draw.skin_palettes.get(skin))
                     .filter(|mats| !mats.is_empty());
                 let skin_enabled = palette_mats.is_some();
-                let mut palette_bytes: Vec<u8> = Vec::new();
-                match palette_mats {
-                    Some(mats) => {
-                        for m in mats {
-                            for f in m {
-                                palette_bytes.extend_from_slice(&f.to_le_bytes());
-                            }
-                        }
-                    }
-                    None => {
-                        for f in mat_identity() {
+                let palette_buf: Option<wgpu::Buffer> = palette_mats.map(|mats| {
+                    let mut palette_bytes: Vec<u8> = Vec::new();
+                    for m in mats {
+                        for f in m {
                             palette_bytes.extend_from_slice(&f.to_le_bytes());
                         }
                     }
-                }
-                let palette_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("bone-palette"),
-                    size: palette_bytes.len() as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
+                    let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("bone-palette"),
+                        size: palette_bytes.len() as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&buf, 0, &palette_bytes);
+                    buf
                 });
-                self.queue.write_buffer(&palette_buf, 0, &palette_bytes);
-                // One bind group per pass: main (mvp + prev_mvp
-                // for velocity) and planar (mirrored mvp, prev
-                // = itself; dummy MRT contents unused there).
-                let make_bind = |bind_mvp: &Mat4,
-                                 bind_prev_mvp: &Mat4,
-                                 bind_vel_mvp: &Mat4,
-                                 uniforms: &mut Vec<wgpu::Buffer>| {
-                    let mut data: Vec<u8> = Vec::with_capacity(320);
+                let make_data = |bind_mvp: &Mat4, bind_prev_mvp: &Mat4, bind_vel_mvp: &Mat4| {
+                    let mut data: Vec<u8> = Vec::with_capacity(MESH_UNIFORM_BYTES as usize);
                     for f in bind_mvp.iter().chain(draw.transform.iter()) {
                         data.extend_from_slice(&f.to_le_bytes());
                     }
@@ -3804,112 +4175,84 @@ impl WgpuRenderer {
                     for f in bind_vel_mvp {
                         data.extend_from_slice(&f.to_le_bytes());
                     }
-                    let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("mesh-uniform"),
-                        size: data.len() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    self.queue.write_buffer(&uniform, 0, &data);
-                    let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("mesh-bind"),
-                        layout: &self.mesh_bind_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniform.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.texture_view.as_ref().unwrap_or(&self.white_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.mr_texture_view.as_ref().unwrap_or(&self.white_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.normal_texture_view
-                                        .as_ref()
-                                        .unwrap_or(&self.flat_normal_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(
-                                    sub.emissive_texture_view
-                                        .as_ref()
-                                        .unwrap_or(&self.white_texture),
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 6,
-                                resource: palette_buf.as_entire_binding(),
-                            },
-                        ],
-                    });
-                    uniforms.push(uniform);
-                    bind
+                    data
                 };
-                bind_groups.push(make_bind(&mvp, &prev_mvp, &vel_mvp, &mut uniforms));
-                if let Some(pmvp) = &planar_mvp {
-                    planar_bind_groups.push(make_bind(pmvp, pmvp, pmvp, &mut uniforms));
-                }
-                // One shadow uniform per shadow map.
+                bind_groups.push(self.mesh_bind_group(
+                    &mesh_arena,
+                    draw.cache_key,
+                    si,
+                    sub,
+                    palette_buf.as_ref(),
+                ));
+                offsets.push(push_mesh_uniform(
+                    &mut mesh_bytes,
+                    &make_data(&mvp, &prev_mvp, &vel_mvp),
+                ));
+                planar_offsets.push(if planar_visible {
+                    planar_mvp.map(|pmvp| {
+                        push_mesh_uniform(&mut mesh_bytes, &make_data(&pmvp, &pmvp, &pmvp))
+                    })
+                } else {
+                    None
+                });
                 for (map_idx, vp) in shadow_vps.iter().enumerate() {
-                    let light_mvp = mat_mul(vp, &draw.transform);
-                    let mut sdata: Vec<u8> = Vec::with_capacity(80);
-                    for f in light_mvp {
-                        sdata.extend_from_slice(&f.to_le_bytes());
+                    if shadow_visible[map_idx] && sub.alpha_mode != AlphaMode::Blend {
+                        let light_mvp = mat_mul(vp, &draw.transform);
+                        let mut sdata: Vec<u8> = Vec::with_capacity(SHADOW_UNIFORM_BYTES as usize);
+                        for f in light_mvp {
+                            sdata.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [if skin_enabled { 1.0f32 } else { 0.0 }, 0.0, 0.0, 0.0] {
+                            sdata.extend_from_slice(&f.to_le_bytes());
+                        }
+                        let offset = shadow_bytes.len() as u32;
+                        shadow_bytes.extend_from_slice(&sdata);
+                        shadow_bytes.resize(offset as usize + shadow_stride as usize, 0);
+                        shadow_offsets[map_idx].push(Some(offset));
+                        shadow_binds[map_idx].push(Some(self.shadow_bind_group(
+                            &shadow_arena,
+                            draw.cache_key,
+                            si,
+                            palette_buf.as_ref(),
+                        )));
+                    } else {
+                        shadow_offsets[map_idx].push(None);
+                        shadow_binds[map_idx].push(None);
                     }
-                    for f in [if skin_enabled { 1.0f32 } else { 0.0 }, 0.0, 0.0, 0.0] {
-                        sdata.extend_from_slice(&f.to_le_bytes());
-                    }
-                    let suniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("shadow-uniform"),
-                        size: sdata.len() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    self.queue.write_buffer(&suniform, 0, &sdata);
-                    shadow_binds[map_idx].push(self.device.create_bind_group(
-                        &wgpu::BindGroupDescriptor {
-                            label: Some("shadow-bind"),
-                            layout: &self.shadow_bind_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: suniform.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: palette_buf.as_entire_binding(),
-                                },
-                            ],
-                        },
-                    ));
-                    uniforms.push(suniform);
                 }
-                uniforms.push(palette_buf);
+                if let Some(buf) = palette_buf {
+                    uniforms.push(buf);
+                }
             }
             prepared.push(Prepared {
                 draw,
                 gpu,
                 bind_groups,
-                planar_bind_groups,
+                offsets,
+                planar_offsets,
                 shadow_binds,
+                shadow_offsets,
                 _uniforms: uniforms,
                 blend,
+                visible,
+                planar_visible,
             });
+        }
+        if !mesh_bytes.is_empty() {
+            self.queue.write_buffer(&mesh_arena, 0, &mesh_bytes);
+        }
+        if !shadow_bytes.is_empty() {
+            self.queue.write_buffer(&shadow_arena, 0, &shadow_bytes);
+        }
+        {
+            let mut stats = self.stats.lock().unwrap();
+            stats.draws_culled = draws_culled;
+            stats.draws_submitted = prepared.iter().filter(|p| p.visible).count() as u32;
+            stats.submeshes_submitted = prepared
+                .iter()
+                .filter(|p| p.visible)
+                .map(|p| p.gpu.submeshes.len() as u32)
+                .sum();
         }
         // Increment-2 frame stats (declared counts).
         {
@@ -3987,7 +4330,21 @@ impl WgpuRenderer {
                     if sub.alpha_mode == AlphaMode::Blend {
                         continue;
                     }
-                    pass.set_bind_group(0, &prep.shadow_binds[map_idx][si], &[]);
+                    // v0.21.0: None = caster culled from this
+                    // shadow map (or draw fully culled).
+                    let (Some(bind), Some(offset)) = (
+                        prep.shadow_binds
+                            .get(map_idx)
+                            .and_then(|v| v.get(si))
+                            .and_then(|b| b.as_ref()),
+                        prep.shadow_offsets
+                            .get(map_idx)
+                            .and_then(|v| v.get(si))
+                            .and_then(|o| *o),
+                    ) else {
+                        continue;
+                    };
+                    pass.set_bind_group(0, bind, &[offset]);
                     pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
                     pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..sub.index_count, 0, 0..1);
@@ -4146,17 +4503,20 @@ impl WgpuRenderer {
                 pass.set_bind_group(1, planar_bind, &[]);
                 for &mi in &mesh_order {
                     let prep = &prepared[mi];
-                    if prep.draw.wireframe {
+                    if prep.draw.wireframe || !prep.planar_visible {
                         continue;
                     }
                     for (si, sub) in prep.gpu.submeshes.iter().enumerate() {
+                        let Some(offset) = prep.planar_offsets[si] else {
+                            continue;
+                        };
                         let pipeline = if sub.double_sided {
                             &pipelines.mesh_double
                         } else {
                             &pipelines.mesh
                         };
                         pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &prep.planar_bind_groups[si], &[]);
+                        pass.set_bind_group(0, &prep.bind_groups[si], &[offset]);
                         pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
                         pass.set_index_buffer(sub.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..sub.index_count, 0, 0..1);
@@ -4262,7 +4622,12 @@ impl WgpuRenderer {
             // Painter interleave: quad batches + mesh draws by
             // z, all into HDR. Quads after the last mesh draw
             // are the HUD suffix (post-composite, below).
+            // v0.21.0: ONE mesh render pass for the whole
+            // scene (was: begin_render_pass per draw — 235
+            // passes/frame Underground). The pass only breaks
+            // when a painter quad batch interleaves.
             let mut quad_at = 0usize;
+            let mut mesh_pass: Option<wgpu::RenderPass<'static>> = None;
             for &mi in &mesh_order {
                 let prep = &prepared[mi];
                 let mut to = quad_at;
@@ -4270,6 +4635,7 @@ impl WgpuRenderer {
                     to += 1;
                 }
                 if to > quad_at {
+                    drop(mesh_pass.take());
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("sevyn-game-quads-hdr"),
                         color_attachments: &[
@@ -4316,54 +4682,64 @@ impl WgpuRenderer {
                     pass.draw(0..6, quad_at as u32..to as u32);
                 }
                 quad_at = to;
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("sevyn-game-mesh"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: hdr_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
+                if !prep.visible {
+                    continue;
+                }
+                if mesh_pass.is_none() {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("sevyn-game-mesh"),
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: hdr_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: normal_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: velocity_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: linear_depth_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                        ],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth_view,
+                            depth_ops: Some(wgpu::Operations {
                                 load: wgpu::LoadOp::Load,
                                 store: wgpu::StoreOp::Store,
-                            },
+                            }),
+                            stencil_ops: None,
                         }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: normal_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: velocity_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: linear_depth_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                pass.set_bind_group(1, &lights_bind, &[]);
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_bind_group(1, &lights_bind, &[]);
+                    // forget_lifetime: pass must survive loop
+                    // iterations; dropped before any other
+                    // encoder use (quad batch / scene end).
+                    mesh_pass = Some(pass.forget_lifetime());
+                }
+                let pass = mesh_pass.as_mut().unwrap();
                 for (si, sub) in prep.gpu.submeshes.iter().enumerate() {
                     let pipeline = if prep.draw.wireframe {
                         &pipelines.wire
@@ -4373,7 +4749,7 @@ impl WgpuRenderer {
                         &pipelines.mesh
                     };
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &prep.bind_groups[si], &[]);
+                    pass.set_bind_group(0, &prep.bind_groups[si], &[prep.offsets[si]]);
                     pass.set_vertex_buffer(0, sub.vertex_buf.slice(..));
                     if prep.draw.wireframe {
                         pass.set_index_buffer(
@@ -4387,6 +4763,7 @@ impl WgpuRenderer {
                     }
                 }
             }
+            drop(mesh_pass);
             let scene_ms = scene_start.elapsed().as_secs_f32() * 1000.0;
             let post_start = std::time::Instant::now();
             // --- Post: SSAO (4) -> volumetrics (5) -> motion
@@ -4636,11 +5013,15 @@ impl WgpuRenderer {
                              dst: &wgpu::TextureView,
                              texel: [f32; 2],
                              amount: f32,
+                             sharpen: f32,
                              extra: [f32; 4],
                              load: wgpu::LoadOp<wgpu::Color>,
                              uniforms: &mut Vec<wgpu::Buffer>| {
                 let mut data: Vec<u8> = Vec::with_capacity(32);
-                for f in [texel[0], texel[1], amount, 0.0].into_iter().chain(extra) {
+                for f in [texel[0], texel[1], amount, sharpen]
+                    .into_iter()
+                    .chain(extra)
+                {
                     data.extend_from_slice(&f.to_le_bytes());
                 }
                 let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -4734,6 +5115,7 @@ impl WgpuRenderer {
                     &views[0],
                     [1.0 / render_w as f32, 1.0 / render_h as f32],
                     BLOOM_THRESHOLD,
+                    0.0,
                     [0.0; 4],
                     wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     &mut post_uniforms,
@@ -4748,6 +5130,7 @@ impl WgpuRenderer {
                         &self.black_texture,
                         &views[level],
                         [1.0 / sw as f32, 1.0 / sh as f32],
+                        0.0,
                         0.0,
                         [0.0; 4],
                         wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -4765,6 +5148,7 @@ impl WgpuRenderer {
                         &views[level - 1],
                         [0.0, 0.0],
                         0.7,
+                        0.0,
                         [0.0; 4],
                         wgpu::LoadOp::Load,
                         &mut post_uniforms,
@@ -4794,11 +5178,18 @@ impl WgpuRenderer {
                 view,
                 [1.0 / render_w as f32, 1.0 / render_h as f32],
                 if bloom_on { lights.bloom * 0.62 } else { 0.0 },
+                // CAS sharpening amount (v0.21.0): 0 at
+                // native, ramps with DRS downscale.
+                if quality.render_scale >= 0.99 {
+                    0.0
+                } else {
+                    ((1.0 - quality.render_scale) * 1.6).clamp(0.15, 0.65)
+                },
                 [
                     exposure,
                     vignette,
                     if output_srgb { 1.0 } else { 0.0 },
-                    if lights.fog_density > 0.0 { 1.0 } else { 0.0 } // grade = fog/night rigs only, bloom toggle must not regrade,
+                    if lights.fog_density > 0.0 { 1.0 } else { 0.0 }, // grade = fog/night rigs only, bloom toggle must not regrade,
                 ],
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 &mut post_uniforms,
@@ -4898,7 +5289,13 @@ impl WgpuRenderer {
                 .unwrap()
                 .update(frame_ms, lights.planar_budget_ms);
             self.sync_planar_stats();
-            self.adaptive.lock().unwrap().update(frame_ms);
+            // v0.21.0: sample includes daemon overhead
+            // (parse/expansion/publish) — adaptation was
+            // blind to Hero's dominant cost.
+            self.adaptive
+                .lock()
+                .unwrap()
+                .update(frame_ms + *self.frame_overhead_ms.lock().unwrap());
             self.sync_adaptive_stats();
             return Ok(Vec::new());
         };
@@ -4927,7 +5324,13 @@ impl WgpuRenderer {
             .unwrap()
             .update(frame_ms, lights.planar_budget_ms);
         self.sync_planar_stats();
-        self.adaptive.lock().unwrap().update(frame_ms);
+        // v0.21.0: sample includes daemon overhead
+        // (parse/expansion/publish) — adaptation was
+        // blind to Hero's dominant cost.
+        self.adaptive
+            .lock()
+            .unwrap()
+            .update(frame_ms + *self.frame_overhead_ms.lock().unwrap());
         self.sync_adaptive_stats();
         for px in out.chunks_exact_mut(4) {
             px[3] = 255;

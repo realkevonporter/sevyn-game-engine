@@ -58,7 +58,8 @@ pub struct RenderQuality {
     pub spot_shadow_count: u32,
     /// Spot shadow map edge (px).
     pub spot_shadow_size: u32,
-    /// Internal render resolution scale 0.5..=1.0: scene +
+    /// Internal render resolution scale 0.5..=1.0 (explicit
+    /// sender floor; DRS adaptation floors at 0.67): scene +
     /// post targets render at output*render_scale and the
     /// composite bilinear-upscales to the output size (HUD
     /// quads stay native). Tier presets keep 1.0 — only the

@@ -69,7 +69,7 @@
 //! a real mesh frame. Uncaptured wgpu errors/device-lost
 //! are recorded, returned as frame Err, and the daemon
 //! re-probes software-only in-process instead of aborting.
-//! STATUS engineVersion 0.20.0.
+//! STATUS engineVersion 0.21.0.
 //! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -204,6 +204,10 @@ struct Daemon {
     static_scenes: HashMap<String, Vec<sevyn_game_engine::protocol::MeshInstanceReq>>,
     /// v0.16 world session: actor sync + streaming residency.
     world_session: sevyn_game_engine::world::WorldSession,
+    /// v0.21.0: previous frame's daemon overhead (parse +
+    /// expansion + publish ms), fed to the renderer's
+    /// adaptive sample so it sees the whole frame cost.
+    last_overhead_ms: f32,
 }
 
 /// Live direct-present state: Wayland toplevel + wgpu surface
@@ -302,7 +306,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.20.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.21.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -367,7 +371,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.20.0\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.21.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -392,7 +396,7 @@ impl Daemon {
                 )
             }
             Some(Err(e)) => format!(
-                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.20.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.21.0\",\"pid\":{},{}}}",
                 json_escape(e),
                 std::process::id(),
                 self.present_label()
@@ -875,6 +879,7 @@ impl Daemon {
             return self.handle_present(json);
         }
         if let Some(rest) = line.strip_prefix("RENDER ") {
+            let render_t0 = Instant::now();
             let Some((id_s, json)) = rest.split_once(' ') else {
                 return "{\"ok\":false,\"error\":\"usage: RENDER <id> <json>\"}".into();
             };
@@ -1133,6 +1138,14 @@ impl Daemon {
                 lights.frame_index = self.frames;
             }
             self.pump_net();
+            // v0.21.0: overhead = everything before the
+            // renderer (parse/static/world expansion/model
+            // load/posing) + previous publish. Adaptive
+            // samples render + overhead from here on.
+            let pre_ms = render_t0.elapsed().as_secs_f32() * 1000.0;
+            if let Ok(renderer) = self.renderer_or_err() {
+                renderer.set_frame_overhead_ms(self.last_overhead_ms);
+            }
             // Direct swapchain when PRESENT is active: render
             // into the surface texture and present (vsync via
             // frame callback). Any surface failure drops back
@@ -1142,16 +1155,18 @@ impl Daemon {
                     Ok(frame_no) => {
                         self.frames += 1;
                         self.note_first_frame();
+                        self.last_overhead_ms = pre_ms;
                         let renderer = self.renderer_or_err().unwrap();
                         return format!(
-                            "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]{}}}",
+                            "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]{}{}}}",
                             frame_no,
                             json_escape(&renderer.info.backend),
                             json_escape(&renderer.info.name),
                             json_escape(&renderer.info.device_type),
                             renderer.info.software,
                             model_stats.join(","),
-                            world_fragment
+                            world_fragment,
+                            perf_fragment(renderer, pre_ms)
                         );
                     }
                     Err(e) => {
@@ -1185,25 +1200,50 @@ impl Daemon {
                     Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
                 }
             }
+            let publish_t0 = Instant::now();
             let seg = self.segments.get_mut(&id).unwrap();
             seg.publish(&rgba, w, h);
             let frame_no = seg.frame_no;
             self.frames += 1;
             self.note_first_frame();
+            self.last_overhead_ms = pre_ms + publish_t0.elapsed().as_secs_f32() * 1000.0;
             let renderer = self.renderer_or_err().unwrap();
             return format!(
-                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]{}}}",
+                "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]{}{}}}",
                 frame_no,
                 json_escape(&renderer.info.backend),
                 json_escape(&renderer.info.name),
                 json_escape(&renderer.info.device_type),
                 renderer.info.software,
                 model_stats.join(","),
-                world_fragment
+                world_fragment,
+                perf_fragment(renderer, self.last_overhead_ms)
             );
         }
         "{\"ok\":false,\"error\":\"unknown verb\"}".into()
     }
+}
+
+/// v0.21.0 perf fragment for RENDER replies: apps/HUD can
+/// show fps-side truth (EMA incl. daemon overhead, DRS
+/// scale, culling) instead of guessing.
+fn perf_fragment(renderer: &WgpuRenderer, overhead_ms: f32) -> String {
+    let st = renderer.frame_stats();
+    format!(
+        ",\"perf\":{{\"frameMsEma\":{},\"overheadMs\":{:.2},\"drsScale\":{:.3},\"renderScale\":{:.3},\"drawsSubmitted\":{},\"drawsCulled\":{},\"stepsDown\":{},\"lastStep\":{}}}",
+        st.adaptive_ema_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "null".to_string()),
+        overhead_ms,
+        st.drs_scale,
+        st.effective_quality.render_scale,
+        st.draws_submitted,
+        st.draws_culled,
+        st.adaptive_steps_down,
+        st.adaptive_last_step
+            .map(|v| format!("\"{v}\""))
+            .unwrap_or_else(|| "null".to_string()),
+    )
 }
 
 fn serve_client(stream: UnixStream, daemon: &mut Daemon) {
@@ -1881,6 +1921,7 @@ fn main() {
         net_events: Vec::new(),
         static_scenes: HashMap::new(),
         world_session: sevyn_game_engine::world::WorldSession::new(),
+        last_overhead_ms: 0.0,
         present: None,
         present_error: None,
     };

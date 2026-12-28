@@ -11,8 +11,19 @@
 //!   Discrete/other -> the sender ceiling untouched), so a
 //!   weak machine starts playable instead of stuttering its
 //!   way down, and a strong one starts at full quality.
-//! - Step down: EMA sustained above target*1.15 for
-//!   DOWN_FRAMES consecutive frames steps ONE feature down,
+//! - Step down: EMA sustained above target*1.15 steps
+//!   features down. v0.21.0 severity scaling: the worse the
+//!   miss, the faster it sheds (ratio >3: verdict in 2
+//!   frames, 3 rungs, 10-frame cooldown; ratio ~1.2: the
+//!   old 45-frame verdict, 1 rung, 90-frame cooldown) —
+//!   before this, DRS cratered resolution to 0.5 in ~14
+//!   frames while the feature ladder needed ~855 frames to
+//!   reach the floors, so Hero went blurry and Underground
+//!   stayed slow (its cost is fixed draw/post work that
+//!   resolution does not shed). DRS is gated to >=0.8 while
+//!   ladder rungs remain and floored at 0.67 overall
+//!   (composite CAS sharpening covers the rest): cost sheds
+//!   BEFORE resolution does.
 //!   in this order: planar scale -> volumetric steps/scale
 //!   -> SSAO scale -> motion-blur samples -> spot shadow
 //!   count/size (+ directional shadow size). Render scale
@@ -177,15 +188,16 @@ fn next_higher_u32(current: u32, ladder: &[u32], ceiling: u32) -> Option<u32> {
 }
 
 /// Tier0 floors: adaptation never goes below these (render
-/// scale floor 0.5 is its own; tier presets keep it 1.0 —
-/// only adaptation or an explicit sender value lowers it).
+/// scale floor 0.67 is its own, v0.21.0 — 0.5 bilinear was
+/// the Hero blur; tier presets keep it 1.0, only adaptation
+/// or an explicit sender value lowers it).
 fn floors() -> RenderQuality {
     RenderQuality::for_tier(0)
 }
 
 /// One step down in the documented order. Returns the
 /// feature name stepped, or None at the floor everywhere.
-fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
+fn step_down(q: &mut RenderQuality, allow_emergency: bool) -> Option<&'static str> {
     let f = floors();
     // SSR sheds first: most expensive per visible difference,
     // planar/env fallback already underneath it.
@@ -228,7 +240,11 @@ fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
         return Some("cluster-lights");
     }
     let count = next_lower_u32(q.spot_shadow_count, &[8, 4, 2], f.spot_shadow_count);
-    let atlas = next_lower_u32(q.shadow_atlas_size, &[4096, 2048, 1024], f.shadow_atlas_size);
+    let atlas = next_lower_u32(
+        q.shadow_atlas_size,
+        &[4096, 2048, 1024],
+        f.shadow_atlas_size,
+    );
     let spot_size = next_lower_u32(q.spot_shadow_size, &[1024, 512], f.spot_shadow_size);
     let shadow_size = next_lower_u32(q.shadow_map_size, &[2048, 1024], f.shadow_map_size);
     if count.is_some() || spot_size.is_some() || shadow_size.is_some() || atlas.is_some() {
@@ -255,11 +271,41 @@ fn step_down(q: &mut RenderQuality) -> Option<&'static str> {
         }
         return Some("spot-shadows");
     }
-    // Render scale is NOT a ladder rung anymore: the DRS
-    // controller (temporal.rs) owns it continuously while
-    // adaptive+drs are enabled. This ladder sheds feature
-    // cost; DRS sheds pixels. Saturated DRS + ladder at
-    // floor = the honest bottom.
+    // v0.21.0 emergency rungs: only under a severe miss
+    // (ratio > 2.5, caller-gated) and only after every
+    // feature reached its tier0 floor, the expensive post
+    // effects switch OFF in cost order instead of letting
+    // resolution crater below 0.67. Explicit sender-off
+    // (already 0) is untouched, and step_up restores each
+    // effect toward the ceiling when headroom returns —
+    // this is a load valve, not a quality verdict. Mild
+    // misses never reach here: floors are their bottom.
+    if allow_emergency {
+        if q.ssr_scale > 0.0 || q.ssr_steps > 0 {
+            q.ssr_scale = 0.0;
+            q.ssr_steps = 0;
+            return Some("ssr-off");
+        }
+        if q.planar_scale > 0.0 {
+            q.planar_scale = 0.0;
+            return Some("planar-off");
+        }
+        if q.volumetric_steps > 0 || q.volumetric_scale > 0.0 {
+            q.volumetric_steps = 0;
+            q.volumetric_scale = 0.0;
+            return Some("volumetric-off");
+        }
+        if q.motion_blur_samples > 0 {
+            q.motion_blur_samples = 0;
+            return Some("motion-off");
+        }
+        if q.ssao_scale > 0.0 {
+            q.ssao_scale = 0.0;
+            return Some("ssao-off");
+        }
+    }
+    // Render scale is NOT a ladder rung: DRS owns it
+    // (gated 0.8 while rungs remain, floored 0.67).
     None
 }
 
@@ -431,6 +477,19 @@ impl AdaptiveQuality {
         if config.enabled && config.drs_enabled && ceiling.taa_enabled {
             self.drs.config.target_frame_ms = config.target_ms;
             self.drs.config.max_scale = ceiling.render_scale;
+            // v0.21.0: resolution sheds LAST. While feature
+            // rungs remain above the tier0 floors, DRS may
+            // only dip to 0.8; once the ladder is exhausted
+            // it may reach the 0.67 floor. An explicit sender
+            // ceiling below either bound wins.
+            let mut probe = effective;
+            let severe = self
+                .ema_ms
+                .map(|ema| ema > config.target_ms * 2.5)
+                .unwrap_or(false);
+            let ladder_remains = step_down(&mut probe, severe).is_some();
+            let gate: f32 = if ladder_remains { 0.8 } else { 0.67 };
+            self.drs.config.min_scale = gate.min(ceiling.render_scale);
             effective.render_scale = self.drs.scale().min(ceiling.render_scale);
         } else {
             effective.render_scale = ceiling.render_scale;
@@ -524,13 +583,39 @@ impl AdaptiveQuality {
         if ema > target * DOWN_FACTOR {
             self.over_frames += 1;
             self.under_frames = 0;
-            if self.over_frames >= DOWN_FRAMES {
+            // v0.21.0 severity scaling: a 3x miss is not a
+            // 1.2x miss — verdict speed, rungs per verdict
+            // and cooldown all scale with the ratio, so
+            // feature cost sheds in tens of frames, before
+            // DRS (gated at 0.8 while rungs remain) craters
+            // resolution. Mild misses keep the old slow,
+            // oscillation-proof cadence.
+            let ratio = ema / target.max(1.0);
+            let (need, rungs, cooldown) = if ratio > 3.0 {
+                (2, 3, 10)
+            } else if ratio > 2.0 {
+                (6, 2, 20)
+            } else if ratio > 1.5 {
+                (15, 1, 40)
+            } else {
+                (DOWN_FRAMES, 1, DOWN_COOLDOWN)
+            };
+            if self.over_frames >= need {
                 self.over_frames = 0;
-                if let Some(feature) = step_down(&mut effective) {
+                let mut stepped = None;
+                for _ in 0..rungs {
+                    match step_down(&mut effective, ratio > 2.5) {
+                        Some(feature) => {
+                            stepped = Some(feature);
+                            self.steps_down += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if let Some(feature) = stepped {
                     self.effective = Some(effective);
-                    self.steps_down += 1;
                     self.last_step = Some(feature);
-                    self.cooldown_frames = DOWN_COOLDOWN;
+                    self.cooldown_frames = cooldown;
                     return Some(feature);
                 }
             }
@@ -646,7 +731,8 @@ mod tests {
         let ceiling = RenderQuality::for_tier(2);
         let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
         // Sustained 100 ms frames: walk the whole ladder.
-        let stepped = drive(&mut c, ceiling, 100.0, 4000);
+        // Mild miss (1.35x): single-rung cadence, order visible.
+        let stepped = drive(&mut c, ceiling, 45.0, 4000);
         assert_eq!(
             stepped,
             vec![
@@ -675,13 +761,21 @@ mod tests {
         assert_eq!(eff.motion_blur_samples, f.motion_blur_samples);
         assert_eq!(eff.spot_shadow_count, f.spot_shadow_count);
         assert_eq!(eff.shadow_map_size, f.shadow_map_size);
-        assert_eq!(eff.render_scale, 0.5, "DRS saturated at its floor");
+        assert_eq!(eff.render_scale, 0.67, "DRS saturated at its 0.67 floor");
         assert!(
             eff.ssao_scale > 0.0 && eff.planar_scale > 0.0,
             "never disables"
         );
-        // At the floor, more slow frames step nothing.
-        assert!(drive(&mut c, ceiling, 100.0, 500).is_empty());
+        // At the floor, mild misses step nothing; a severe
+        // miss (>2.5x) opens the emergency off-rungs.
+        assert!(drive(&mut c, ceiling, 45.0, 500).is_empty());
+        let emergency = drive(&mut c, ceiling, 200.0, 200);
+        assert!(emergency.contains(&"ssao-off"), "{emergency:?}");
+        assert_eq!(c.state().effective.ssr_scale, 0.0);
+        assert_eq!(c.state().effective.ssao_scale, 0.0, "all emergency off");
+        // Headroom restores effects toward the ceiling.
+        drive(&mut c, ceiling, 5.0, 8000);
+        assert_eq!(c.state().effective, ceiling, "emergency fully recovers");
     }
 
     #[test]
@@ -700,8 +794,8 @@ mod tests {
         assert_eq!(eff.planar_scale, 0.0);
         assert_eq!(eff.volumetric_steps, 0);
         assert_eq!(
-            eff.render_scale, 0.5,
-            "0.6 steps to floor, not above ceiling"
+            eff.render_scale, 0.6,
+            "explicit 0.6 ceiling is its own floor, never raised"
         );
     }
 
@@ -712,14 +806,13 @@ mod tests {
         // Inside the band (0.6..1.15 x target): no steps ever.
         assert!(drive(&mut c, ceiling, 30.0, 2000).is_empty());
         assert_eq!(c.state().effective, ceiling);
-        // Just over the down threshold but not sustained:
-        // brief spikes do not step.
-        assert!(drive(&mut c, ceiling, 60.0, DOWN_FRAMES - 5).is_empty());
-        // Sustained over: exactly one step, then cooldown
-        // blocks the next even though frames stay slow.
-        let first = drive(&mut c, ceiling, 60.0, 30);
+        // Mild miss (1.35x): brief spikes do not step; a
+        // sustained miss steps once, then cooldown blocks
+        // the next even though frames stay slow.
+        assert!(drive(&mut c, ceiling, 45.0, DOWN_FRAMES - 5).is_empty());
+        let first = drive(&mut c, ceiling, 45.0, 30);
         assert_eq!(first.len(), 1, "one step after sustained over: {first:?}");
-        assert!(drive(&mut c, ceiling, 60.0, DOWN_COOLDOWN - 10).is_empty());
+        assert!(drive(&mut c, ceiling, 45.0, DOWN_COOLDOWN - 10).is_empty());
     }
 
     #[test]
@@ -734,7 +827,11 @@ mod tests {
             "recovers to ceiling: {stepped:?}"
         );
         assert_eq!(stepped.first(), Some(&"spot-shadows"), "reverse order up");
-        assert_eq!(stepped.last(), Some(&"ssr"), "SSR sheds first, recovers last");
+        assert_eq!(
+            stepped.last(),
+            Some(&"ssr"),
+            "SSR sheds first, recovers last"
+        );
         assert!(c.state().steps_up > 0 && c.state().steps_down == 0);
         // At ceiling, headroom steps nothing.
         assert!(drive(&mut c, ceiling, 5.0, 1000).is_empty());
@@ -779,15 +876,22 @@ mod tests {
         let ceiling = RenderQuality::for_tier(2);
         let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
         // Slow frames: scale falls smoothly (not ladder
-        // rungs) well before the feature ladder finishes.
+        // rungs), gated at 0.8 while rungs remain (v0.21),
+        // then toward the 0.67 floor as the ladder empties.
         let mut scales = Vec::new();
-        for _ in 0..120 {
+        for _ in 0..600 {
             scales.push(c.configure(ceiling, on()).render_scale);
             c.update(60.0);
         }
         assert!(scales[0] == 1.0);
-        assert!(*scales.last().unwrap() < 0.85, "{scales:?}");
-        assert!(c.state().drs_adjustments > 3, "continuous adjustments");
+        assert!(*scales.last().unwrap() <= 0.8, "gated at 0.8: {scales:?}");
+        assert!(c.state().drs_adjustments >= 3, "continuous adjustments");
+        // Ladder eventually empties; gate lifts to 0.67.
+        for _ in 0..2000 {
+            c.configure(ceiling, on());
+            c.update(60.0);
+        }
+        assert_eq!(c.state().drs_scale, 0.67, "floor after ladder");
         // DRS off: scale pinned at ceiling however slow.
         let mut off = AdaptiveQuality::new(AdapterClass::Discrete);
         let cfg = AdaptiveConfig {
@@ -808,6 +912,31 @@ mod tests {
             assert_eq!(no_taa.configure(ceiling_no_taa, on()).render_scale, 1.0);
             no_taa.update(60.0);
         }
+    }
+
+    #[test]
+    fn severe_miss_sheds_cost_before_resolution() {
+        // v0.21.0: at 6x target the ladder reaches the
+        // floors in tens of frames (was ~855) and DRS never
+        // dips below 0.8 while rungs remain, nor below the
+        // 0.67 floor ever.
+        let ceiling = RenderQuality::for_tier(1);
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        let mut min_scale = 1.0f32;
+        for _ in 0..60 {
+            let eff = c.configure(ceiling, on());
+            min_scale = min_scale.min(eff.render_scale);
+            c.update(200.0);
+        }
+        let eff = c.state().effective;
+        let f = RenderQuality::for_tier(0);
+        assert!(
+            eff.ssao_scale <= f.ssao_scale,
+            "ladder at/past floor in 60f (emergency off allowed)"
+        );
+        assert_eq!(eff.ssr_steps, 0, "emergency SSR off at 6x miss");
+        assert!(c.state().steps_down >= 6, "multi-rung verdicts");
+        assert!(min_scale >= 0.67, "DRS floor held: {min_scale}");
     }
 
     #[test]

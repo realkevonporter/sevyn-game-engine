@@ -573,6 +573,35 @@ pub struct WorldSession {
     terrain_cache: Option<(u64, Arc<Model>, usize, Vec<usize>, usize)>,
     sky_cache: Option<(u64, Arc<Model>)>,
     vegetation_cache: Option<(u64, Arc<Model>, usize)>,
+    // v0.21.0 stateful actor sims: cloth/ragdoll were
+    // re-simulated from scratch EVERY frame (simSeconds at
+    // 60 Hz: Hero cloth alone measured 149 ms/frame on
+    // llvmpipe, expansion median 224 ms). With a session
+    // (the daemon path) the sim persists and steps only the
+    // frame dt; simSeconds is the one-time warmup. Without
+    // a session the stateless re-sim stays (deterministic
+    // single-frame renders/tests).
+    actor_sims: HashMap<String, ActorSim>,
+}
+
+/// Persistent cloth/ragdoll simulation for one actor
+/// (v0.21.0). Keyed by actor id, or kind+index when the
+/// sender sends no id. A param-key change or a >5 m
+/// teleport rebuilds + re-warms the sim.
+enum ActorSim {
+    Cloth {
+        cloth: Cloth,
+        key: u64,
+        last_pos: [f32; 3],
+        last_time: f32,
+    },
+    Ragdoll {
+        ragdoll: Ragdoll,
+        pose: Pose,
+        key: u64,
+        last_pos: [f32; 3],
+        last_time: f32,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1910,36 +1939,151 @@ pub fn build_world_session(
             ActorKind::Ragdoll => {
                 stats.actors_ragdoll += 1;
                 let pelvis = pos + Vec3::new(0.0, 0.95, 0.0);
-                let mut ragdoll = Ragdoll::humanoid(pelvis);
-                ragdoll.set_tier(tier);
-                ragdoll.colliders = vec![crate::ragdoll::RagdollCollider::ground(base[1])];
-                for cap in &mut ragdoll.weight_caps {
-                    *cap = actor.blend;
-                }
-                let rest = Pose::rest(&ragdoll.bones, pelvis);
-                ragdoll.activate(
-                    &rest,
-                    Vec3::ZERO,
-                    1, // chest
-                    Vec3::new(actor.impulse[0], actor.impulse[1], actor.impulse[2]),
-                );
-                let steps = ((actor.sim_seconds * 60.0).round() as usize).min(match tier {
+                let warmup_steps = ((actor.sim_seconds * 60.0).round() as usize).min(match tier {
                     0 => 30,
                     1 => 60,
                     _ => 120,
                 });
-                let mut pose = rest.clone();
-                for _ in 0..steps {
-                    pose = ragdoll.update(1.0 / 60.0, &rest);
-                }
-                stats.actor_sim_steps += steps;
+                // v0.21.0: session = persistent sim stepping
+                // frame dt; no session = stateless re-sim.
+                let sim_key = key_hash(&[
+                    11,
+                    tier as u64,
+                    fkey(actor.impulse[0]),
+                    fkey(actor.impulse[1]),
+                    fkey(actor.impulse[2]),
+                ]);
+                let sim_id = actor
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("ragdoll:{actor_idx}"));
+                let (bones, pose) = match session.as_deref_mut() {
+                    Some(sess) => {
+                        let fresh = match sess.actor_sims.get(&sim_id) {
+                            Some(ActorSim::Ragdoll { key, last_pos, .. }) => {
+                                *key != sim_key
+                                    || (base[0] - last_pos[0]).abs() > 5.0
+                                    || (base[1] - last_pos[1]).abs() > 5.0
+                                    || (base[2] - last_pos[2]).abs() > 5.0
+                            }
+                            _ => true,
+                        };
+                        if fresh {
+                            let mut ragdoll = Ragdoll::humanoid(pelvis);
+                            ragdoll.set_tier(tier);
+                            ragdoll.colliders =
+                                vec![crate::ragdoll::RagdollCollider::ground(base[1])];
+                            for cap in &mut ragdoll.weight_caps {
+                                *cap = actor.blend;
+                            }
+                            let rest = Pose::rest(&ragdoll.bones, pelvis);
+                            ragdoll.activate(
+                                &rest,
+                                Vec3::ZERO,
+                                1,
+                                Vec3::new(actor.impulse[0], actor.impulse[1], actor.impulse[2]),
+                            );
+                            let mut pose = rest.clone();
+                            for _ in 0..warmup_steps {
+                                pose = ragdoll.update(1.0 / 60.0, &rest);
+                            }
+                            stats.actor_sim_steps += warmup_steps;
+                            sess.actor_sims.insert(
+                                sim_id.clone(),
+                                ActorSim::Ragdoll {
+                                    ragdoll,
+                                    pose,
+                                    key: sim_key,
+                                    last_pos: base,
+                                    last_time: req.time_s,
+                                },
+                            );
+                        }
+                        match sess.actor_sims.get_mut(&sim_id) {
+                            Some(ActorSim::Ragdoll {
+                                ragdoll,
+                                pose,
+                                last_pos,
+                                last_time,
+                                ..
+                            }) => {
+                                if !fresh {
+                                    let delta = Vec3::new(
+                                        base[0] - last_pos[0],
+                                        base[1] - last_pos[1],
+                                        base[2] - last_pos[2],
+                                    );
+                                    if delta.length_sq() > 0.0 {
+                                        for p in &mut pose.positions {
+                                            *p = *p + delta;
+                                        }
+                                    }
+                                    for cap in &mut ragdoll.weight_caps {
+                                        *cap = actor.blend;
+                                    }
+                                    ragdoll.colliders =
+                                        vec![crate::ragdoll::RagdollCollider::ground(base[1])];
+                                    let dt = (req.time_s - *last_time).clamp(0.0, 0.05);
+                                    if dt > 0.0 {
+                                        let rest = Pose::rest(&ragdoll.bones, pelvis);
+                                        *pose = ragdoll.update(dt, &rest);
+                                        stats.actor_sim_steps += 1;
+                                    }
+                                    *last_pos = base;
+                                    *last_time = req.time_s;
+                                }
+                                (
+                                    ragdoll
+                                        .bones
+                                        .iter()
+                                        .map(|b| (b.parent, b.radius))
+                                        .collect::<Vec<_>>(),
+                                    pose.clone(),
+                                )
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    None => {
+                        let mut ragdoll = Ragdoll::humanoid(pelvis);
+                        ragdoll.set_tier(tier);
+                        ragdoll.colliders = vec![crate::ragdoll::RagdollCollider::ground(base[1])];
+                        for cap in &mut ragdoll.weight_caps {
+                            *cap = actor.blend;
+                        }
+                        let rest = Pose::rest(&ragdoll.bones, pelvis);
+                        ragdoll.activate(
+                            &rest,
+                            Vec3::ZERO,
+                            1,
+                            Vec3::new(actor.impulse[0], actor.impulse[1], actor.impulse[2]),
+                        );
+                        let mut pose = rest.clone();
+                        for _ in 0..warmup_steps {
+                            pose = ragdoll.update(1.0 / 60.0, &rest);
+                        }
+                        stats.actor_sim_steps += warmup_steps;
+                        (
+                            ragdoll
+                                .bones
+                                .iter()
+                                .map(|b| (b.parent, b.radius))
+                                .collect::<Vec<_>>(),
+                            pose,
+                        )
+                    }
+                };
                 let mut body = MeshBuilder::new();
-                for (i, bone) in ragdoll.bones.iter().enumerate() {
-                    if let Some(parent) = bone.parent {
-                        body.segment(pose.positions[parent], pose.positions[i], bone.radius);
+                for (i, (parent, radius)) in bones.iter().enumerate() {
+                    if let Some(parent) = parent {
+                        body.segment(pose.positions[*parent], pose.positions[i], *radius);
                     }
                 }
-                stats.labels.push("ragdoll:stateless-resim");
+                stats.labels.push(if session.is_some() {
+                    "ragdoll:stateful-session"
+                } else {
+                    "ragdoll:stateless-resim"
+                });
                 draws.push(WorldDraw::dynamic(
                     model(
                         "world-ragdoll",
@@ -1958,22 +2102,103 @@ pub fn build_world_session(
                 };
                 let spacing_x = actor.width_m / (cols - 1) as f32;
                 let origin = pos + Vec3::new(-actor.width_m / 2.0, actor.height_m, 0.0);
-                let mut cloth = Cloth::grid(cols, rows, spacing_x, origin, true);
-                cloth.set_tier(tier);
                 let env = ClothEnv {
                     wind: Vec3::new(actor.wind[0], actor.wind[1], actor.wind[2]),
                     ..ClothEnv::default()
                 };
-                let steps = ((actor.sim_seconds * 60.0).round() as usize).min(match tier {
+                let warmup_steps = ((actor.sim_seconds * 60.0).round() as usize).min(match tier {
                     0 => 30,
                     1 => 60,
                     _ => 120,
                 });
-                for _ in 0..steps {
-                    cloth.step(1.0 / 60.0, &env);
-                }
-                stats.actor_sim_steps += steps;
-                let positions = cloth.positions();
+                // v0.21.0: session = persistent cloth stepping
+                // frame dt (was: full simSeconds re-sim every
+                // frame, 149 ms on llvmpipe for Hero's cape).
+                let sim_key = key_hash(&[
+                    12,
+                    tier as u64,
+                    cols as u64,
+                    rows as u64,
+                    fkey(actor.width_m),
+                    fkey(actor.height_m),
+                ]);
+                let sim_id = actor
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("cloth:{actor_idx}"));
+                let (positions, triangles) = match session.as_deref_mut() {
+                    Some(sess) => {
+                        let fresh = match sess.actor_sims.get(&sim_id) {
+                            Some(ActorSim::Cloth { key, last_pos, .. }) => {
+                                *key != sim_key
+                                    || (base[0] - last_pos[0]).abs() > 5.0
+                                    || (base[1] - last_pos[1]).abs() > 5.0
+                                    || (base[2] - last_pos[2]).abs() > 5.0
+                            }
+                            _ => true,
+                        };
+                        if fresh {
+                            let mut cloth = Cloth::grid(cols, rows, spacing_x, origin, true);
+                            cloth.set_tier(tier);
+                            for _ in 0..warmup_steps {
+                                cloth.step(1.0 / 60.0, &env);
+                            }
+                            stats.actor_sim_steps += warmup_steps;
+                            sess.actor_sims.insert(
+                                sim_id.clone(),
+                                ActorSim::Cloth {
+                                    cloth,
+                                    key: sim_key,
+                                    last_pos: base,
+                                    last_time: req.time_s,
+                                },
+                            );
+                        }
+                        match sess.actor_sims.get_mut(&sim_id) {
+                            Some(ActorSim::Cloth {
+                                cloth,
+                                last_pos,
+                                last_time,
+                                ..
+                            }) => {
+                                if !fresh {
+                                    // Anchor follows the actor:
+                                    // translate the whole cloth by
+                                    // the pos delta, then step dt.
+                                    let delta = Vec3::new(
+                                        base[0] - last_pos[0],
+                                        base[1] - last_pos[1],
+                                        base[2] - last_pos[2],
+                                    );
+                                    if delta.length_sq() > 0.0 {
+                                        for p in &mut cloth.particles {
+                                            p.position = p.position + delta;
+                                            p.previous = p.previous + delta;
+                                        }
+                                    }
+                                    let dt = (req.time_s - *last_time).clamp(0.0, 0.05);
+                                    if dt > 0.0 {
+                                        cloth.step(dt, &env);
+                                        stats.actor_sim_steps += 1;
+                                    }
+                                    *last_pos = base;
+                                    *last_time = req.time_s;
+                                }
+                                (cloth.positions(), cloth.triangles.clone())
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    None => {
+                        let mut cloth = Cloth::grid(cols, rows, spacing_x, origin, true);
+                        cloth.set_tier(tier);
+                        for _ in 0..warmup_steps {
+                            cloth.step(1.0 / 60.0, &env);
+                        }
+                        stats.actor_sim_steps += warmup_steps;
+                        (cloth.positions(), cloth.triangles.clone())
+                    }
+                };
                 let mut vertices = Vec::with_capacity(positions.len());
                 for (idx, p) in positions.iter().enumerate() {
                     let col = idx % cols;
@@ -2005,14 +2230,17 @@ pub fn build_world_session(
                         ],
                     });
                 }
-                let indices: Vec<u32> = cloth
-                    .triangles
+                let indices: Vec<u32> = triangles
                     .iter()
                     .flat_map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
                     .collect();
                 let mut mesh = draw_mesh("world-cloth", vertices, indices, color, 0.9);
                 mesh.double_sided = true;
-                stats.labels.push("cloth:stateless-resim");
+                stats.labels.push(if session.is_some() {
+                    "cloth:stateful-session"
+                } else {
+                    "cloth:stateless-resim"
+                });
                 draws.push(WorldDraw::dynamic(
                     model("world-cloth", vec![mesh]),
                     base[2],
@@ -2711,5 +2939,36 @@ mod tests {
         );
         assert!(ymax > 1.0, "cabin top above body: ymax {ymax}");
         assert!(ymin > -0.05, "nothing below ground datum: ymin {ymin}");
+    }
+
+    #[test]
+    fn session_actors_step_dt_not_resim() {
+        // v0.21.0: first session frame warms up simSeconds;
+        // later frames step only frame dt (1 step each), and
+        // the labels say stateful. Stateless stays re-sim.
+        let frame = |t: f32| {
+            parse(&format!(
+                r#"{{"world":{{"tier":1,"time":{t},"actors":[
+                    {{"kind":"ragdoll","pos":[3,2,-22],"blend":0.8,"impulse":[60,40,0],"simSeconds":0.6}},
+                    {{"kind":"cloth","pos":[-3,4,-24],"wind":[3,0,1],"simSeconds":0.8}}]}}}}"#
+            ))
+        };
+        let mut session = WorldSession::new();
+        let b1 = build_world_session(&frame(10.0), [0.0, 5.0, 20.0], Some(&mut session));
+        assert!(
+            b1.stats.actor_sim_steps >= 80,
+            "warmup: {}",
+            b1.stats.actor_sim_steps
+        );
+        assert!(b1.stats.labels.contains(&"cloth:stateful-session"));
+        assert!(b1.stats.labels.contains(&"ragdoll:stateful-session"));
+        let b2 = build_world_session(&frame(10.016), [0.0, 5.0, 20.0], Some(&mut session));
+        assert_eq!(b2.stats.actor_sim_steps, 2, "dt steps only");
+        // Frozen time: no stepping, identical pose.
+        let b3 = build_world_session(&frame(10.016), [0.0, 5.0, 20.0], Some(&mut session));
+        assert_eq!(b3.stats.actor_sim_steps, 0);
+        let stateless = build_world(&frame(10.0), [0.0, 5.0, 20.0]);
+        assert!(stateless.stats.labels.contains(&"cloth:stateless-resim"));
+        assert!(stateless.stats.actor_sim_steps >= 80);
     }
 }
