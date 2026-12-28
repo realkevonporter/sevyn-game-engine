@@ -22,7 +22,7 @@ fn main() {
         "world":{"v":1,"tier":2,"time":4.0,
           "terrain":{"seed":7,"size":300,"amplitude":0,"center":[0,-40],"chunks":2},
           "vegetation":{"density":0.004,"seed":3,"maxInstances":300,"groundY":0,"center":[0,-40],"size":220},
-          "sky":{"timeHours":21.5,"latitude":41.76,"dayOfYear":200,"driveLights":true},
+          "sky":{"timeHours":19.4,"latitude":41.76,"dayOfYear":200,"driveLights":true},
           "actors":[
             {"id":"player","seq":10,"kind":"vehicle","pos":[-4,0,-2],"heading":0.35,
              "vel":[2,0,6],"color":[0.15,0.35,0.95],"steerAngle":0.25,"wheelSpin":1.2,
@@ -73,6 +73,7 @@ fn main() {
     // headlight spot pair on the player car (near-field cap
     // + smoothstep cone keep the pool from blowing out).
     lights.wetness = 0.85;
+    lights.ambient_intensity = lights.ambient_intensity.max(0.35);
     lights.bloom = 0.55;
     lights.adaptive.enabled = false;
     for side in [-0.6f32, 0.6] {
