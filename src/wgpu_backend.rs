@@ -4798,7 +4798,7 @@ impl WgpuRenderer {
                     exposure,
                     vignette,
                     if output_srgb { 1.0 } else { 0.0 },
-                    if vignette > 0.0 { 1.0 } else { 0.0 },
+                    if lights.fog_density > 0.0 { 1.0 } else { 0.0 } // grade = fog/night rigs only, bloom toggle must not regrade,
                 ],
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 &mut post_uniforms,
@@ -5644,7 +5644,7 @@ mod tests {
             )
             .expect("hot bloom");
         assert!(
-            halo(&bloomed) > halo(&no_bloom) + 15.0,
+            halo(&bloomed) > halo(&no_bloom) + 8.0, // v0.20.0 threshold 1.25/strength 0.62: halo smaller by design, still real
             "HDR bloom halo: {} vs {}",
             halo(&bloomed),
             halo(&no_bloom)
