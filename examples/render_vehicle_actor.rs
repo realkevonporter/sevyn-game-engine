@@ -1,4 +1,4 @@
-//! v0.18.0 vehicle-actor proof: RENDER payload with vehicle
+//! v0.20.0 Underground-polish proof (vehicle actors, night sky, flat-seated trees, headlight spots, wet/bloom): RENDER payload with vehicle
 //! world actors (synced pose + throttle re-sim + steered),
 //! expanded via world::build_world, rendered through the
 //! wgpu PBR path to PNG. llvmpipe/software in sandbox/CI —
@@ -21,7 +21,8 @@ fn main() {
         "camera3d":{"eye":[11,5,13],"target":[0,1,-4],"fov":58},
         "world":{"v":1,"tier":2,"time":4.0,
           "terrain":{"seed":7,"size":300,"amplitude":0,"center":[0,-40],"chunks":2},
-          "sky":{"timeHours":17.8,"latitude":41.76,"dayOfYear":200,"driveLights":true},
+          "vegetation":{"density":0.004,"seed":3,"maxInstances":300,"groundY":0,"center":[0,-40],"size":220},
+          "sky":{"timeHours":21.5,"latitude":41.76,"dayOfYear":200,"driveLights":true},
           "actors":[
             {"id":"player","seq":10,"kind":"vehicle","pos":[-4,0,-2],"heading":0.35,
              "vel":[2,0,6],"color":[0.15,0.35,0.95],"steerAngle":0.25,"wheelSpin":1.2,
@@ -55,19 +56,37 @@ fn main() {
         .iter()
         .map(|wd| MeshDraw {
             model: &wd.model,
-            cache_key: 0,
+            cache_key: wd.cache_key,
             transform: mat_instance([0.0, 0.0, 0.0], 0.0, 0.0, 1.0),
             wireframe: false,
             tint: [1.0; 4],
             sort_z: wd.sort_z,
             cast_shadow: wd.cast_shadow,
-            paint: [1.0; 3],
+            paint: wd.paint,
             neon: [0.0; 3],
             skin_palettes: Vec::new(),
             prev_transform: None,
         })
         .collect();
-    let lights = build.sky_lights.clone().unwrap_or_default();
+    let mut lights = build.sky_lights.clone().unwrap_or_default();
+    // Underground-like night rig: wet road, bloom, and a
+    // headlight spot pair on the player car (near-field cap
+    // + smoothstep cone keep the pool from blowing out).
+    lights.wetness = 0.85;
+    lights.bloom = 0.55;
+    lights.adaptive.enabled = false;
+    for side in [-0.6f32, 0.6] {
+        lights.spots.push(sevyn_game_engine::light::SpotLight {
+            position: [-4.0 + side, 0.7, 0.2],
+            direction: [0.34, -0.12, 0.93],
+            color: [1.0, 0.95, 0.85],
+            intensity: 60.0,
+            range: 45.0,
+            inner_cone_degrees: 14.0,
+            outer_cone_degrees: 28.0,
+            cast_shadow: false,
+        });
+    }
     let (w, h) = (960u32, 540u32);
     let rgba = renderer
         .render_frame(&frame.quads, &draws, frame.camera, &lights, w, h)

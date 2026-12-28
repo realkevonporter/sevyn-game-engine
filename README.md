@@ -894,3 +894,37 @@ software llvmpipe is slow (labeled, adaptive tiers drop);
 a segfault inside the driver during render still kills the
 daemon once — the marker makes the NEXT start software.
 GF65 proof owed.
+
+## v0.20.0 — Underground polish (GF65 video 2026-12-27)
+
+Hartford renders, car/headlights/wet reflections/minimap work;
+gaps were washed-out blue, pink-blob car, floating trees,
+blown-out headlight pool, unknown/slow fps. Engine-side fixes:
+
+- **Colour**: sky-driven fog/ambient colours are linearized
+  (display-authored values were fed raw into linear HDR),
+  day/twilight sky colours deepened, night exposure dip,
+  composite saturation+contrast grade on atmosphere rigs.
+- **Vehicle actor**: paint-slot metallic body (clearcoat lobe,
+  instance paint = actor colour), dark trim, glass cabin with
+  paint roof, disc wheels + metal hubs (were boxes), emissive
+  head/tail lamps capped at 1.5/1.1.
+- **Vegetation**: `vegetation.groundY` (+center/size) flat-seats
+  trees on city ground without terrain; trunk sinks below the
+  seat; 8-gon canopies. Terrain seating unchanged otherwise.
+- **Headlights**: inverse-square near-field cap (0.8 m floor),
+  smoothstep spot cone, bloom threshold 1.0→1.25, bloom
+  strength 0.85→0.62.
+- **Perf**: world expansion cache in the daemon session
+  (heightmap/terrain/sky/vegetation; stats
+  `expansionCacheHits/Misses`), static world draws carry GPU
+  `cache_key`s (were re-uploaded every frame), GPU model cache
+  evicts oldest instead of clear-all, frame-graph targets
+  pooled (scene/shadow/bloom/output), empty shadow atlas and
+  disabled directional shadow allocate 1x1, severe-over-budget
+  DRS steps twice as fast.
+
+Honest limits: vegetation wind sway is baked static in the
+cached merge; game-side light intensities/colours and the
+SevynOS pin bump are separate (parent-owned). llvmpipe proof
+only — GF65 proof owed.

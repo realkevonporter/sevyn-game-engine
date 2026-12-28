@@ -565,7 +565,10 @@ pub fn mat_ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f
 /// Inverse-square attenuation with smooth range cutoff — the
 /// same formula the shader uses (kept here for tests/TS parity).
 pub fn attenuation(distance: f32, range: f32) -> f32 {
-    let d2 = (distance * distance).max(0.0001);
+    // v0.20.0 near-field cap (mirror of fs_mesh): floor at
+    // 0.8 m so a headlight against asphalt saturates at
+    // ~1.56x rated intensity instead of exploding.
+    let d2 = (distance * distance).max(0.64);
     let mut a = 1.0 / d2;
     if range > 0.0 {
         let f = (1.0 - (distance / range).powi(4)).clamp(0.0, 1.0);
@@ -589,7 +592,8 @@ pub fn spot_factor(
     if cos_inner <= cos_outer {
         return if cos_angle >= cos_outer { 1.0 } else { 0.0 };
     }
-    ((cos_angle - cos_outer) / (cos_inner - cos_outer)).clamp(0.0, 1.0)
+    let t = ((cos_angle - cos_outer) / (cos_inner - cos_outer)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t) // smoothstep cone edge (v0.20.0, shader mirror)
 }
 
 /// Piecewise sRGB decode (display -> linear). The composite
@@ -684,6 +688,7 @@ mod tests {
     #[test]
     fn attenuation_and_spot_math() {
         assert!((attenuation(1.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!(attenuation(0.1, 0.0) < 1.6, "near-field cap (v0.20.0)");
         assert!((attenuation(2.0, 0.0) - 0.25).abs() < 1e-6);
         assert_eq!(attenuation(10.0, 5.0), 0.0, "beyond range");
         assert!(attenuation(2.5, 5.0) < attenuation(2.5, 0.0));

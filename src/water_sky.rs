@@ -556,8 +556,8 @@ pub fn sky_state_counted(
     let ambient_colour = colour_lerp(
         Vec3::new(0.03, 0.05, 0.10),
         colour_lerp(
-            Vec3::new(0.45, 0.35, 0.38),
-            Vec3::new(0.55, 0.65, 0.80),
+            Vec3::new(0.38, 0.30, 0.36),
+            Vec3::new(0.42, 0.55, 0.75),
             day,
         ),
         1.0 - night,
@@ -565,8 +565,8 @@ pub fn sky_state_counted(
     let fog_colour = colour_lerp(
         Vec3::new(0.02, 0.03, 0.06),
         colour_lerp(
-            Vec3::new(0.85, 0.55, 0.38),
-            Vec3::new(0.70, 0.78, 0.88),
+            Vec3::new(0.78, 0.48, 0.32),
+            Vec3::new(0.55, 0.65, 0.80),
             smoothstep(2.0, 20.0, elev_deg),
         ),
         1.0 - night,

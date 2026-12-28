@@ -69,7 +69,7 @@
 //! a real mesh frame. Uncaptured wgpu errors/device-lost
 //! are recorded, returned as frame Err, and the daemon
 //! re-probes software-only in-process instead of aborting.
-//! STATUS engineVersion 0.19.1.
+//! STATUS engineVersion 0.20.0.
 //! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -302,7 +302,7 @@ impl Daemon {
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.19.1\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.20.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -367,7 +367,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.19.1\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.20.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -392,7 +392,7 @@ impl Daemon {
                 )
             }
             Some(Err(e)) => format!(
-                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.19.1\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.20.0\",\"pid\":{},{}}}",
                 json_escape(e),
                 std::process::id(),
                 self.present_label()
@@ -422,8 +422,7 @@ impl Daemon {
                         }
                         Err(e) => {
                             eprintln!("GAMED no adapter: {e}; STATUS reports it, retry in 30s");
-                            self.renderer_retry_at =
-                                Some(Instant::now() + Duration::from_secs(30));
+                            self.renderer_retry_at = Some(Instant::now() + Duration::from_secs(30));
                             self.renderer = Some(Err(e));
                         }
                     }
@@ -946,10 +945,15 @@ impl Daemon {
                 if let Some((pose, weight)) = build.cinematic_camera {
                     let gameplay = sevyn_game_engine::cinematic::CameraPose::new(
                         sevyn_game_engine::math3::Vec3::new(cam.eye[0], cam.eye[1], cam.eye[2]),
-                        sevyn_game_engine::math3::Vec3::new(cam.target[0], cam.target[1], cam.target[2]),
+                        sevyn_game_engine::math3::Vec3::new(
+                            cam.target[0],
+                            cam.target[1],
+                            cam.target[2],
+                        ),
                         cam.fov_degrees,
                     );
-                    let blended = sevyn_game_engine::cinematic::blend_cameras(gameplay, pose, weight);
+                    let blended =
+                        sevyn_game_engine::cinematic::blend_cameras(gameplay, pose, weight);
                     cam.eye = [blended.position.x, blended.position.y, blended.position.z];
                     cam.target = [blended.look_at.x, blended.look_at.y, blended.look_at.z];
                     cam.fov_degrees = blended.fov_deg;
@@ -1105,13 +1109,13 @@ impl Daemon {
                 for wd in &build.draws {
                     draws.push(MeshDraw {
                         model: &wd.model,
-                        cache_key: 0,
+                        cache_key: wd.cache_key,
                         transform: mat_instance([0.0, 0.0, 0.0], 0.0, 0.0, 1.0),
                         wireframe: false,
                         tint: [1.0, 1.0, 1.0, 1.0],
                         sort_z: wd.sort_z,
                         cast_shadow: wd.cast_shadow,
-                        paint: [1.0, 1.0, 1.0],
+                        paint: wd.paint,
                         neon: [0.0, 0.0, 0.0],
                         skin_palettes: Vec::new(),
                         prev_transform: None,

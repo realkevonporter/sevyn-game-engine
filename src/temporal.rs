@@ -426,7 +426,14 @@ impl DrsController {
         let ideal = self.scale * (1.0 / ratio).sqrt();
         let delta = ideal - self.scale;
         let clamped = if delta < 0.0 {
-            delta.max(-self.config.max_step_down)
+            // v0.20.0: severe over-budget (>2x target) steps
+            // twice as fast — 1.0->0.5 in ~14 frames not 28.
+            let cap = if ratio > 2.0 {
+                self.config.max_step_down * 2.0
+            } else {
+                self.config.max_step_down
+            };
+            delta.max(-cap)
         } else {
             delta.min(self.config.max_step_up)
         };
