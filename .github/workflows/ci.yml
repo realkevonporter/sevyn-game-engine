@@ -85,7 +85,7 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
-              assert last.get("engineVersion") in (None, "0.20.0"), last
+              assert last.get("engineVersion") in (None, "0.21.0"), last
               if last.get("ok"):
                   assert os.path.exists(marker), "crash marker cleared before first frame (v0.19.1)"
               if last.get("ok"):
@@ -171,4 +171,18 @@ jobs:
         with:
           name: vehicle-actor-llvmpipe
           path: ${{ runner.temp }}/vehicle-actor.png
+          if-no-files-found: ignore
+
+      - name: Underground/Hero profile (v0.21.0, llvmpipe screenshots)
+        run: |
+          cargo run --release --features wgpu --example profile_both -- 12 "$RUNNER_TEMP/profile" | tee "$RUNNER_TEMP/profile.log"
+          grep -q "UNDERGROUND" "$RUNNER_TEMP/profile.log"
+          grep -q "HERO" "$RUNNER_TEMP/profile.log"
+          ls -l "$RUNNER_TEMP/profile"
+      - name: Upload profile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: profile-both-llvmpipe
+          path: ${{ runner.temp }}/profile
           if-no-files-found: ignore

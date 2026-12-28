@@ -928,3 +928,56 @@ Honest limits: vegetation wind sway is baked static in the
 cached merge; game-side light intensities/colours and the
 SevynOS pin bump are separate (parent-owned). llvmpipe proof
 only — GF65 proof owed.
+
+## v0.21.0 — Underground perf / Hero quality (GF65 2026-12-28)
+
+Kevon: "Underground has bad performance, hero is way better
+performance, but the graphic quality is bad". Profiled both
+payloads on llvmpipe at 1280x720 through the daemon frame
+path (`examples/profile_both.rs`, SHM readback, adaptive on):
+Underground 240 draws/468k tris, median 1579 ms, last-5
+1078 ms, DRS saturated at the 0.5 floor, CPU submit EMA
+340 ms; Hero world payload median total 616 ms of which
+world expansion was 224 ms (cloth stateless re-sim alone
+149 ms) despite expansion-cache hits, DRS also at 0.5.
+llvmpipe != GF65 — the fixed costs below are the transferable
+signal, and they were resolution-independent, which is why
+DRS cratering to half-res bought so little and cost Hero
+its sharpness.
+
+- **Draw submission**: frustum culling (bounding sphere vs
+  main/planar/shadow frusta; culled draws stay as painter
+  markers), ONE batched mesh render pass (was one
+  `begin_render_pass` per draw), mesh/shadow uniforms packed
+  into arenas at dynamic offsets with bind groups cached
+  per GPU-cached model (was ~10k buffer/bind-group creations
+  per Underground frame), shadow binds only for casters
+  visible to that map, shared identity bone palette.
+  Underground: 155/240 draws culled, scene encode EMA
+  20.9 -> 1.0 ms, CPU submit EMA 340 -> 38 ms.
+- **Adaptive**: severity-scaled ladder (a 3x miss sheds 3
+  rungs in 2 frames with a 10-frame cooldown; a 1.2x miss
+  keeps the old slow cadence), DRS gated to >= 0.8 while
+  feature rungs remain and floored at 0.67 (was 0.5), and
+  emergency rungs past the tier0 floors under a >2.5x miss
+  (SSR -> planar -> volumetric -> motion blur -> SSAO off,
+  restored by headroom; explicit sender-off untouched).
+  Cost sheds before resolution does.
+- **Hero quality**: composite CAS-style sharpening scaled
+  by DRS downscale (0 at native, neighbour-clamped, no
+  halos) over the bilinear upscale; 0.67 floor + sharpening
+  replaces half-res bilinear + TAA blur.
+- **Stateful actors**: cloth/ragdoll persist in the daemon
+  world session and step frame dt (simSeconds = one-time
+  warmup; teleport/param change rebuilds). Hero expansion
+  224 -> 5.4 ms. Stateless path unchanged without a session.
+- **Honest samples**: daemon overhead (parse + expansion +
+  publish) feeds the adaptive EMA (it was blind to the
+  dominant Hero cost); RENDER replies carry a `perf`
+  fragment (frameMsEma, overheadMs, drsScale, renderScale,
+  drawsSubmitted/Culled, stepsDown, lastStep).
+
+Measured after (same llvmpipe profile, 30 frames):
+Underground median 995 ms / last-5 689 ms at renderScale
+0.67 (was 0.5); Hero median total 272 ms / last-5 195 ms.
+GF65 proof owed — pin bump is parent-owned.
