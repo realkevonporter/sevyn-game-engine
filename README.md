@@ -858,3 +858,39 @@ tests for the bind-probe and marker logic in `sevyn-gamed`, plus
 CI daemon steps (pre-seeded crash marker cleared after clean
 creation; duplicate spawn exits 0 and the live daemon still
 answers PING). GF65 proof owed.
+
+## v0.19.1 — daemon render-crash fallback
+
+Built 2026-12-27 on v0.19.0 from the GF65 flash-then-dark
+episode (frame appears, goes dark, HUD Connection refused,
+stale previous-game frame). The daemon created its renderer
+fine and died RENDERING; every v0.19 safeguard missed that:
+
+- **Marker covers render** (`sevyn-gamed`): the crash marker
+  is kept until the first successful frame in the process,
+  not cleared on creation. A render crash leaves it, so the
+  next start forces software instead of crash-looping
+  hardware. Actual adapter mode is recorded (a software-only
+  machine's llvmpipe is recorded software).
+- **Real software selection** (`wgpu_backend::new_software`):
+  GL backend only, enumerate adapters, require Cpu/llvmpipe,
+  honest Err naming what was found. The old
+  LIBGL_ALWAYS_SOFTWARE/GALLIUM_DRIVER env fallback never
+  engaged when wgpu picked Vulkan hardware.
+- **Probe renders a frame**: `--adapter-probe` (with
+  `--software` for the fallback path) renders the coin glTF
+  mesh frame (shadow/post path) in the child; a render crash
+  kills only the child and the parent falls back.
+- **Uncaptured-error handler**: wgpu validation/OOM errors
+  and device-lost are recorded and returned as frame Err
+  (`gpu error:` / `gpu device lost:`) instead of panicking
+  (panic=abort killed the daemon). The daemon then re-probes
+  in-process — marker forces software after hardware failure,
+  refuses after software failure — socket stays up, RENDER
+  replies `code:"game-restarting"` meanwhile.
+
+STATUS reports `"engineVersion":"0.19.1"`. Honest limits:
+software llvmpipe is slow (labeled, adaptive tiers drop);
+a segfault inside the driver during render still kills the
+daemon once — the marker makes the NEXT start software.
+GF65 proof owed.

@@ -54,7 +54,8 @@ jobs:
           # v0.19.0 crash marker: pretend a previous daemon died
           # in in-process hardware renderer creation. This start
           # must force the labeled software path, and a clean
-          # creation must clear the marker.
+          # v0.19.1: marker covers render — kept until the
+          # first successful frame, cleared after RENDER.
           marker = os.path.join(os.environ["RUNNER_TEMP"],
                                 "sevyn-gamed-renderer-creating")
           with open(marker, "w") as f: f.write("hardware\npid=0\n")
@@ -84,9 +85,9 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
-              assert last.get("engineVersion") in (None, "0.19.0"), last
+              assert last.get("engineVersion") in (None, "0.19.1"), last
               if last.get("ok"):
-                  assert not os.path.exists(marker), "crash marker not cleared after clean creation"
+                  assert os.path.exists(marker), "crash marker cleared before first frame (v0.19.1)"
               if last.get("ok"):
                   # v0.18.0 vehicle actor over the socket:
                   # synced pose + re-sim, then stale seq.
@@ -99,6 +100,7 @@ jobs:
                   print("RENDER vehicle:", r.get("ok"), r.get("world"))
                   assert r.get("ok"), r
                   assert r["world"]["actorsVehicle"] == 2, r
+                  assert not os.path.exists(marker), "crash marker not cleared after first frame"
                   assert r["world"]["actorSyncAccepted"] == 2, r
                   payload["world"]["time"] = 2
                   payload["world"]["actors"][0]["seq"] = 0
