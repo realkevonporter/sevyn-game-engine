@@ -77,6 +77,14 @@ pub struct PostFxSettings {
     /// SSR depth thickness (metres): how far behind a
     /// surface the ray may pass and still count as a hit.
     pub ssr_thickness: f32,
+    /// Planar reflection pass ran this frame (v0.24.0):
+    /// SSR early-outs up-facing pixels planar already
+    /// reflects instead of double-reflecting them.
+    pub planar_active: bool,
+    /// Frame counter for the SSAO kernel rotation hash
+    /// (v0.24.0): rotating per frame lets TAA average the
+    /// kernel noise out instead of baking a static pattern.
+    pub frame_index: u64,
 }
 
 impl Default for PostFxSettings {
@@ -89,6 +97,8 @@ impl Default for PostFxSettings {
             motion_blur_max_ndc: 0.35,
             ssr_strength: 0.85,
             ssr_thickness: 0.6,
+            planar_active: false,
+            frame_index: 0,
         }
     }
 }
@@ -164,7 +174,7 @@ struct SsaoUniforms {
   inv_proj: mat4x4<f32>,
   proj: mat4x4<f32>,
   view: mat4x4<f32>,
-  // x radius (world), y bias, z kernel count, w unused
+  // x radius (world), y bias, z kernel count, w frame index
   params: vec4<f32>,
   // xy full size, zw ao size
   size: vec4<f32>,
@@ -200,8 +210,12 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
   if (length(n_world) < 0.1) { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
   let pos = view_pos(in.uv, depth);
   let n = normalize((u.view * vec4<f32>(normalize(n_world), 0.0)).xyz);
-  // Per-pixel noise rotation of the kernel (hash, no texture).
-  let ao_px = floor(in.uv * u.size.zw);
+  // Per-pixel noise rotation of the kernel (hash, no
+  // texture), frame-rotated (v0.24.0): the hash seed moves
+  // every frame so TAA accumulation averages kernel noise
+  // instead of freezing a static dither pattern into AO.
+  let ao_px = floor(in.uv * u.size.zw)
+    + vec2<f32>(u.params.w * 17.0, u.params.w * 29.0);
   let random_vec = normalize(vec3<f32>(
     hash2(ao_px) * 2.0 - 1.0,
     hash2(ao_px + vec2<f32>(19.0, 7.0)) * 2.0 - 1.0,
@@ -303,8 +317,14 @@ struct ApplyUniforms {
 fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
   let hdr = textureSample(hdr_tex, samp, in.uv);
   let ao = textureSample(ao_tex, samp, in.uv).r;
-  // Plain multiply into HDR (labeled; see module docs).
-  let factor = mix(1.0, ao, clamp(u.params.x, 0.0, 1.0));
+  // Multiply into HDR with a luminance gate (v0.24.0):
+  // AO approximates ambient occlusion, so emissive/bright
+  // pixels (neon, lamps, lit signs — HDR luminance > ~1)
+  // must not be darkened by it; the gate fades AO out as
+  // luminance rises past the diffuse range.
+  let lum = dot(hdr.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let gate = 1.0 - smoothstep(0.8, 2.0, lum);
+  let factor = mix(1.0, ao, clamp(u.params.x, 0.0, 1.0) * gate);
   return vec4<f32>(hdr.rgb * factor, hdr.a);
 }
 "#;
@@ -437,7 +457,8 @@ struct SsrUniforms {
   inv_proj: mat4x4<f32>,
   proj: mat4x4<f32>,
   view: mat4x4<f32>,
-  // x steps, y thickness (m), z max distance (m), w unused
+  // x steps, y thickness (m), z max distance (m),
+  // w planar reflection active (v0.24.0 early-out)
   params: vec4<f32>,
   // xy full size, zw ssr size
   size: vec4<f32>,
@@ -472,6 +493,12 @@ fn fs_ssr(in: PostOut) -> @location(0) vec4<f32> {
   if (length(nr.xyz) < 0.1) { return vec4<f32>(0.0); }
   let roughness = clamp(nr.w, 0.0, 1.0);
   if (roughness > 0.7) { return vec4<f32>(0.0); }
+  // Planar early-out (v0.24.0): up-facing pixels are
+  // already reflected by the planar pass (wet ground /
+  // puddles); marching SSR there double-reflects and
+  // burns the most expensive taps on the largest screen
+  // area. SSR keeps walls, car paint and non-planar angles.
+  if (u.params.w > 0.5 && nr.y > 0.8) { return vec4<f32>(0.0); }
   let origin = view_pos(in.uv, depth);
   let n = normalize((u.view * vec4<f32>(normalize(nr.xyz), 0.0)).xyz);
   let view_dir = normalize(origin);
@@ -526,7 +553,15 @@ fn fs_ssr(in: PostOut) -> @location(0) vec4<f32> {
       if (h_depth > 10000.0) { prev = pos; continue; }
       let h_pos = view_pos(hit_uv, h_depth);
       if (abs(h_pos.z - hi.z) <= u.params.y) {
-        let conf = hit_confidence(hit_uv, roughness, traveled / u.params.z);
+        // Fresnel weight (v0.24.0): reflection strength
+        // rises at grazing angles; near-normal-incidence
+        // SSR was over-bright on facing surfaces. Normalized
+        // Schlick (0.25 floor keeps facing reflections
+        // present, grazing reaches full confidence).
+        let cos_theta = clamp(dot(-view_dir, n), 0.0, 1.0);
+        let fresnel_w = 0.25 + 0.75 * pow(1.0 - cos_theta, 5.0);
+        let conf = hit_confidence(hit_uv, roughness, traveled / u.params.z)
+          * fresnel_w;
         let reflected = textureSample(hdr_tex, samp, hit_uv).rgb;
         return vec4<f32>(reflected, conf);
       }
@@ -583,12 +618,47 @@ fn luminance(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Temporal resolve (temporal.rs CPU reference): 3x3
-// neighbourhood AABB + closest-depth velocity dilation,
-// velocity reprojection of history, Karis clipping,
-// depth/velocity disocclusion trust, luminance-agreement
-// weight. Velocity is NDC delta current-prev, so
-// prev_uv = uv + (-vel.x, +vel.y) / 2.
+// Catmull-Rom history sample (v0.24.0): 4x4 cubic kernel
+// over textureLoad taps. Bilinear history resampling
+// softens the accumulated image every frame (the classic
+// TAA blur); Catmull-Rom preserves detail with slight
+// sharpening, bounded by the variance clip below.
+fn sample_history_catmull(uv: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+  let pos = uv * size - vec2<f32>(0.5);
+  let base = floor(pos);
+  let f = pos - base;
+  // Catmull-Rom weights for offsets -1, 0, 1, 2.
+  let f2 = f * f;
+  let f3 = f2 * f;
+  let w0 = -0.5 * f3 + f2 - 0.5 * f;
+  let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+  let w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+  let w3 = 0.5 * f3 - 0.5 * f2;
+  let wx = vec4<f32>(w0.x, w1.x, w2.x, w3.x);
+  let wy = vec4<f32>(w0.y, w1.y, w2.y, w3.y);
+  var sum = vec3<f32>(0.0);
+  for (var j = 0; j < 4; j++) {
+    for (var i = 0; i < 4; i++) {
+      let c = clamp(vec2<i32>(base) + vec2<i32>(i - 1, j - 1),
+                    vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+      sum += textureLoad(history_tex, c, 0).rgb * wx[i] * wy[j];
+    }
+  }
+  return sum;
+}
+
+// Temporal resolve (v0.24.0 port of the temporal_upscaler
+// CPU reference): 3x3 neighbourhood mean/variance clipping
+// of history (tighter than the old AABB Karis clip —
+// history must lie within mean +- stddev, intersected
+// with the neighbourhood box, exactly as
+// neighborhood_stats + variance clipping in
+// temporal_upscaler.rs), Catmull-Rom history sampling,
+// Karis tonemapped blend weights (1/(1+luminance), so a
+// bright firefly history texel cannot dominate the
+// accumulation), closest-depth velocity dilation,
+// depth/velocity disocclusion trust. Velocity is NDC
+// delta current-prev, so prev_uv = uv + (-vel.x, +vel.y)/2.
 @fragment
 fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
   let size = u.params.xy;
@@ -600,6 +670,8 @@ fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
   }
   var nmin = vec3<f32>(1e30);
   var nmax = vec3<f32>(-1e30);
+  var mean = vec3<f32>(0.0);
+  var m2 = vec3<f32>(0.0);
   var closest_depth = 1e30;
   var closest_vel = vec2<f32>(0.0);
   for (var dy = -1; dy <= 1; dy++) {
@@ -609,6 +681,8 @@ fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
       let col = textureLoad(hdr_tex, c, 0).rgb;
       nmin = min(nmin, col);
       nmax = max(nmax, col);
+      mean += col;
+      m2 += col * col;
       let d = textureLoad(depth_tex, c, 0).r;
       if (d < closest_depth) {
         closest_depth = d;
@@ -616,31 +690,31 @@ fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
       }
     }
   }
+  mean /= 9.0;
+  let variance = max(m2 / 9.0 - mean * mean, vec3<f32>(0.0));
+  let stddev = sqrt(variance);
   let center_depth = textureLoad(depth_tex, center_coord, 0).r;
   let prev_uv = in.uv + vec2<f32>(-closest_vel.x, closest_vel.y) * 0.5;
   if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
     return current;
   }
-  let history = textureSample(history_tex, samp, prev_uv).rgb;
+  let history = sample_history_catmull(prev_uv, size);
   let prev_coord = vec2<i32>(clamp(prev_uv * size,
     vec2<f32>(0.0), size - vec2<f32>(1.0)));
   let history_depth = textureLoad(history_depth_tex, prev_coord, 0).r;
   if (history_depth <= 0.0) {
     return current;
   }
-  // Karis clip toward the neighbourhood box centre.
-  let box_center = (nmin + nmax) * 0.5;
-  let half_extent = (nmax - nmin) * 0.5 + vec3<f32>(0.0001);
-  let dvec = history - box_center;
-  var t = 1.0;
-  t = min(t, half_extent.x / max(abs(dvec.x), 0.000001));
-  t = min(t, half_extent.y / max(abs(dvec.y), 0.000001));
-  t = min(t, half_extent.z / max(abs(dvec.z), 0.000001));
-  let history_clamped = select(history, box_center + dvec * t, t < 1.0);
+  // Variance clipping (temporal_upscaler CPU reference):
+  // clamp history to mean +- stddev intersected with the
+  // neighbourhood AABB.
+  let v_lo = max(mean - stddev, nmin);
+  let v_hi = min(mean + stddev, nmax);
+  let history_clamped = clamp(history, v_lo, v_hi);
   // Disocclusion trust (mirrors temporal::history_trust).
   // Sky sentinel: sky<->sky fully trusted, sky<->surface
   // half trusted (silhouette pixels alternate under jitter
-  // and must accumulate; neighbourhood clipping bounds it).
+  // and must accumulate; variance clipping bounds it).
   let cur_sky = center_depth > 10000.0;
   let hist_sky = history_depth > 10000.0;
   var depth_trust = 0.5;
@@ -657,7 +731,14 @@ fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
   let lum_diff = abs(luminance(current.rgb) - luminance(history_clamped));
   let lum_factor = 1.0 - 0.5 * smoothstepf(0.25, 1.5, lum_diff);
   let w = clamp(u.params.z * trust * lum_factor, 0.0, 0.98);
-  return vec4<f32>(mix(current.rgb, history_clamped, w), current.a);
+  // Karis blend: weight each side by 1/(1+luminance) in
+  // tonemapped space so HDR spikes accumulate by their
+  // display contribution, not their raw magnitude.
+  let w_cur = (1.0 - w) / (1.0 + luminance(current.rgb));
+  let w_hist = w / (1.0 + luminance(history_clamped));
+  let resolved = (current.rgb * w_cur + history_clamped * w_hist)
+    / max(w_cur + w_hist, 0.000001);
+  return vec4<f32>(resolved, current.a);
 }
 "#;
 
@@ -1049,7 +1130,7 @@ impl PostFx {
             settings.ssao_radius.max(0.01),
             settings.ssao_bias,
             SSAO_KERNEL_SIZE as f32,
-            0.0,
+            (settings.frame_index % 1024) as f32,
             width as f32,
             height as f32,
             ao_w as f32,
@@ -1223,7 +1304,7 @@ impl PostFx {
             quality.ssr_steps as f32,
             settings.ssr_thickness.max(0.05),
             60.0, // max march distance, metres
-            0.0,
+            if settings.planar_active { 1.0 } else { 0.0 },
             width as f32,
             height as f32,
             ssr_w as f32,
@@ -1277,7 +1358,7 @@ impl PostFx {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(normal),
-                    },
+                },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),

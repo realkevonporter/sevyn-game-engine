@@ -1737,7 +1737,7 @@ export interface SpotLight {
  * ssaoScale 0 / motionBlurSamples 0 / planarScale 0 /
  * volumetricSteps 0 are the explicit off switches. */
 export interface RenderQuality {
-  /** 0 low, 1 default, 2 high. */
+  /** 0 low, 1 default, 2 high, 3 ultra (v0.24.0). */
   tier?: number;
   ssaoScale?: number;
   motionBlurSamples?: number;
@@ -1800,6 +1800,15 @@ export function renderQualityForTier(tier: number): Required<RenderQuality> {
       taa: true, taaHistoryWeight: 0.88,
       clustered: true, maxClusterLights: 16, shadowAtlasSize: 1024,
       probeGi: true, ssrScale: 0.5, ssrSteps: 24,
+    };
+  if (tier >= 3)
+    return {
+      tier: 3, ssaoScale: 1, motionBlurSamples: 24, planarScale: 1,
+      volumetricSteps: 40, volumetricScale: 0.75, shadowMapSize: 4096,
+      spotShadowCount: 8, spotShadowSize: 1024, renderScale: 1,
+      taa: true, taaHistoryWeight: 0.96,
+      clustered: true, maxClusterLights: 128, shadowAtlasSize: 4096,
+      probeGi: true, ssrScale: 1, ssrSteps: 96,
     };
   if (tier >= 2)
     return {

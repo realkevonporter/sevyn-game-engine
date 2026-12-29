@@ -34,11 +34,18 @@
 //!   is ever disabled by adaptation (explicit sender 0 = off
 //!   stays off; the pre-existing planar auto-off is the only
 //!   adaptive off switch, and it is separate).
-//! - Step up: EMA sustained below target*0.6 (hysteresis
+//! - Step up: EMA sustained below target*0.75 (hysteresis
 //!   band vs the 1.15 down threshold, so no oscillation at
-//!   the boundary) for UP_FRAMES frames steps one feature
+//!   the boundary) for UP_FRAMES frames steps features
 //!   back up toward the ceiling, reverse order (planar
-//!   last; render scale recovers through DRS).
+//!   last; render scale recovers through DRS). v0.24.0
+//!   severity mirroring: large headroom (ratio < 0.35)
+//!   recovers in fewer frames / more rungs / shorter
+//!   cooldown, mirroring the step-down severity tiers;
+//!   and the ladder never steps up while DRS scale is
+//!   still below the ceiling render_scale — resolution
+//!   recovers first, features second (stepping features up
+//!   into a still-reduced scale re-enters the miss).
 //! - Cooldown after every step (DOWN_COOLDOWN /
 //!   UP_COOLDOWN frames) lets the EMA settle at the new
 //!   cost before the next verdict.
@@ -59,18 +66,25 @@ use crate::temporal::{
 /// Sustained over-target frames before a step down
 /// (~1.5 s at 30 fps).
 pub const DOWN_FRAMES: u32 = 45;
-/// Sustained headroom frames before a step up (~8 s at
-/// 30 fps — recovering quality is deliberately slower than
-/// shedding it).
-pub const UP_FRAMES: u32 = 240;
+/// Sustained headroom frames before a step up (v0.24.0:
+/// 90, was 240 — at 240 + UP_FACTOR 0.6 + 180-frame
+/// cooldown, recovery from a transient hitch took ~15 s+
+/// and quality visibly stayed cratered; severity tiers in
+/// update() recover faster still under large headroom).
+pub const UP_FRAMES: u32 = 90;
 /// Frames to let the EMA settle after a step down.
 pub const DOWN_COOLDOWN: u32 = 90;
-/// Frames to let the EMA settle after a step up.
-pub const UP_COOLDOWN: u32 = 180;
+/// Frames to let the EMA settle after a step up
+/// (v0.24.0: 60, was 180).
+pub const UP_COOLDOWN: u32 = 60;
 /// Step down when EMA > target * DOWN_FACTOR.
 pub const DOWN_FACTOR: f32 = 1.15;
-/// Step up when EMA < target * UP_FACTOR (hysteresis).
-pub const UP_FACTOR: f32 = 0.6;
+/// Step up when EMA < target * UP_FACTOR (hysteresis vs
+/// DOWN_FACTOR 1.15; v0.24.0: 0.75, was 0.6 — a machine
+/// running at 0.7x target has real headroom and should
+/// earn quality back, the 0.75..1.15 band still prevents
+/// oscillation at the boundary).
+pub const UP_FACTOR: f32 = 0.75;
 
 /// Adapter class the seed is derived from. The wgpu backend
 /// maps wgpu::DeviceType onto this; anything unknown is
@@ -201,7 +215,7 @@ fn step_down(q: &mut RenderQuality, allow_emergency: bool) -> Option<&'static st
     let f = floors();
     // SSR sheds first: most expensive per visible difference,
     // planar/env fallback already underneath it.
-    let ssr_steps = next_lower_u32(q.ssr_steps, &[64, 48, 24], f.ssr_steps);
+    let ssr_steps = next_lower_u32(q.ssr_steps, &[96, 64, 48, 24], f.ssr_steps);
     let ssr_scale = next_lower_f32(q.ssr_scale, &[1.0, 0.5], f.ssr_scale);
     if ssr_steps.is_some() || ssr_scale.is_some() {
         if let Some(v) = ssr_steps {
@@ -217,7 +231,7 @@ fn step_down(q: &mut RenderQuality, allow_emergency: bool) -> Option<&'static st
         return Some("planar");
     }
     let steps = next_lower_u32(q.volumetric_steps, &[40, 24, 16], f.volumetric_steps);
-    let scale = next_lower_f32(q.volumetric_scale, &[1.0, 0.5], f.volumetric_scale);
+    let scale = next_lower_f32(q.volumetric_scale, &[1.0, 0.75, 0.5], f.volumetric_scale);
     if steps.is_some() || scale.is_some() {
         if let Some(v) = steps {
             q.volumetric_steps = v;
@@ -231,11 +245,19 @@ fn step_down(q: &mut RenderQuality, allow_emergency: bool) -> Option<&'static st
         q.ssao_scale = v;
         return Some("ssao");
     }
-    if let Some(v) = next_lower_u32(q.motion_blur_samples, &[16, 12, 8], f.motion_blur_samples) {
+    if let Some(v) = next_lower_u32(
+        q.motion_blur_samples,
+        &[24, 16, 12, 8],
+        f.motion_blur_samples,
+    ) {
         q.motion_blur_samples = v;
         return Some("motion");
     }
-    if let Some(v) = next_lower_u32(q.max_cluster_lights, &[64, 32, 16], f.max_cluster_lights) {
+    if let Some(v) = next_lower_u32(
+        q.max_cluster_lights,
+        &[128, 64, 32, 16],
+        f.max_cluster_lights,
+    ) {
         q.max_cluster_lights = v;
         return Some("cluster-lights");
     }
@@ -246,7 +268,7 @@ fn step_down(q: &mut RenderQuality, allow_emergency: bool) -> Option<&'static st
         f.shadow_atlas_size,
     );
     let spot_size = next_lower_u32(q.spot_shadow_size, &[1024, 512], f.spot_shadow_size);
-    let shadow_size = next_lower_u32(q.shadow_map_size, &[2048, 1024], f.shadow_map_size);
+    let shadow_size = next_lower_u32(q.shadow_map_size, &[4096, 2048, 1024], f.shadow_map_size);
     if count.is_some() || spot_size.is_some() || shadow_size.is_some() || atlas.is_some() {
         if let Some(v) = count {
             q.spot_shadow_count = v;
@@ -319,7 +341,11 @@ fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static st
         ceiling.shadow_atlas_size,
     );
     let spot_size = next_higher_u32(q.spot_shadow_size, &[512, 1024], ceiling.spot_shadow_size);
-    let shadow_size = next_higher_u32(q.shadow_map_size, &[1024, 2048], ceiling.shadow_map_size);
+    let shadow_size = next_higher_u32(
+        q.shadow_map_size,
+        &[1024, 2048, 4096],
+        ceiling.shadow_map_size,
+    );
     if count.is_some() || spot_size.is_some() || shadow_size.is_some() || atlas.is_some() {
         if let Some(v) = count {
             q.spot_shadow_count = v;
@@ -337,7 +363,7 @@ fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static st
     }
     if let Some(v) = next_higher_u32(
         q.motion_blur_samples,
-        &[8, 12, 16],
+        &[8, 12, 16, 24],
         ceiling.motion_blur_samples,
     ) {
         q.motion_blur_samples = v;
@@ -348,7 +374,11 @@ fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static st
         return Some("ssao");
     }
     let steps = next_higher_u32(q.volumetric_steps, &[16, 24, 40], ceiling.volumetric_steps);
-    let scale = next_higher_f32(q.volumetric_scale, &[0.5, 1.0], ceiling.volumetric_scale);
+    let scale = next_higher_f32(
+        q.volumetric_scale,
+        &[0.5, 0.75, 1.0],
+        ceiling.volumetric_scale,
+    );
     if steps.is_some() || scale.is_some() {
         if let Some(v) = steps {
             q.volumetric_steps = v;
@@ -364,13 +394,13 @@ fn step_up(q: &mut RenderQuality, ceiling: &RenderQuality) -> Option<&'static st
     }
     if let Some(v) = next_higher_u32(
         q.max_cluster_lights,
-        &[16, 32, 64],
+        &[16, 32, 64, 128],
         ceiling.max_cluster_lights,
     ) {
         q.max_cluster_lights = v;
         return Some("cluster-lights");
     }
-    let ssr_steps = next_higher_u32(q.ssr_steps, &[24, 48, 64], ceiling.ssr_steps);
+    let ssr_steps = next_higher_u32(q.ssr_steps, &[24, 48, 64, 96], ceiling.ssr_steps);
     let ssr_scale = next_higher_f32(q.ssr_scale, &[0.5, 1.0], ceiling.ssr_scale);
     if ssr_steps.is_some() || ssr_scale.is_some() {
         if let Some(v) = ssr_steps {
@@ -628,15 +658,51 @@ impl AdaptiveQuality {
                 }
             }
         } else if ema < target * UP_FACTOR {
-            self.under_frames += 1;
             self.over_frames = 0;
-            if self.under_frames >= UP_FRAMES {
+            // v0.24.0: resolution recovers first. While DRS
+            // scale is still below the ceiling render_scale,
+            // headroom belongs to DRS — stepping features up
+            // now would spend it twice and re-enter the miss.
+            let drs_recovering = self.config.drs_enabled
+                && ceiling.taa_enabled
+                && self.drs.scale() < ceiling.render_scale - 1e-4;
+            if drs_recovering {
                 self.under_frames = 0;
-                if let Some(feature) = step_up(&mut effective, &ceiling) {
+                return None;
+            }
+            self.under_frames += 1;
+            // Severity mirroring (v0.24.0): the step-down
+            // tiers scale verdict/rungs/cooldown with the
+            // miss ratio; step-up mirrors them with the
+            // headroom ratio. ratio < 0.35 (~3x headroom)
+            // recovers multi-rung fast, mirroring ratio > 3
+            // shedding; mild headroom keeps the slow cadence.
+            let ratio = ema / target.max(1.0);
+            let (need, rungs, cooldown) = if ratio < 0.2 {
+                (10, 3, 15)
+            } else if ratio < 0.35 {
+                (30, 2, 30)
+            } else if ratio < 0.5 {
+                (60, 1, 45)
+            } else {
+                (UP_FRAMES, 1, UP_COOLDOWN)
+            };
+            if self.under_frames >= need {
+                self.under_frames = 0;
+                let mut stepped = None;
+                for _ in 0..rungs {
+                    match step_up(&mut effective, &ceiling) {
+                        Some(feature) => {
+                            stepped = Some(feature);
+                            self.steps_up += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if let Some(feature) = stepped {
                     self.effective = Some(effective);
-                    self.steps_up += 1;
                     self.last_step = Some(feature);
-                    self.cooldown_frames = UP_COOLDOWN;
+                    self.cooldown_frames = cooldown;
                     return Some(feature);
                 }
             }
@@ -811,7 +877,7 @@ mod tests {
     fn hysteresis_band_and_cooldown_prevent_oscillation() {
         let ceiling = RenderQuality::for_tier(2);
         let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
-        // Inside the band (0.6..1.15 x target): no steps ever.
+        // Inside the band (0.75..1.15 x target): no steps ever.
         assert!(drive(&mut c, ceiling, 30.0, 2000).is_empty());
         assert_eq!(c.state().effective, ceiling);
         // Mild miss (1.35x): brief spikes do not step; a
@@ -834,7 +900,13 @@ mod tests {
             ceiling,
             "recovers to ceiling: {stepped:?}"
         );
-        assert_eq!(stepped.first(), Some(&"spot-shadows"), "reverse order up");
+        // Multi-rung severity verdicts (v0.24.0) return the
+        // last feature of the batch; spot-shadows (first in
+        // reverse order) is stepped within the first batch.
+        assert!(
+            !matches!(stepped.first(), Some(&"ssr") | Some(&"planar")),
+            "reverse order up (SSR/planar recover last): {stepped:?}"
+        );
         assert_eq!(
             stepped.last(),
             Some(&"ssr"),
@@ -976,5 +1048,59 @@ mod tests {
         let mut moved = key.clone();
         moved.driver_version = "2".into();
         assert_eq!(c.profile_decision(&moved).0, ReuseDecision::SeedThenVerify);
+    }
+
+    #[test]
+    fn step_up_severity_and_drs_gate() {
+        // Constants are the v0.24.0 recovery cadence.
+        assert_eq!(UP_FACTOR, 0.75);
+        assert_eq!(UP_FRAMES, 90);
+        assert_eq!(UP_COOLDOWN, 60);
+        // Large headroom (5 ms vs 33.3 target, ratio ~0.15)
+        // recovers multi-rung fast from the Cpu seed: first
+        // step within ~15 frames, not UP_FRAMES.
+        let ceiling = RenderQuality::for_tier(2);
+        let mut c = AdaptiveQuality::new(AdapterClass::Cpu);
+        let stepped = drive(&mut c, ceiling, 5.0, 40);
+        assert!(!stepped.is_empty(), "fast recovery: {stepped:?}");
+        // DRS gate: while DRS scale is below the ceiling
+        // render_scale, no feature steps up even with huge
+        // headroom — resolution recovers first.
+        let mut c = AdaptiveQuality::new(AdapterClass::Discrete);
+        drive(&mut c, ceiling, 200.0, 300); // crater DRS + ladder
+        assert!(c.state().drs_scale < ceiling.render_scale);
+        let eff_before = c.state().effective;
+        // A few fast frames: DRS still below ceiling, ladder
+        // must not move (EMA also needs to fall, so drive
+        // until EMA is under UP_FACTOR but DRS unrecovered).
+        let stepped = drive(&mut c, ceiling, 5.0, 60);
+        if c.state().drs_scale < ceiling.render_scale - 1e-4 {
+            assert!(
+                stepped.is_empty(),
+                "stepped up during DRS recovery: {stepped:?}"
+            );
+            assert_eq!(c.state().effective.ssao_scale, eff_before.ssao_scale);
+        }
+        // Eventually everything recovers to the ceiling.
+        drive(&mut c, ceiling, 5.0, 8000);
+        assert_eq!(c.state().effective, ceiling);
+    }
+
+    #[test]
+    fn ultra_ceiling_seeds_capped_and_sheds_first_rungs() {
+        // Tier 3 Ultra ceiling on Integrated seeds at tier1
+        // scales (never seeds INTO ultra); on Discrete it is
+        // the ceiling and the ladder sheds ultra rungs first.
+        let ultra = RenderQuality::for_tier(3);
+        let mut igpu = AdaptiveQuality::new(AdapterClass::Integrated);
+        let eff = igpu.configure(ultra, on());
+        assert_eq!(eff.ssao_scale, 0.5);
+        assert_eq!(eff.shadow_map_size, 2048);
+        assert_eq!(eff.tier, 3, "tier label stays the ceiling's");
+        let mut dgpu = AdaptiveQuality::new(AdapterClass::Discrete);
+        assert_eq!(dgpu.configure(ultra, on()), ultra);
+        let stepped = drive(&mut dgpu, ultra, 45.0, 200);
+        assert_eq!(stepped.first(), Some(&"ssr"));
+        assert!(dgpu.state().effective.ssr_steps < 96, "ultra SSR rung shed");
     }
 }

@@ -45,7 +45,7 @@ pub const MAX_SPOT_SHADOWS: usize = 8;
 /// their passes from (same struct, one sender knob).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderQuality {
-    /// 0 low, 1 default, 2 high.
+    /// 0 low, 1 default, 2 high, 3 ultra (v0.24.0).
     pub tier: u8,
     pub ssao_scale: f32,
     pub motion_blur_samples: u32,
@@ -126,6 +126,31 @@ impl RenderQuality {
                 ssr_scale: 0.5,
                 ssr_steps: 24,
             },
+            // Tier 3 Ultra (v0.24.0): sender-ceiling only —
+            // adaptive seeding still caps by adapter class
+            // (Cpu tier0 / Integrated tier1) and the ladder
+            // sheds from these rungs first; nothing seeds
+            // INTO ultra from a benchmark tier assignment.
+            3 => RenderQuality {
+                tier: 3,
+                ssao_scale: 1.0,
+                motion_blur_samples: 24,
+                planar_scale: 1.0,
+                volumetric_steps: 40,
+                volumetric_scale: 0.75,
+                shadow_map_size: 4096,
+                spot_shadow_count: 8,
+                spot_shadow_size: 1024,
+                render_scale: 1.0,
+                taa_enabled: true,
+                taa_history_weight: 0.96,
+                clustered_enabled: true,
+                max_cluster_lights: 128,
+                shadow_atlas_size: 4096,
+                probe_gi_enabled: true,
+                ssr_scale: 1.0,
+                ssr_steps: 96,
+            },
             2 => RenderQuality {
                 tier: 2,
                 ssao_scale: 1.0,
@@ -186,7 +211,7 @@ impl RenderQuality {
     /// samples and volumetric steps; nonzero values clamp to
     /// the allocatable range.
     pub fn clamped(mut self) -> Self {
-        self.tier = self.tier.min(2);
+        self.tier = self.tier.min(3);
         let scale = |v: f32| if v <= 0.0 { 0.0 } else { v.clamp(0.1, 1.0) };
         self.ssao_scale = scale(self.ssao_scale);
         if self.motion_blur_samples > 0 {
@@ -299,9 +324,9 @@ pub struct SpotLight {
     pub inner_cone_degrees: f32,
     pub outer_cone_degrees: f32,
     /// Cast a real perspective shadow map (re-aimed per
-    /// frame). The first `quality.spot_shadow_count`
-    /// cast_shadow spots in list order get maps — senders
-    /// order nearest-first (streetlights, then headlights).
+    /// frame). The `quality.spot_shadow_count` most
+    /// important cast_shadow spots (intensity/distance^2
+    /// to the camera, v0.24.0) get maps.
     pub cast_shadow: bool,
 }
 
@@ -497,27 +522,62 @@ impl SceneLights {
         } else {
             [0.0, 1.0, 0.0]
         };
-        let view = mat_look_at(eye, center, up);
+        // Texel snap (v0.24.0): quantize the light-space
+        // view translation (x/y) to whole shadow texels, so
+        // a moving shadow_center (player-following cascade)
+        // does not make shadow edges crawl/swim between
+        // frames. Depth (z) is left continuous — it does
+        // not move the texel grid. Offset <= half a texel.
+        let mut view = mat_look_at(eye, center, up);
+        let texel_world = (2.0 * radius) / self.quality.clamped().shadow_map_size.max(1) as f32;
+        view[12] = (view[12] / texel_world).round() * texel_world;
+        view[13] = (view[13] / texel_world).round() * texel_world;
         let proj = mat_ortho(-radius, radius, -radius, radius, 0.1, radius * 3.0 + 10.0);
         mat_mul(&proj, &view)
     }
 
-    /// Indices of the spots that get shadow maps this frame:
-    /// the first `quality.spot_shadow_count` cast_shadow spots
-    /// in list order (senders order nearest-first).
+    /// Indices of the spots that get shadow maps this frame,
+    /// list order (legacy sender-ordered path; the renderer
+    /// uses `spot_shadow_indices_from`).
     pub fn spot_shadow_indices(&self) -> Vec<usize> {
+        self.spot_shadow_indices_from(self.shadow_center)
+    }
+
+    /// Spot shadow selection by importance (v0.24.0): the
+    /// `quality.spot_shadow_count` cast_shadow spots with the
+    /// highest intensity/distance^2 to `eye` get maps, so a
+    /// bright near headlight/streetlight is never evicted by
+    /// a dim far one just because the sender listed it later.
+    /// Ties keep list order (stable, deterministic).
+    pub fn spot_shadow_indices_from(&self, eye: [f32; 3]) -> Vec<usize> {
         let want = self
             .quality
             .clamped()
             .spot_shadow_count
             .min(MAX_SPOT_SHADOWS as u32) as usize;
-        self.spots
+        let mut casters: Vec<usize> = self
+            .spots
             .iter()
             .enumerate()
             .filter(|(_, s)| s.cast_shadow)
-            .take(want)
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        let importance = |i: usize| {
+            let s = &self.spots[i];
+            let d = [
+                s.position[0] - eye[0],
+                s.position[1] - eye[1],
+                s.position[2] - eye[2],
+            ];
+            s.intensity / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1.0)
+        };
+        casters.sort_by(|&a, &b| {
+            importance(b)
+                .partial_cmp(&importance(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        casters.truncate(want);
+        casters
     }
 }
 
@@ -740,6 +800,23 @@ mod tests {
         assert_eq!(high.volumetric_steps, 40);
         assert_eq!(high.ssao_scale, 1.0);
         assert_eq!(high.planar_scale, 1.0);
+        // Tier 3 Ultra (v0.24.0) exact preset.
+        let ultra = RenderQuality::for_tier(3);
+        assert_eq!(ultra.tier, 3);
+        assert_eq!(ultra.ssao_scale, 1.0);
+        assert_eq!(ultra.motion_blur_samples, 24);
+        assert_eq!(ultra.planar_scale, 1.0);
+        assert_eq!(ultra.volumetric_steps, 40);
+        assert_eq!(ultra.volumetric_scale, 0.75);
+        assert_eq!(ultra.shadow_map_size, 4096);
+        assert_eq!(ultra.spot_shadow_count, 8);
+        assert_eq!(ultra.spot_shadow_size, 1024);
+        assert_eq!(ultra.shadow_atlas_size, 4096);
+        assert_eq!(ultra.max_cluster_lights, 128);
+        assert_eq!(ultra.ssr_scale, 1.0);
+        assert_eq!(ultra.ssr_steps, 96);
+        assert_eq!(ultra.taa_history_weight, 0.96);
+        assert_eq!(ultra.clamped(), ultra, "ultra survives clamping");
         // Unknown tiers fall back to the default, never panic.
         assert_eq!(RenderQuality::for_tier(9).tier, 1);
         assert_eq!(RenderQuality::default().tier, 1);
@@ -897,5 +974,61 @@ mod tests {
         assert!(ground[2] > 0.0 && ground[2] < 1.0);
         let car_roof = project([0.0, 1.5, 0.0]);
         assert!(car_roof[2] < ground[2], "roof nearer lamp: {car_roof:?}");
+    }
+
+    #[test]
+    fn shadow_cascade_texel_snap_is_stable() {
+        // Sub-texel centre movement mostly does not move the
+        // cascade: sweeping the centre 1 mm at a time across
+        // 20 mm (texel world = 2*26/2048 ~= 25 mm) yields far
+        // fewer distinct cascades than positions — the snap
+        // quantizes to whole texels. Without snapping every
+        // position would give a distinct matrix.
+        let mut lights = SceneLights::default();
+        // Compare the cascade x/y translation (the texel
+        // grid position); depth translation stays continuous
+        // by design and does not move shadow edges.
+        let mut distinct: Vec<(u32, u32)> = Vec::new();
+        for i in 0..20 {
+            lights.shadow_center = [i as f32 * 0.001, 0.0, -8.0];
+            let vp = lights.shadow_view_proj();
+            let key = (vp[12].to_bits(), vp[13].to_bits());
+            if !distinct.contains(&key) {
+                distinct.push(key);
+            }
+        }
+        assert!(distinct.len() <= 4, "{} distinct cascades", distinct.len());
+        // A full metre move does move it.
+        lights.shadow_center = [1.0, 0.0, -8.0];
+        let vp = lights.shadow_view_proj();
+        assert!(!distinct.contains(&(vp[12].to_bits(), vp[13].to_bits())));
+    }
+
+    #[test]
+    fn spot_shadow_selection_by_importance() {
+        let spot = |pos: [f32; 3], intensity: f32| SpotLight {
+            position: pos,
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0; 3],
+            intensity,
+            range: 30.0,
+            inner_cone_degrees: 20.0,
+            outer_cone_degrees: 40.0,
+            cast_shadow: true,
+        };
+        let mut lights = SceneLights {
+            // Dim far lamp listed first, bright near lamp last:
+            // importance selection must pick the near/bright
+            // ones, not list order.
+            spots: vec![
+                spot([100.0, 6.0, 0.0], 10.0),
+                spot([50.0, 6.0, 0.0], 10.0),
+                spot([2.0, 6.0, 0.0], 10.0),
+                spot([3.0, 6.0, 0.0], 500.0),
+            ],
+            ..SceneLights::default()
+        };
+        lights.quality = RenderQuality::for_tier(0); // 2 slots
+        assert_eq!(lights.spot_shadow_indices_from([0.0, 0.0, 0.0]), vec![3, 2]);
     }
 }

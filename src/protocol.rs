@@ -701,7 +701,7 @@ pub fn parse_lights(root: &crate::json::Json) -> Result<Option<SceneLights>, Str
     // HDR pipeline (v0.10.0 slice A, all optional, clamped).
     if let Some(q) = l.get("quality") {
         let tier = q.get("tier").and_then(|v| v.as_f64()).unwrap_or(1.0);
-        let mut quality = RenderQuality::for_tier(tier.clamp(0.0, 2.0) as u8);
+        let mut quality = RenderQuality::for_tier(tier.clamp(0.0, 3.0) as u8);
         if let Some(v) = q.get("ssaoScale").and_then(|v| v.as_f64()) {
             quality.ssao_scale = v as f32;
         }
@@ -900,6 +900,15 @@ mod lights_tests {
         .lights
         .unwrap();
         assert_eq!(tier0.quality, crate::light::RenderQuality::for_tier(0));
+        // Tier 3 Ultra preset over the wire (v0.24.0).
+        let tier3 = parse_frame(
+            r##"{"w":10,"h":10,"quads":[],"lights":{"quality":{"tier":3}}}"##,
+            &mut intern,
+        )
+            .unwrap()
+            .lights
+            .unwrap();
+        assert_eq!(tier3.quality, crate::light::RenderQuality::for_tier(3));
         let plain = parse_frame(
             r##"{"w":10,"h":10,"quads":[],"lights":{"wetness":0.5}}"##,
             &mut intern,

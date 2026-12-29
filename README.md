@@ -1129,3 +1129,58 @@ frame-cost counters are heuristics until profiled on GF65.
   still unmeasured until the run above happens on the
   device (pin bump parent-owned); this release is the
   measurement path, not the measurement.
+
+## v0.24.0 — graphics-quality pass
+
+Audit-driven quality fixes across the frame graph (no new
+passes, same contracts):
+
+- **Probe GI bounce-only**: `bake_from_scene` no longer
+  bakes direct irradiance into probes (fs_mesh already
+  shades every direct light per fragment — the probe was
+  double-counting it). Probes carry hemisphere ambient +
+  one ground bounce of the direct lights, staged by
+  `PROBE_BOUNCE_COEFFICIENT`. The duplicate ambient-
+  specular term in fs_mesh (irradiance x fresnel, on top
+  of the env/planar lobes) is removed.
+- **Composite**: CAS clamp box includes the centre texel
+  (bright/dark detail is no longer clamped into the
+  neighbour range), interleaved-gradient-noise dither at
+  +-1 LSB against 8-bit banding, aspect-correct (circular)
+  vignette.
+- **Normals**: cofactor (inverse-transpose) normal
+  transform for model + bone matrices (non-uniform scale
+  no longer skews normals), `front_facing` flip for
+  double-sided materials, derivative-based specular AA
+  roughness widening against sub-pixel normal sparkle.
+- **TAA**: variance clipping (mean +- stddev intersected
+  with the neighbourhood AABB, ported from the
+  temporal_upscaler CPU reference), Karis tonemapped
+  blend weights, Catmull-Rom history sampling, and a
+  negative texture mip bias scaled by render_scale
+  (log2(scale) - 0.5 with TAA on).
+- **Shadows**: directional cascade centre texel-snapped
+  in light space (no edge crawl), rotated Poisson-disk
+  PCF (directional + spot), normal-offset directional
+  sampling, cascade edge fade to lit, and spot shadow
+  selection by importance (intensity/distance^2 to the
+  camera) instead of sender list order.
+- **SSR**: early-out on up-facing pixels when the planar
+  pass is active (no double reflection on wet ground),
+  fresnel-weighted confidence.
+- **Bloom/SSAO**: Karis 13-tap downsample with
+  1/(1+luminance) firefly weighting, 9-tap tent upsample;
+  SSAO luminance gate (emissive/bright pixels are not
+  AO-darkened) and frame-rotated kernel hash for TAA to
+  average out.
+- **Adaptive step-up**: UP_FACTOR 0.6 -> 0.75, UP_FRAMES
+  240 -> 90, UP_COOLDOWN 180 -> 60, severity mirroring
+  (ratio < 0.35 recovers multi-rung fast), and no feature
+  step-up while DRS scale is still below the ceiling
+  render_scale (resolution recovers first).
+- **Tier 3 Ultra preset** (sender ceiling only; adaptive
+  seeding still caps by adapter class): SSAO 1.0, motion
+  24, planar 1.0, volumetrics 40 @ 0.75, directional
+  shadow 4096, spot shadows 8 @ 1024 in a 4096 atlas,
+  cluster lights 128, SSR 1.0/96 steps, TAA history 0.96.
+  Mirrored in protocol parsing and ts/engine.ts.
