@@ -2381,7 +2381,11 @@ export function stepVehicle(
   const speed = vehicleSpeed(v);
 
   const lock = 0.62 - 0.46 * clampN(speed / 70, 0, 1);
-  const targetSteer = clampN(input.steer, -1, 1) * lock;
+  // Sign (mirror of vehicle.rs): forward=(sin,cos) in xz, so
+  // heading increase rotates toward +x = screen-LEFT from a
+  // chase camera facing +z. Right input (+1) therefore needs
+  // a negative steerAngle so heading decreases (yaw right).
+  const targetSteer = -clampN(input.steer, -1, 1) * lock;
   const steerRate = Math.abs(targetSteer) > Math.abs(v.steerAngle) ? 5.2 : 7.5;
   v.steerAngle += clampN(targetSteer - v.steerAngle, -steerRate * dt, steerRate * dt);
 

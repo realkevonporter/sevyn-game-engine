@@ -88,7 +88,10 @@ impl VehicleSpec {
 /// steering smoothing in the step makes digital steer drivable.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VehicleInput {
-    /// -1 (left) .. 1 (right).
+    /// -1 (left) .. 1 (right). Right input must yaw the car
+    /// toward screen-right from the chase camera: forward is
+    /// (sin, cos) in xz, so facing +z screen-right is -x and a
+    /// right turn DECREASES heading.
     pub steer: f32,
     /// 0..1.
     pub throttle: f32,
@@ -265,7 +268,12 @@ pub fn step_vehicle(
     // Full lock 0.62 rad parked, 0.16 rad at top speed — the
     // same curve keyboard and pad share.
     let lock = 0.62 - 0.46 * clamp(speed / 70.0, 0.0, 1.0);
-    let target_steer = clamp(input.steer, -1.0, 1.0) * lock;
+    // Sign: steer_angle is added to heading for the wheel
+    // visual (rotY = heading + steer_angle), and heading
+    // increase rotates forward (sin, cos) toward +x, which
+    // is screen-LEFT from a chase camera facing +z. So a
+    // right input (+1) needs a negative steer_angle.
+    let target_steer = -clamp(input.steer, -1.0, 1.0) * lock;
     let steer_rate = if target_steer.abs() > v.steer_angle.abs() {
         5.2 // turn-in
     } else {
@@ -756,8 +764,8 @@ mod tests {
             ..Default::default()
         };
         drive(&mut v, &spec, turn, 1.2);
-        assert!(v.heading > 0.5, "turned right, heading {}", v.heading);
-        assert!(v.x > 3.0, "moved right x={}", v.x);
+        assert!(v.heading < -0.5, "right input yaws right (heading decreases), heading {}", v.heading);
+        assert!(v.x < -3.0, "moved toward screen-right (-x facing +z) x={}", v.x);
         assert!(
             !v.drifting,
             "grip corner is not a drift, slip {}",

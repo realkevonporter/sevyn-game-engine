@@ -306,9 +306,13 @@ impl Default for DrsConfig {
             min_scale: 0.67,
             max_scale: 1.0,
             deadband_frac: 0.06,
-            max_step_down: 0.08,
+            // v0.21.1: dwell + small steps. Adjusting every
+            // 4 frames changed render size constantly, which
+            // invalidated TAA history (size-keyed) and left
+            // no AA at all while adapting (GF65 UHD 630).
+            max_step_down: 0.04,
             max_step_up: 0.02,
-            adjust_interval_frames: 4,
+            adjust_interval_frames: 15,
             ema_alpha: 0.15,
         }
     }
@@ -440,7 +444,10 @@ impl DrsController {
         } else {
             delta.min(self.config.max_step_up)
         };
-        let new_scale = (self.scale + clamped).clamp(self.config.min_scale, self.config.max_scale);
+        // Quantize to a 0.025 grid so render size (and TAA
+        // history) stays stable between adjustments.
+        let new_scale = ((self.scale + clamped) / 0.025).round() * 0.025;
+        let new_scale = new_scale.clamp(self.config.min_scale, self.config.max_scale);
         if (new_scale - self.scale).abs() > 1e-5 {
             self.adjustments += 1;
         }
