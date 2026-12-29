@@ -83,6 +83,14 @@ pub mod vehicle;
 pub mod virtual_geometry;
 pub mod virtual_texture;
 pub mod water_sky;
+pub mod async_streaming;
+pub mod facial_mocap;
+pub mod motion_matching;
+pub mod net_relay;
+pub mod temporal_upscaler;
+pub mod texture_cook;
+pub mod tier_cost;
+pub mod usdc;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 pub mod world;

@@ -485,3 +485,136 @@ mod wave_b_tests {
         assert!(cook_asset("sounds/bad.opus", b"not ogg", &resolve).is_err());
     }
 }
+
+// ------------------------------------------------- texture cook (Wave A)
+// Mip generation + BC cook for bundle textures. The BC codec is
+// block_compression (production); texture_cook adds the mip chain
+// (box filter, sRGB-linear option, NPOT, tier mip-skip) and the
+// per-mip offset manifest the runtime streams from. BC7/ASTC stay
+// honest Unsupported hooks in texture_cook — never fake data.
+
+/// Cook one RGBA8 texture for a bundle: tier-capped mip chain,
+/// BC3 when the source has meaningful alpha, BC1 otherwise.
+pub fn cook_texture_asset(
+    path: &str,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    engine_tier: u8,
+) -> Result<crate::texture_cook::CookedTexture, String> {
+    use crate::texture_cook::{cook, BcFormat, CookConfig, RgbaImage};
+    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 250);
+    let format = if has_alpha { BcFormat::Bc3 } else { BcFormat::Bc1 };
+    let config = CookConfig::for_tier(
+        crate::tier_cost::Tier::from_engine_tier(engine_tier),
+        format,
+    );
+    let img = RgbaImage::new(width, height, rgba.to_vec())
+        .map_err(|e| format!("cook {path}: {e}"))?;
+    let mut cost = crate::tier_cost::FrameCost::new();
+    cook(path, &img, &config, &mut cost).map_err(|e| format!("cook {path}: {e:?}"))
+}
+
+/// Cook a batch of textures in parallel on the async_streaming
+/// job pool (cook is CPU-bound per texture; the pool's priority +
+/// backpressure keep a huge bundle cook from flooding memory).
+/// Results come back in input order; failures are per-texture.
+pub fn cook_texture_batch(
+    textures: Vec<(String, Vec<u8>, u32, u32)>,
+    engine_tier: u8,
+) -> Vec<Result<crate::texture_cook::CookedTexture, String>> {
+    use crate::async_streaming::{Completion, JobPool, Priority, StreamConfig};
+    let config = StreamConfig::for_tier(crate::tier_cost::Tier::from_engine_tier(engine_tier));
+    let pool = JobPool::new(config);
+    let count = textures.len();
+    for (index, (path, rgba, width, height)) in textures.into_iter().enumerate() {
+        let _ = pool.submit(format!("texcook:{index}"), Priority::Normal, move |_token| {
+            let cooked = cook_texture_asset(&path, &rgba, width, height, engine_tier)?;
+            // Serialize manifest text + packed data for the handoff;
+            // the caller re-derives the CookedTexture from the
+            // manifest offsets (data is the payload that ships).
+            let mut out = cooked.manifest.to_text().into_bytes();
+            out.push(0);
+            out.extend_from_slice(&cooked.data);
+            Ok(out)
+        });
+    }
+    let mut results: Vec<Option<Result<crate::texture_cook::CookedTexture, String>>> =
+        (0..count).map(|_| None).collect();
+    let mut remaining = count;
+    while remaining > 0 {
+        for completion in pool.drain_completions() {
+            let (index, result) = match completion {
+                Completion::Done { key, bytes, .. } => {
+                    let index: usize = key
+                        .strip_prefix("texcook:")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(usize::MAX);
+                    let split = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                    let manifest_text = String::from_utf8_lossy(&bytes[..split]).into_owned();
+                    let data = bytes[split + 1.min(bytes.len() - split)..].to_vec();
+                    (
+                        index,
+                        crate::texture_cook::CookManifest::from_text(&manifest_text)
+                            .map(|manifest| crate::texture_cook::CookedTexture { manifest, data })
+                            .map_err(|e| format!("texcook manifest round-trip: {e}")),
+                    )
+                }
+                Completion::Failed { key, error, .. } => {
+                    let index: usize = key
+                        .strip_prefix("texcook:")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(usize::MAX);
+                    (index, Err(error))
+                }
+                Completion::Cancelled { key, .. } => {
+                    let index: usize = key
+                        .strip_prefix("texcook:")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(usize::MAX);
+                    (index, Err("texcook cancelled".into()))
+                }
+            };
+            if index < count && results[index].is_none() {
+                results[index] = Some(result);
+                remaining -= 1;
+            }
+        }
+        if remaining > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("texcook: missing result".into())))
+        .collect()
+}
+
+#[cfg(test)]
+mod wave_a_texture_cook_tests {
+    use super::*;
+
+    #[test]
+    fn cook_texture_asset_builds_mip_chain_and_manifest() {
+        let rgba = vec![200u8, 40, 40, 255].repeat(64 * 64);
+        let cooked = cook_texture_asset("assets/tex/brick.png", &rgba, 64, 64, 2).unwrap();
+        assert!(cooked.manifest.mips.len() >= 6, "{:?}", cooked.manifest.mips.len());
+        assert_eq!(cooked.data.len(), cooked.manifest.total_bytes);
+        // Alpha source selects BC3.
+        let rgba_a = vec![10u8, 20, 30, 128].repeat(16 * 16);
+        let cooked_a = cook_texture_asset("assets/tex/glass.png", &rgba_a, 16, 16, 2).unwrap();
+        assert_eq!(cooked_a.manifest.format, crate::texture_cook::BcFormat::Bc3);
+    }
+
+    #[test]
+    fn cook_texture_batch_parallel_preserves_order() {
+        let batch = vec![
+            ("a.png".to_string(), vec![255u8, 0, 0, 255].repeat(32 * 32), 32, 32),
+            ("b.png".to_string(), vec![0u8, 255, 0, 255].repeat(16 * 16), 16, 16),
+        ];
+        let results = cook_texture_batch(batch, 1);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().unwrap().manifest.source_name, "a.png");
+        assert_eq!(results[1].as_ref().unwrap().manifest.source_name, "b.png");
+    }
+}

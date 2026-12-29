@@ -1467,3 +1467,81 @@ mod tests {
         assert!(w.jaw_open() > 0.5);
     }
 }
+
+// ------------------------------------------------- facial mocap (Wave A)
+// Landmark/BVH performance capture feeding the Expression stack
+// above: semantic_weights (geometric extractor, neutral-calibrated)
+// and the bounded blendshape solver produce named morph weights
+// that layer over gameplay facial state via layer_expression.
+// Landmarks are caller-supplied (camera tracker / BVH face joints);
+// no ML detection is claimed. BVH body mocap parses via
+// facial_mocap::parse_bvh beside the FBX/USDA importers.
+
+/// Convert mocap semantic weights into a cinematic Expression.
+pub fn expression_from_landmarks(
+    landmarks: &crate::facial_mocap::Landmarks,
+    neutral: &crate::facial_mocap::Landmarks,
+    cost: &mut crate::tier_cost::FrameCost,
+) -> Expression {
+    crate::facial_mocap::semantic_weights(landmarks, neutral, cost)
+        .into_iter()
+        .collect()
+}
+
+/// Solve blendshape weights for a target vertex/landmark delta and
+/// name them into an Expression (weights clamped 0..=1 by solver).
+pub fn expression_from_solve(
+    shape_names: &[String],
+    basis: &[Vec<f32>],
+    target: &[f32],
+    engine_tier: u8,
+    cost: &mut crate::tier_cost::FrameCost,
+) -> Result<(Expression, f32), String> {
+    let config = crate::facial_mocap::MocapConfig::for_tier(
+        crate::tier_cost::Tier::from_engine_tier(engine_tier),
+    );
+    let (weights, residual) =
+        crate::facial_mocap::solve_blendshapes(basis, target, &config, cost)?;
+    let mut expression = Expression::new();
+    for (name, weight) in shape_names.iter().zip(weights.iter()) {
+        if *weight > 0.001 {
+            expression.insert(name.clone(), *weight);
+        }
+    }
+    Ok((expression, residual))
+}
+
+#[cfg(test)]
+mod wave_a_facial_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn mocap_expression_layers_over_gameplay() {
+        // Neutral vs mouth-open landmarks: jaw weight must rise and
+        // layer over a gameplay grimace without zeroing blink.
+        let mut neutral: crate::facial_mocap::Landmarks = HashMap::new();
+        for (name, xy) in [
+            ("eye_l", [40.0, 50.0]), ("eye_r", [60.0, 50.0]),
+            ("eye_l_top", [40.0, 47.0]), ("eye_l_bottom", [40.0, 53.0]),
+            ("eye_r_top", [60.0, 47.0]), ("eye_r_bottom", [60.0, 53.0]),
+            ("brow_l", [40.0, 40.0]), ("brow_r", [60.0, 40.0]),
+            ("mouth_l", [42.0, 75.0]), ("mouth_r", [58.0, 75.0]),
+            ("mouth_top", [50.0, 74.0]), ("mouth_bottom", [50.0, 76.0]),
+        ] {
+            neutral.insert(name.into(), xy);
+        }
+        let mut open = neutral.clone();
+        open.insert("mouth_bottom".into(), [50.0, 84.0]);
+        let mut cost = crate::tier_cost::FrameCost::new();
+        let mocap = expression_from_landmarks(&open, &neutral, &mut cost);
+        let mut gameplay = Expression::new();
+        gameplay.insert("blink".into(), 0.8);
+        let layered = layer_expression(&gameplay, &mocap, 1.0);
+        assert_eq!(layered.get("blink"), Some(&0.8));
+        assert!(
+            layered.values().any(|v| *v > 0.05),
+            "mouth-open mocap must produce a nonzero morph: {layered:?}"
+        );
+    }
+}
