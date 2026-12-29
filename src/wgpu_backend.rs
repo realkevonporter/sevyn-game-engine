@@ -5183,7 +5183,7 @@ impl WgpuRenderer {
                 if quality.render_scale >= 0.99 {
                     0.0
                 } else {
-                    ((1.0 - quality.render_scale) * 1.6).clamp(0.15, 0.65)
+                    ((1.0 - quality.render_scale) * 1.0).clamp(0.1, 0.35)
                 },
                 [
                     exposure,

@@ -981,3 +981,28 @@ Measured after (same llvmpipe profile, 30 frames):
 Underground median 995 ms / last-5 689 ms at renderScale
 0.67 (was 0.5); Hero median total 272 ms / last-5 195 ms.
 GF65 proof owed — pin bump is parent-owned.
+
+## v0.21.1 — steering direction + DRS dwell (GF65 2026-12-29)
+
+Kevon GF65 video: right key turned the Underground car
+left, graphics choppy, performance not smooth (Intel UHD
+630, SHM present, Hartford).
+
+- **Steering sign**: `VehicleInput.steer` is documented
+  -1 left .. +1 right, but forward=(sin,cos) in xz means
+  heading increase rotates toward +x = screen-left from a
+  chase camera facing +z, so +1 steered left. Fixed at the
+  engine layer (Rust + TS mirror): right input now yields
+  negative steer_angle, heading decreases, car yaws toward
+  screen-right. Test asserts heading/x sign; AI callers
+  flip their desired-heading steer sign.
+- **DRS dwell/quantize**: adjust interval 4 -> 15 frames,
+  max step down 0.08 -> 0.04, scale quantized to a 0.025
+  grid. Constant render-size changes invalidated size-keyed
+  TAA history, leaving no AA while adapting.
+- **CAS soften**: sharpening amount
+  ((1-scale)*1.0).clamp(0.1, 0.35), was *1.6 clamp
+  (0.15, 0.65) — unsharpening an aliased upscale into
+  crunch on integrated graphics.
+
+GF65 proof owed.
