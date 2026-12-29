@@ -1006,3 +1006,23 @@ left, graphics choppy, performance not smooth (Intel UHD
   crunch on integrated graphics.
 
 GF65 proof owed.
+
+## v0.21.2 — model-cache thrash fix (GF65 Hartford)
+
+Audit after v0.21.1: daemon model cache cleared itself
+past 32 models; Hartford frames carry 29 resident cell
+GLBs + car/wheels/props, so every frame re-read and
+re-parsed MBs of GLB on the render thread.
+
+- Model cache: LRU evict-oldest-quarter past 256,
+  cache-first lookup, mtime revalidation at most 1/sec
+  per path (was stat-per-instance per frame).
+- RENDER reply model stats opt-in (`modelStats: true`,
+  editor inspector); games no longer receive/parse tens
+  of KB of stats JSON per frame. Perf fragment gains
+  modelLoads/modelCacheHits counters.
+- Adaptive emergency off-rungs open at ratio > 1.5 when
+  ceiling is tier 0 (was 2.5): the 40-80 ms band on
+  integrated graphics shed nothing.
+
+GF65 proof owed.

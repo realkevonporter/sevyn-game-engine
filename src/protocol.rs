@@ -287,6 +287,11 @@ pub struct Frame {
     pub use_static: Option<String>,
     /// v0.15.0 world protocol request (world.rs).
     pub world: Option<crate::world::WorldRequest>,
+    /// v0.21.2: per-model stats in the RENDER reply are
+    /// opt-in (editor inspector). Games never read them and
+    /// Hartford's 29+ cell models made the reply tens of KB
+    /// of JSON parsed into JS objects every frame.
+    pub model_stats: bool,
 }
 
 /// Cap on static + dynamic instances merged in one frame.
@@ -308,6 +313,7 @@ pub fn parse_frame(
         static_scene: None,
         use_static: None,
         world: None,
+        model_stats: false,
     };
     if !json.contains("\"meshes\"")
         && !json.contains("\"camera3d\"")
@@ -319,6 +325,10 @@ pub fn parse_frame(
         return Ok(frame);
     }
     let root = crate::json::parse(json).map_err(|e| format!("frame payload: {e}"))?;
+    frame.model_stats = root
+        .get("modelStats")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     frame.lights = parse_lights(&root)?;
     frame.world = crate::world::parse_world(&root)?;
     if let Some(cam) = root.get("camera3d") {

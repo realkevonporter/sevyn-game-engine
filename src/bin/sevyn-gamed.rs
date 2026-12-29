@@ -74,7 +74,7 @@
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -190,7 +190,14 @@ struct Daemon {
     frames: u64,
     /// Loaded glTF models by path, invalidated by mtime+size so
     /// the editor's play-in-editor picks up re-cooked assets.
-    models: HashMap<String, (u64, u64, u64, Arc<Model>)>, // (mtime, size, cache_key, model)
+    models: HashMap<String, (u64, u64, u64, Arc<Model>, Instant)>, // (mtime, size, cache_key, model, last mtime check)
+    /// Insertion order for LRU eviction (v0.21.2). The old
+    /// clear-all past 32 models thrashed every frame in
+    /// Hartford (29 resident cell GLBs + car/wheels/props):
+    /// MBs of GLB re-read + re-parse per frame.
+    model_order: VecDeque<String>,
+    model_loads: u64,
+    model_cache_hits: u64,
     /// Multiplayer session (engine completion): host or joined
     /// client, pumped on every NET verb + RENDER.
     net: Option<NetSession>,
@@ -247,6 +254,32 @@ impl Daemon {
         if !model_path_allowed(path) {
             return Err(format!("model path not allowed: {path}"));
         }
+        // Cache-first (v0.21.2): stat-per-instance per frame
+        // was ~90 syscalls on the render thread. Revalidate
+        // mtime+size at most once a second per path so the
+        // editor still picks up re-cooked assets.
+        if let Some((m, sz, key, model, checked)) = self.models.get(path) {
+            if checked.elapsed() < std::time::Duration::from_secs(1) {
+                self.model_cache_hits += 1;
+                return Ok((*key, model.clone()));
+            }
+            let (m, sz, key, model) = (*m, *sz, *key, model.clone());
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if mtime == m && meta.len() == sz {
+                    if let Some(entry) = self.models.get_mut(path) {
+                        entry.4 = Instant::now();
+                    }
+                    self.model_cache_hits += 1;
+                    return Ok((key, model));
+                }
+            }
+        }
         let meta = std::fs::metadata(path).map_err(|e| format!("model {path}: {e}"))?;
         let mtime = meta
             .modified()
@@ -255,11 +288,6 @@ impl Daemon {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let size = meta.len();
-        if let Some((m, s, key, model)) = self.models.get(path) {
-            if *m == mtime && *s == size {
-                return Ok((*key, model.clone()));
-            }
-        }
         let bytes = std::fs::read(path).map_err(|e| format!("model {path}: {e}"))?;
         let base = std::path::Path::new(path)
             .parent()
@@ -277,11 +305,27 @@ impl Daemon {
             u64::from_le_bytes(digest[0..8].try_into().unwrap()) | 1
         };
         let model = Arc::new(model);
-        if self.models.len() > 32 {
-            self.models.clear();
+        self.model_loads += 1;
+        // LRU evict-oldest-quarter past 256 (mirrors the GPU
+        // cache fix); never clear-all.
+        if !self.models.contains_key(path) {
+            self.model_order.push_back(path.to_string());
+            while self.models.len() >= 256 {
+                let evict = (self.models.len() / 4).max(1);
+                for _ in 0..evict {
+                    match self.model_order.pop_front() {
+                        Some(old) => {
+                            self.models.remove(&old);
+                        }
+                        None => break,
+                    }
+                }
+            }
         }
-        self.models
-            .insert(path.to_string(), (mtime, size, key, model.clone()));
+        self.models.insert(
+            path.to_string(),
+            (mtime, size, key, model.clone(), Instant::now()),
+        );
         Ok((key, model))
     }
 }
@@ -976,9 +1020,10 @@ impl Daemon {
             for req in &frame.meshes {
                 match self.load_model(&req.model) {
                     Ok((key, model)) => {
-                        if !model_stats
-                            .iter()
-                            .any(|s| s.contains(&json_escape(&req.model)))
+                        if frame.model_stats
+                            && !model_stats
+                                .iter()
+                                .any(|s| s.contains(&json_escape(&req.model)))
                         {
                             let warnings: Vec<String> = model
                                 .warnings
@@ -1166,7 +1211,7 @@ impl Daemon {
                             renderer.info.software,
                             model_stats.join(","),
                             world_fragment,
-                            perf_fragment(renderer, pre_ms)
+                            perf_fragment(renderer, pre_ms, self.model_loads, self.model_cache_hits)
                         );
                     }
                     Err(e) => {
@@ -1217,7 +1262,7 @@ impl Daemon {
                 renderer.info.software,
                 model_stats.join(","),
                 world_fragment,
-                perf_fragment(renderer, self.last_overhead_ms)
+                perf_fragment(renderer, self.last_overhead_ms, self.model_loads, self.model_cache_hits)
             );
         }
         "{\"ok\":false,\"error\":\"unknown verb\"}".into()
@@ -1227,10 +1272,10 @@ impl Daemon {
 /// v0.21.0 perf fragment for RENDER replies: apps/HUD can
 /// show fps-side truth (EMA incl. daemon overhead, DRS
 /// scale, culling) instead of guessing.
-fn perf_fragment(renderer: &WgpuRenderer, overhead_ms: f32) -> String {
+fn perf_fragment(renderer: &WgpuRenderer, overhead_ms: f32, model_loads: u64, model_cache_hits: u64) -> String {
     let st = renderer.frame_stats();
     format!(
-        ",\"perf\":{{\"frameMsEma\":{},\"overheadMs\":{:.2},\"drsScale\":{:.3},\"renderScale\":{:.3},\"drawsSubmitted\":{},\"drawsCulled\":{},\"stepsDown\":{},\"lastStep\":{}}}",
+        ",\"perf\":{{\"frameMsEma\":{},\"overheadMs\":{:.2},\"drsScale\":{:.3},\"renderScale\":{:.3},\"drawsSubmitted\":{},\"drawsCulled\":{},\"stepsDown\":{},\"lastStep\":{},\"modelLoads\":{},\"modelCacheHits\":{}}}",
         st.adaptive_ema_ms
             .map(|v| format!("{v:.2}"))
             .unwrap_or_else(|| "null".to_string()),
@@ -1243,6 +1288,8 @@ fn perf_fragment(renderer: &WgpuRenderer, overhead_ms: f32) -> String {
         st.adaptive_last_step
             .map(|v| format!("\"{v}\""))
             .unwrap_or_else(|| "null".to_string()),
+        model_loads,
+        model_cache_hits,
     )
 }
 
@@ -1917,6 +1964,9 @@ fn main() {
         intern: HashMap::new(),
         frames: 0,
         models: HashMap::new(),
+        model_order: VecDeque::new(),
+        model_loads: 0,
+        model_cache_hits: 0,
         net: None,
         net_events: Vec::new(),
         static_scenes: HashMap::new(),
