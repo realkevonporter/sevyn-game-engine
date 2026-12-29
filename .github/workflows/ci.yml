@@ -186,3 +186,21 @@ jobs:
           name: profile-both-llvmpipe
           path: ${{ runner.temp }}/profile
           if-no-files-found: ignore
+
+  license-scan:
+    # Wave B: sevyn-license-scanner in CI (pinned). A non-open
+    # dependency, unprovenanced blob, or missing license fails
+    # the build — the §9.9 gate, measurably $0 vs per-title audit.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust (pinned)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Scan engine tree with sevyn-license-scanner (pinned c81ad91bdf)
+        run: |
+          git clone -q https://github.com/realkevonporter/sevyn-license-scanner.git "$RUNNER_TEMP/scanner"
+          git -C "$RUNNER_TEMP/scanner" checkout -q c81ad91bdf
+          cargo run -q --manifest-path "$RUNNER_TEMP/scanner/Cargo.toml" -- .

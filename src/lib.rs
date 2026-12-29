@@ -17,25 +17,33 @@
 pub mod adaptive;
 pub mod anim;
 pub mod anim_graph;
-pub mod block_compression;
+pub mod anticheat;
 pub mod audio;
+pub mod audio_authoring;
 pub mod avoidance;
 pub mod behavior;
+pub mod block_compression;
 pub mod character;
 pub mod cinematic;
 pub mod city;
 pub mod cloth;
 pub mod clustered;
+pub mod console_profile;
 pub mod cook;
 pub mod crowd_traffic;
+#[cfg(feature = "wgpu")]
+pub mod depth_pyramid_gpu;
 pub mod destruction;
 pub mod gltf;
+#[cfg(feature = "wgpu")]
+pub mod gpu_virtual;
 pub mod ik;
 pub mod import_fidelity;
 pub mod instance;
 pub mod json;
 pub mod light;
 pub mod math3;
+pub mod media_codecs;
 pub mod mesh;
 pub mod nav;
 pub mod navmesh;
@@ -44,10 +52,6 @@ pub mod net_prediction;
 pub mod perception;
 pub mod physics;
 pub mod png;
-#[cfg(feature = "wgpu")]
-pub mod depth_pyramid_gpu;
-#[cfg(feature = "wgpu")]
-pub mod gpu_virtual;
 #[cfg(feature = "wgpu")]
 pub mod postfx;
 #[cfg(feature = "wgpu")]
@@ -72,14 +76,16 @@ pub mod temporal;
 pub mod terrain;
 pub mod texture;
 pub mod underground_models;
+pub mod upscaler;
 pub mod vegetation;
+pub mod vegetation_gen;
 pub mod vehicle;
 pub mod virtual_geometry;
 pub mod virtual_texture;
 pub mod water_sky;
-pub mod world;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
+pub mod world;
 
 /// Entity handle: index into the component stores.
 pub type Entity = u32;
