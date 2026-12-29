@@ -770,6 +770,15 @@ pub fn import_asset(
     if bytes.starts_with(b"Kaydara FBX Binary") {
         return import_fbx(bytes, options);
     }
+    if bytes.starts_with(b"PXR-USDC") {
+        // Wave A: structural USDC reader (bootstrap/TOC/tokens/
+        // strings/fields/fieldsets/paths/specs, own LZ4). Value-rep
+        // decoding + composition remain the named blocker, so this
+        // reports the parsed structure and refuses scene import
+        // rather than faking a scene. Validated on synthetic
+        // fixtures; real OpenUSD-written corpus still owed.
+        return Err(usdc_structural_summary(name, bytes));
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| format!("import {name}: not binary FBX and not UTF-8 text"))?;
     let trimmed = text.trim_start();
@@ -777,10 +786,6 @@ pub fn import_asset(
         import_usda(text, options)
     } else if text.contains("FBXHeaderExtension") || text.contains("Objects:") {
         import_fbx(bytes, options)
-    } else if trimmed.starts_with("PXR-USDC") {
-        Err(format!(
-            "import {name}: binary USDC/crate not supported (USDA text only) — re-export as .usda"
-        ))
     } else {
         Err(format!(
             "import {name}: unrecognized format (want FBX binary/ascii or USDA)"
@@ -3206,5 +3211,24 @@ def Xform "Root"
         assert!((shape.weight - 0.75).abs() < 1e-6);
         let (draw, _) = scene.to_draw_meshes();
         assert_eq!(draw[0].morph_targets.len(), 1);
+    }
+}
+
+/// Structural summary of a binary USDC/crate file via the Wave A
+/// reader, with the value-decoding blocker stated plainly.
+pub fn usdc_structural_summary(name: &str, bytes: &[u8]) -> String {
+    let config = crate::usdc::UsdcConfig::for_tier(crate::tier_cost::Tier::Medium);
+    let mut cost = crate::tier_cost::FrameCost::new();
+    match crate::usdc::parse_crate(bytes, &config, &mut cost) {
+        Ok(layer) => format!(
+            "import {name}: USDC {}.{}.{} structural parse ok ({} tokens, {} fields, {} specs)              but scene import blocked: value-rep decoding + composition not implemented —              re-export as .usda for scene import today",
+            layer.version.0,
+            layer.version.1,
+            layer.version.2,
+            layer.tokens.len(),
+            layer.field_token_indices.len(),
+            layer.specs.len()
+        ),
+        Err(e) => format!("import {name}: USDC structural parse failed: {e:?}"),
     }
 }

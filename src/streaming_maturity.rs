@@ -1781,3 +1781,140 @@ mod tests {
         assert_eq!(unload, vec![(10, 0)]);
     }
 }
+
+// ------------------------------------------------- async prefetch executor
+// Wave A integration: predictive_prefetch (policy, above) now has a
+// production executor — async_streaming::JobPool runs the actual
+// cell loads off-thread, HandoffQueue meters main-thread admission
+// per frame, ResidencyStore holds loaded cell bytes under the tier
+// budget with pinning for the visible set. The loader closure is
+// the game's cell source (file/decode); GPU upload stays with the
+// renderer, fed from `resident_cell` bytes after admission.
+
+pub struct PrefetchExecutor {
+    pool: crate::async_streaming::JobPool,
+    handoff: crate::async_streaming::HandoffQueue,
+    pub residency: crate::async_streaming::ResidencyStore,
+    pub cost: crate::tier_cost::FrameCost,
+}
+
+pub fn cell_key(cell_x: i64, cell_z: i64) -> String {
+    format!("cell:{cell_x}:{cell_z}")
+}
+
+impl PrefetchExecutor {
+    pub fn for_engine_tier(tier: u8) -> Self {
+        let config = crate::async_streaming::StreamConfig::for_tier(
+            crate::tier_cost::Tier::from_engine_tier(tier),
+        );
+        Self {
+            pool: crate::async_streaming::JobPool::new(config),
+            handoff: crate::async_streaming::HandoffQueue::new(config),
+            residency: crate::async_streaming::ResidencyStore::new(
+                config.residency_budget_bytes,
+            ),
+            cost: crate::tier_cost::FrameCost::new(),
+        }
+    }
+
+    /// Queue loads for prefetch requests not already resident.
+    /// ETA <= 0 (already in radius) is Critical, < 2s High, else
+    /// Normal. Returns how many jobs were accepted.
+    pub fn submit_prefetch<F>(&self, requests: &[PrefetchRequest], mut loader: F) -> usize
+    where
+        F: FnMut(i64, i64) -> Box<
+            dyn FnOnce(&crate::async_streaming::CancelToken) -> Result<Vec<u8>, String>
+                + Send
+                + 'static,
+        >,
+    {
+        use crate::async_streaming::Priority;
+        let mut accepted = 0;
+        for req in requests {
+            if self.residency.contains(&cell_key(req.cell_x, req.cell_z)) {
+                continue;
+            }
+            let priority = if req.eta_seconds <= 0.0 {
+                Priority::Critical
+            } else if req.eta_seconds < 2.0 {
+                Priority::High
+            } else {
+                Priority::Normal
+            };
+            let work = loader(req.cell_x, req.cell_z);
+            if self
+                .pool
+                .submit(cell_key(req.cell_x, req.cell_z), priority, work)
+                .is_ok()
+            {
+                accepted += 1;
+            }
+        }
+        accepted
+    }
+
+    /// Main-thread per-frame step: drain completions, admit a
+    /// metered slice into residency. Returns (admitted cells,
+    /// failures) with cell coordinates parsed back out.
+    pub fn poll_frame(&mut self) -> (Vec<(i64, i64)>, Vec<(String, String)>) {
+        self.handoff.push(self.pool.drain_completions());
+        let (admitted, failures) = self.handoff.poll_frame(&mut self.residency, &mut self.cost);
+        let cells = admitted
+            .iter()
+            .filter_map(|k| {
+                let mut parts = k.split(':');
+                if parts.next()? != "cell" {
+                    return None;
+                }
+                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+            })
+            .collect();
+        (cells, failures)
+    }
+
+    pub fn resident_cell(&mut self, cell_x: i64, cell_z: i64) -> Option<&[u8]> {
+        self.residency.get(&cell_key(cell_x, cell_z))
+    }
+
+    /// Pin the visible set so LRU eviction cannot drop cells the
+    /// camera is looking at.
+    pub fn pin_visible(&mut self, cells: &[(i64, i64)]) {
+        for &(x, z) in cells {
+            self.residency.pin(&cell_key(x, z), true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave_a_prefetch_tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_executor_loads_cells_off_thread_into_residency() {
+        let mut exec = PrefetchExecutor::for_engine_tier(1);
+        let requests = vec![
+            PrefetchRequest { cell_x: 1, cell_z: 2, eta_seconds: -1.0, distance_m: 10.0 },
+            PrefetchRequest { cell_x: 3, cell_z: 4, eta_seconds: 5.0, distance_m: 90.0 },
+        ];
+        let accepted = exec.submit_prefetch(&requests, |x, z| {
+            Box::new(move |_token| Ok(format!("cell-bytes-{x}-{z}").into_bytes()))
+        });
+        assert_eq!(accepted, 2);
+        let mut admitted = Vec::new();
+        for _ in 0..200 {
+            let (cells, failures) = exec.poll_frame();
+            assert!(failures.is_empty(), "{failures:?}");
+            admitted.extend(cells);
+            if admitted.len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(admitted.len(), 2);
+        assert_eq!(exec.resident_cell(1, 2), Some(&b"cell-bytes-1-2"[..]));
+        // Already-resident cells are not resubmitted.
+        assert_eq!(exec.submit_prefetch(&requests, |_, _| {
+            Box::new(|_| Ok(vec![]))
+        }), 0);
+    }
+}

@@ -1026,3 +1026,65 @@ re-parsed MBs of GLB on the render thread.
   integrated graphics shed nothing.
 
 GF65 proof owed.
+## v0.22.0 — Wave A next-gap integration (2026-12-29)
+
+Next-gap authoring crate (~7,350 lines, 81 tests) deduped against
+v0.21.0 main and integrated into production paths, in dependency
+order. Dedupe verdicts: virtual_geometry already superseded
+in-engine (QEM cluster DAG + cut + page cache — authoring version
+not copied); BC1/BC3 codec already production in
+block_compression (texture_cook reuses it, adds mip generation +
+cook manifest); TAA/DRS already in temporal.rs + wgpu composite
+(temporal_upscaler adds the full-frame CPU reference resolve +
+WGSL compute source as oracle/port, GPU dispatch sequenced after
+the v0.21.1 steering/DRS/CAS PR which owns those files); facial
+viseme/expression stack already in cinematic.rs (facial_mocap
+adds BVH parse/FK, blendshape solver, landmark extractor feeding
+that stack); NAT/relay was FSM-only in net_prediction (net_relay
+adds the real server/client transport behind it).
+
+- **async_streaming + texture_cook first**: thread-pool job queue
+  (priority/cancel/backpressure), byte-budget LRU residency with
+  pinning, per-frame handoff metering; `PrefetchExecutor` in
+  streaming_maturity runs predictive-prefetch cell loads
+  off-thread into residency. Texture cook: mip chain (box filter,
+  sRGB-linear, NPOT, tier mip-skip) + BC1/BC3 via
+  block_compression + offset manifest (text round-trip);
+  `cook_texture_asset`/`cook_texture_batch` (parallel batch on
+  the job pool) in cook.rs. BC7/ASTC remain honest Unsupported.
+- **motion_matching + retarget, facial_mocap**: weighted feature
+  pose DB, exact brute-force + KD-tree search, continuity
+  re-ranking, skeleton retargeting (Mixamo prefixes, rest-pose
+  deltas, height-ratio root scale) on engine math3::Vec3;
+  `MotionMatchingSelector` in anim_graph cooks trajectory
+  features from RootMotionTracks and selects (clip, frame) per
+  frame. BVH parser + FK, bounded blendshape solver, semantic
+  landmark weights + smoother; cinematic Expression adapters
+  layer mocap over gameplay facial state. Landmarks are
+  caller-supplied — no ML detection claimed.
+- **temporal_upscaler**: CPU reference resolve (Halton jitter,
+  motion-vector reprojection, neighborhood/variance clamp, depth
+  disocclusion rejection, reactive mask, sharpening) + WGSL
+  compute port source. Not FSR, not DLSS, not neural — no vendor
+  code/weights; neural stages remain compute-spend decisions.
+- **net_relay**: UDP relay server/client (registration, address
+  learning, forwarding, expiry, token-bucket rate limit,
+  keepalive/RTT, punch + relay fallback) + in-memory transport;
+  `RelayTransport` in net_prediction drives the NatSession FSM
+  into RelayConnected and refuses sends before allocation.
+  FLAGGED before internet exposure: no encryption/auth (session
+  id is a bearer token — DTLS-equivalent + Sevyn ID identity
+  required), hosting/abuse policy is a Kevon decision. Real-UDP
+  loopback test stays #[ignore]d (sandbox blocks UDP sends);
+  run on a normal host/GF65 before calling relay proven.
+- **usdc last**: structural reader (bootstrap/TOC/tokens/strings/
+  compressed ints/fields/fieldsets/paths/specs, own LZ4) wired
+  into import_fidelity — .usdc now reports parsed structure with
+  the blocker named instead of a blanket reject. Value-rep
+  decoding + composition remain unimplemented; synthetic-fixture
+  validated only, real OpenUSD-written corpus owed. No scene
+  import claim.
+
+Evidence level: code + unit tests (incl. 7 production-wiring
+tests) + CI. No llvmpipe/GF65 claim for these systems yet;
+frame-cost counters are heuristics until profiled on GF65.

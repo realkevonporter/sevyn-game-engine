@@ -453,3 +453,158 @@ mod tests {
         assert!(approx(acc.translation.z, 3.0));
     }
 }
+
+// ------------------------------------------------- motion matching (Wave A)
+// Pose-database locomotion selection beside the state machine /
+// blend spaces above: clips are cooked into a motion_matching
+// PoseDatabase (trajectory features sampled from each clip's
+// RootMotionTrack), and per frame the desired trajectory picks the
+// best (clip, frame) with continuity re-ranking. The chosen pose
+// blends through the existing blend/inertialize path — this
+// selector owns *which* pose, not the blending. Retargeting for
+// foreign rigs is motion_matching::retarget (auto bone mapping).
+
+pub struct MotionMatchingSelector {
+    db: crate::motion_matching::PoseDatabase,
+    tree: Option<crate::motion_matching::KdTree>,
+    weights: crate::motion_matching::GroupWeights,
+    config: crate::motion_matching::SearchConfig,
+    current: Option<(u32, u32)>,
+    pub cost: crate::tier_cost::FrameCost,
+}
+
+/// Trajectory feature layout: 3 future root positions (xz) +
+/// 3 future root velocities (xz), sampled at +0.33/+0.66/+1.0s.
+pub fn trajectory_layout() -> crate::motion_matching::FeatureLayout {
+    use crate::motion_matching::FeatureGroup;
+    crate::motion_matching::FeatureLayout {
+        groups: vec![(FeatureGroup::TrajectoryPos, 6), (FeatureGroup::TrajectoryVel, 6)],
+    }
+}
+
+fn trajectory_feature(track: &RootMotionTrack, t: f32, duration: f32) -> Vec<f32> {
+    let (origin, _) = track.sample(t);
+    let mut feature = Vec::with_capacity(12);
+    let mut positions = Vec::new();
+    for dt in [0.33f32, 0.66, 1.0] {
+        let sample_t = if duration > 0.0 { (t + dt) % duration } else { t + dt };
+        let (pos, _) = track.sample(sample_t);
+        let rel = pos - origin;
+        positions.push(rel);
+        feature.push(rel.x);
+        feature.push(rel.z);
+    }
+    let mut prev = Vec3::ZERO;
+    for (i, rel) in positions.iter().enumerate() {
+        let vel = (*rel - prev) * (1.0 / 0.33);
+        feature.push(vel.x);
+        feature.push(vel.z);
+        prev = *rel;
+        let _ = i;
+    }
+    feature
+}
+
+impl MotionMatchingSelector {
+    /// Cook selector from clips: (clip_id, root track, duration,
+    /// tags). Poses are sampled every `sample_dt` seconds.
+    pub fn from_clips(
+        clips: &[(u32, &RootMotionTrack, f32, u64)],
+        sample_dt: f32,
+        engine_tier: u8,
+    ) -> Result<Self, String> {
+        use crate::motion_matching::{PoseDatabase, PoseEntry, SearchConfig};
+        let mut entries = Vec::new();
+        for &(clip_id, track, duration, tags) in clips {
+            let frames = ((duration / sample_dt.max(0.01)).ceil() as u32).max(1);
+            for frame in 0..frames {
+                let t = frame as f32 * sample_dt;
+                let (pos_now, _) = track.sample(t);
+                let (pos_next, _) = track.sample((t + sample_dt).min(duration.max(t)));
+                entries.push(PoseEntry {
+                    clip_id,
+                    frame,
+                    feature: trajectory_feature(track, t, duration),
+                    tags,
+                    root_velocity: (pos_next - pos_now) * (1.0 / sample_dt.max(0.01)),
+                });
+            }
+        }
+        let db = PoseDatabase::build(trajectory_layout(), entries)?;
+        let weights = crate::motion_matching::GroupWeights::default();
+        let config =
+            SearchConfig::for_tier(crate::tier_cost::Tier::from_engine_tier(engine_tier));
+        let tree = if db.entries.len() > 64 {
+            Some(crate::motion_matching::KdTree::build(&db, &weights))
+        } else {
+            None
+        };
+        Ok(Self {
+            db,
+            tree,
+            weights,
+            config,
+            current: None,
+            cost: crate::tier_cost::FrameCost::new(),
+        })
+    }
+
+    pub fn pose_count(&self) -> usize {
+        self.db.entries.len()
+    }
+
+    /// Pick the pose whose future trajectory best matches the
+    /// desired root track (authored from player input / AI path).
+    pub fn select(
+        &mut self,
+        desired: &RootMotionTrack,
+        required_tags: u64,
+        forbidden_tags: u64,
+    ) -> Option<crate::motion_matching::MatchResult> {
+        let query = crate::motion_matching::Query {
+            feature: trajectory_feature(desired, 0.0, 0.0),
+            required_tags,
+            forbidden_tags,
+            current: self.current,
+        };
+        let result = crate::motion_matching::query(
+            &self.db,
+            self.tree.as_ref(),
+            &query,
+            &self.weights,
+            &self.config,
+            &mut self.cost,
+        )?;
+        self.current = Some((result.clip_id, result.frame));
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod wave_a_motion_matching_tests {
+    use super::*;
+
+    fn track(speed: f32) -> RootMotionTrack {
+        RootMotionTrack {
+            keys: (0..=10)
+                .map(|i| (i as f32 * 0.2, Vec3::new(0.0, 0.0, speed * i as f32 * 0.2), 0.0))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn selector_picks_clip_matching_desired_speed() {
+        let walk = track(1.4);
+        let run = track(5.0);
+        let mut selector =
+            MotionMatchingSelector::from_clips(&[(1, &walk, 2.0, 0), (2, &run, 2.0, 0)], 0.1, 2)
+                .unwrap();
+        assert!(selector.pose_count() > 10);
+        let desired_run = track(5.0);
+        let result = selector.select(&desired_run, 0, 0).unwrap();
+        assert_eq!(result.clip_id, 2, "run-speed trajectory must match the run clip");
+        let desired_walk = track(1.4);
+        let result = selector.select(&desired_walk, 0, 0).unwrap();
+        assert_eq!(result.clip_id, 1);
+    }
+}

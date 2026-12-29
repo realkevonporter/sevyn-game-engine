@@ -1763,3 +1763,127 @@ mod tests {
         assert!(NetConfig::for_tier(0).snapshot_hz() < NetConfig::for_tier(2).snapshot_hz());
     }
 }
+
+// ------------------------------------------------- relay transport (Wave A)
+// The NatSession FSM above now has a real transport behind its
+// relay states: net_relay::RelayClient (registration + address
+// learning, forwarding, keepalive/RTT, punch attempts with relay
+// fallback) and net_relay::RelayServer (standalone service shape).
+//
+// FLAGGED DECISIONS before any internet exposure (Kevon):
+// - Crypto/auth: session id is a bearer token; payloads are NOT
+//   encrypted. Wrap Data payloads with DTLS-equivalent encryption
+//   + Sevyn ID identity before hosting publicly. LAN/loopback and
+//   in-memory transports are the proven scope today.
+// - Hosting: relay needs a public UDP host + abuse/rate policy
+//   (token-bucket limiter exists in net_relay; capacity/cost is a
+//   hosting decision, not code).
+// - Reliability/fragmentation layer sits above Data payloads
+//   (snapshot delta codec in this module is the payload shape).
+
+pub struct RelayTransport {
+    pub session: NatSession,
+    pub client: crate::net_relay::RelayClient,
+    relay_event_sent: bool,
+    inbox: Vec<(u32, Vec<u8>)>,
+}
+
+impl RelayTransport {
+    pub fn new(session: NatSession, client: crate::net_relay::RelayClient) -> Self {
+        Self { session, client, relay_event_sent: false, inbox: Vec::new() }
+    }
+
+    /// Drive registration + FSM transitions for one tick. When the
+    /// FSM reaches AllocatingRelay, register with the relay; when
+    /// the client reports Registered, feed RelayAllocated back.
+    pub fn tick(&mut self, now_ms: u64, punch_target: Option<u32>) -> std::io::Result<()> {
+        use crate::net_relay::ClientState;
+        if self.session.state == SessionState::AllocatingRelay
+            && self.client.state == ClientState::Unregistered
+        {
+            self.client.register()?;
+        }
+        self.client.tick(now_ms, punch_target)?;
+        // Registration acks are processed by poll; buffer any data
+        // that arrives in the same tick for poll_snapshots.
+        self.inbox.extend(self.client.poll(now_ms));
+        if self.session.state == SessionState::AllocatingRelay
+            && self.client.state == ClientState::Registered
+            && !self.relay_event_sent
+        {
+            self.session.handle(SessionEvent::RelayAllocated);
+            self.relay_event_sent = true;
+        }
+        Ok(())
+    }
+
+    /// Send a snapshot payload to a peer. Refuses until the FSM is
+    /// RelayConnected — no silent send on an unallocated path.
+    pub fn send_snapshot(&mut self, dst_peer: u32, payload: &[u8]) -> std::io::Result<()> {
+        if !self.session.via_relay() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "relay transport: session not RelayConnected",
+            ));
+        }
+        self.client.send_data(dst_peer, payload)
+    }
+
+    pub fn poll_snapshots(&mut self, now_ms: u64) -> Vec<(u32, Vec<u8>)> {
+        let mut received = std::mem::take(&mut self.inbox);
+        received.extend(self.client.poll(now_ms));
+        if !received.is_empty() && self.session.is_connected() {
+            self.session.handle(SessionEvent::TrafficReceived);
+        }
+        received
+    }
+}
+
+#[cfg(test)]
+mod wave_a_relay_tests {
+    use super::*;
+    use crate::net_relay::{MemoryNetwork, RelayClient, RelayConfig, RelayServer};
+    use crate::tier_cost::Tier;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn fsm_allocating_relay_registers_and_forwards_over_memory_transport() {
+        let network = MemoryNetwork::new();
+        let config = RelayConfig::for_tier(Tier::High);
+        let mut server = RelayServer::bind_memory(&network, config);
+        let relay_addr: SocketAddr = server.local_addr().unwrap();
+        // Symmetric/symmetric skips probing straight to relay.
+        let mut session = NatSession::new(NatType::Symmetric, NatType::Symmetric);
+        session.handle(SessionEvent::Start);
+        session.handle(SessionEvent::CandidatesReady);
+        assert_eq!(session.state, SessionState::AllocatingRelay);
+        let client_a = RelayClient::new_memory(&network, relay_addr, 1, 42, config);
+        let mut transport_a = RelayTransport::new(session, client_a);
+        let mut client_b = RelayClient::new_memory(&network, relay_addr, 2, 42, config);
+        client_b.register().unwrap();
+        // Send before allocation is refused.
+        assert!(transport_a.send_snapshot(2, b"early").is_err());
+        for now in (0..2000).step_by(50) {
+            server.poll(now);
+            transport_a.tick(now, None).unwrap();
+            client_b.tick(now, None).unwrap();
+            client_b.poll(now);
+            if transport_a.session.via_relay()
+                && client_b.state == crate::net_relay::ClientState::Registered
+            {
+                break;
+            }
+        }
+        assert!(transport_a.session.via_relay(), "{:?}", transport_a.session.state);
+        transport_a.send_snapshot(2, b"snapshot-bytes").unwrap();
+        let mut received = Vec::new();
+        for now in (2000..4000).step_by(50) {
+            server.poll(now);
+            received.extend(client_b.poll(now));
+            if !received.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(received, vec![(1, b"snapshot-bytes".to_vec())]);
+    }
+}
