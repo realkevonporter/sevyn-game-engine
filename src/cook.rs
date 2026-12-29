@@ -37,12 +37,23 @@ pub struct CookReport {
 
 pub fn asset_kind(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+    if lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+        || lower.ends_with(".fbx")
+        || lower.ends_with(".usda")
+        || lower.ends_with(".usd")
+    {
         "model"
     } else if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "texture"
-    } else if lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".mp3") {
+    } else if lower.ends_with(".wav")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".opus")
+        || lower.ends_with(".mp3")
+    {
         "sound"
+    } else if lower.ends_with(".ivf") || lower.ends_with(".av1") {
+        "video"
     } else if lower.ends_with(".scene.json") {
         "scene"
     } else {
@@ -70,12 +81,43 @@ pub fn cook_asset(
     };
     match kind {
         "model" => {
-            let model =
-                load_model(path, bytes, resolve).map_err(|e| format!("cook {path}: {e}"))?;
-            asset.triangles = Some(model.triangle_count());
-            asset.vertices = Some(model.vertex_count());
-            asset.textures = Some(model.texture_count);
-            asset.warnings = model.warnings;
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".fbx") || lower.ends_with(".usda") || lower.ends_with(".usd") {
+                // Wave B: open FBX/USD import in the production cook
+                // path (sevyn-fbx-import, no Autodesk SDK). Fidelity
+                // report lands in the manifest warnings — declared
+                // loss, never silent dropping.
+                let scene = crate::import_fidelity::import_asset(
+                    path,
+                    bytes,
+                    crate::import_fidelity::ImportOptions::default(),
+                )
+                .map_err(|e| format!("cook {path}: {e}"))?;
+                asset.triangles = Some(scene.report.triangles);
+                asset.vertices = Some(scene.report.vertices);
+                asset.textures = Some(scene.report.textures.len());
+                asset.warnings.push(format!(
+                    "{} import: {} meshes, {} joints, {} anim curves",
+                    scene.report.format,
+                    scene.report.meshes,
+                    scene.report.joints,
+                    scene.report.anim_curves
+                ));
+                for entry in &scene.report.entries {
+                    if entry.outcome != crate::import_fidelity::FeatureOutcome::Mapped {
+                        asset
+                            .warnings
+                            .push(format!("{}: {:?}", entry.feature, entry.outcome));
+                    }
+                }
+            } else {
+                let model =
+                    load_model(path, bytes, resolve).map_err(|e| format!("cook {path}: {e}"))?;
+                asset.triangles = Some(model.triangle_count());
+                asset.vertices = Some(model.vertex_count());
+                asset.textures = Some(model.texture_count);
+                asset.warnings = model.warnings;
+            }
         }
         "texture" => {
             let tex = crate::texture::decode_texture(bytes, path)
@@ -85,8 +127,21 @@ pub fn cook_asset(
                 .warnings
                 .push(format!("{}x{} RGBA", tex.width, tex.height));
         }
-        "sound" => {
-            if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        "sound" | "video" => {
+            // Wave B: AV1/Opus media path validation (sevyn-codecs).
+            if let Some(info) = crate::media_codecs::validate_media(path, bytes)
+                .map_err(|e| format!("cook {path}: {e}"))?
+            {
+                asset.warnings.push(format!(
+                    "{} media: duration {:?}s, {}x{}, frames {:?}, channels {:?}",
+                    info.kind,
+                    info.duration_s,
+                    info.width.unwrap_or(0),
+                    info.height.unwrap_or(0),
+                    info.frames,
+                    info.channels
+                ));
+            } else if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
                 if path.to_ascii_lowercase().ends_with(".wav") {
                     return Err(format!("cook {path}: not a WAV file"));
                 }
@@ -389,4 +444,44 @@ pub fn run_cli(args: &[String]) -> i32 {
         println!("manifest -> {}", manifest_path.display());
     }
     0
+}
+
+#[cfg(test)]
+mod wave_b_tests {
+    use super::*;
+
+    #[test]
+    fn cook_validates_usda_and_av1_ivf_and_rejects_garbage_fbx() {
+        let resolve = |uri: &str| Err(format!("no external {uri}"));
+        let usda = "#usda 1.0\ndef Mesh \"Face\"\n{\n    point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0)]\n    int[] faceVertexCounts = [3]\n    int[] faceVertexIndices = [0, 1, 2]\n}\n";
+        let asset = cook_asset("models/face.usda", usda.as_bytes(), &resolve).unwrap();
+        assert_eq!(asset.kind, "model");
+        assert_eq!(asset.triangles, Some(1));
+
+        // Minimal AV1 IVF: header + one frame record.
+        let mut ivf = Vec::new();
+        ivf.extend_from_slice(b"DKIF");
+        ivf.extend_from_slice(&0u16.to_le_bytes()); // version
+        ivf.extend_from_slice(&32u16.to_le_bytes()); // header len
+        ivf.extend_from_slice(b"AV01");
+        ivf.extend_from_slice(&640u16.to_le_bytes());
+        ivf.extend_from_slice(&360u16.to_le_bytes());
+        ivf.extend_from_slice(&30u32.to_le_bytes()); // frame rate
+        ivf.extend_from_slice(&1u32.to_le_bytes()); // time scale
+        ivf.extend_from_slice(&1u32.to_le_bytes()); // frame count
+        ivf.extend_from_slice(&0u32.to_le_bytes()); // unused
+        ivf.extend_from_slice(&4u32.to_le_bytes()); // frame size
+        ivf.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+        ivf.extend_from_slice(&[0u8; 4]);
+        let asset = cook_asset("cutscenes/intro.ivf", &ivf, &resolve).unwrap();
+        assert_eq!(asset.kind, "video");
+        assert!(
+            asset.warnings[0].contains("av1-ivf"),
+            "{:?}",
+            asset.warnings
+        );
+
+        assert!(cook_asset("models/bad.fbx", b"not an fbx", &resolve).is_err());
+        assert!(cook_asset("sounds/bad.opus", b"not ogg", &resolve).is_err());
+    }
 }
