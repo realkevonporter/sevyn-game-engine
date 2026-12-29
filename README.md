@@ -1088,3 +1088,44 @@ adds the real server/client transport behind it).
 Evidence level: code + unit tests (incl. 7 production-wiring
 tests) + CI. No llvmpipe/GF65 claim for these systems yet;
 frame-cost counters are heuristics until profiled on GF65.
+
+## v0.23.0 — G0 benchmark mode (Gate G0 "Measured" path)
+
+- **`benchmark.rs`** (core, zero-dep): deterministic
+  fixed-path night-city drive (north leg, quarter-turn,
+  east neon leg), per-tier run plan (tier 0/1/2 fixed with
+  adaptation off + one adaptive run), warmup discard,
+  frame-time capture with mean/p50/p95/p99, avg fps, 1%
+  lows, stutter count and render-scale trace.
+- **Results format**: benchmark-profiles schema-v1 JSON
+  keyed by the full tuple (hardware fingerprint + game +
+  engine + driver + OS build + backend + RAM/storage
+  class + resolution + refresh); `tuple_hash` is sha256
+  of the canonical tuple JSON, byte-identical to the
+  benchmark-profiles validator (seed-vector test).
+  Fingerprint is capability classes only — no serials.
+  `signature: null`: signing is the submitter's Sevyn ID /
+  device-key step; unsigned is seed-only per that spec.
+- **Standalone**: `cargo run --release --features wgpu
+  --example benchmark_g0 -- --width 1920 --height 1080
+  --frames 600 --outdir /tmp/g0 --game-version <v>
+  --driver <driver> --os-build <nightly> --refresh 60`
+  writes `g0-{tier0,tier1,tier2,adaptive}.json` +
+  `summary.txt` + last-frame PNGs. One GF65 run publishes
+  the G0 numbers.
+- **In-game**: sevyn-gamed `BENCH START tier=1 adaptive=0
+  frames=600 warmup=100 game=... gameVersion=...
+  refresh=60 driver=... os=...`, game drives its fixed
+  path with ordinary RENDER frames, `BENCH STOP` returns
+  `{summary, g0Eligible, profile}`; `BENCH STATUS` /
+  STATUS `bench` field report capture progress. Frame
+  time = daemon RENDER wall incl. publish, declared in
+  every result (`frame_time_source`).
+- **Honest label enforced in code**: software adapters
+  (llvmpipe/Cpu) produce `g0_eligible=false` and a
+  SOFTWARE summary line — llvmpipe numbers are relative
+  cost signal, never G0 evidence. CI runs the benchmark
+  on llvmpipe and asserts that label. GF65 fps itself is
+  still unmeasured until the run above happens on the
+  device (pin bump parent-owned); this release is the
+  measurement path, not the measurement.

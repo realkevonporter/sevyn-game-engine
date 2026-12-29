@@ -69,7 +69,16 @@
 //! a real mesh frame. Uncaptured wgpu errors/device-lost
 //! are recorded, returned as frame Err, and the daemon
 //! re-probes software-only in-process instead of aborting.
-//! STATUS engineVersion 0.21.0.
+//! BENCH verb (G0 benchmark mode, benchmark.rs):
+//!   BENCH START tier=1 adaptive=0 frames=600 warmup=100
+//!         game=sevyn-underground gameVersion=1.11.4
+//!         refresh=60 driver=<no-spaces> os=<no-spaces>
+//!   ... game drives its fixed benchmark path via RENDER;
+//!       daemon captures real frame times (warmup discarded)
+//!   BENCH STOP -> {ok,summary,profile:<schema-v1 JSON>}
+//!   BENCH STATUS -> capture progress. Software adapters
+//!   are labeled and never G0-eligible (benchmark.rs).
+//! STATUS engineVersion 0.23.0.
 //! Absent stats = old daemon, knob-mirror fallback (labeled).
 //! `sevyn-gamed --selftest` renders the Runner draw-list once
 //! and prints adapter + frame stats (exit 0 iff a frame painted).
@@ -83,6 +92,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::sync::Arc;
 
 use sevyn_game_engine::anim::{AnimationMixer, LoopMode};
+use sevyn_game_engine::benchmark::{
+    device_tier_name, hardware_fingerprint, BenchCapture, BenchResult, BenchRun, BenchTuple,
+};
 use sevyn_game_engine::light::SceneLights;
 use sevyn_game_engine::mesh::{mat_instance, mat_instance_scale3, Model};
 use sevyn_game_engine::net::{NetEntity, NetEvent, NetSession};
@@ -215,6 +227,22 @@ struct Daemon {
     /// expansion + publish ms), fed to the renderer's
     /// adaptive sample so it sees the whole frame cost.
     last_overhead_ms: f32,
+    /// G0 benchmark capture (BENCH verb): Some while a run
+    /// is capturing RENDER frame times.
+    bench: Option<BenchCapture>,
+    bench_meta: Option<BenchMeta>,
+}
+
+/// Identity the host declares at BENCH START; the daemon
+/// adds adapter identity itself (never host-claimed).
+struct BenchMeta {
+    game_id: String,
+    game_version: String,
+    driver_version: String,
+    os_build: String,
+    refresh_hz: f32,
+    resolution: Option<(u32, u32)>,
+    draw_calls: u32,
 }
 
 /// Live direct-present state: Wayland toplevel + wgpu surface
@@ -347,10 +375,141 @@ impl Daemon {
         }
     }
 
+    fn bench_label(&self) -> String {
+        match &self.bench {
+            None => "null".to_string(),
+            Some(c) => format!(
+                "{{\"captured\":{},\"target\":{},\"done\":{},\"run\":\"{}\"}}",
+                c.frame_ms.len(),
+                c.run.capture_frames,
+                c.done(),
+                c.run.label()
+            ),
+        }
+    }
+
+    /// BENCH START/STOP/STATUS (G0 in-game capture). The
+    /// game drives its fixed path with ordinary RENDER
+    /// frames; the daemon times them (parse+render+publish
+    /// wall, the SHM-path cost the player pays) and STOP
+    /// returns the publishable schema-v1 profile.
+    fn handle_bench(&mut self, rest: &str) -> String {
+        let mut parts = rest.split_whitespace();
+        match parts.next() {
+            Some("STATUS") => {
+                format!("{{\"ok\":true,\"bench\":{}}}", self.bench_label())
+            }
+            Some("START") => {
+                let kv: HashMap<&str, &str> = parts.filter_map(|p| p.split_once('=')).collect();
+                let get = |k: &str, d: &str| kv.get(k).copied().unwrap_or(d).to_string();
+                let run = BenchRun {
+                    tier: get("tier", "1").parse().unwrap_or(1),
+                    adaptive: get("adaptive", "0") == "1",
+                    warmup_frames: get("warmup", "100").parse().unwrap_or(100),
+                    capture_frames: get("frames", "600").parse().unwrap_or(600),
+                };
+                if run.capture_frames == 0 || run.capture_frames > 100_000 {
+                    return "{\"ok\":false,\"error\":\"frames must be 1..100000\"}".into();
+                }
+                self.bench = Some(BenchCapture::new(run));
+                self.bench_meta = Some(BenchMeta {
+                    game_id: get("game", "unknown"),
+                    game_version: get("gameVersion", "unknown"),
+                    driver_version: get("driver", "unknown"),
+                    os_build: get("os", "unknown"),
+                    refresh_hz: get("refresh", "60").parse().unwrap_or(60.0),
+                    resolution: None,
+                    draw_calls: 0,
+                });
+                format!(
+                    "{{\"ok\":true,\"bench\":{},\"note\":\"drive the fixed path with RENDER, then BENCH STOP\"}}",
+                    self.bench_label()
+                )
+            }
+            Some("STOP") => {
+                let (Some(capture), Some(meta)) = (self.bench.take(), self.bench_meta.take())
+                else {
+                    return "{\"ok\":false,\"error\":\"no benchmark capture running\"}".into();
+                };
+                let Some(stats) = capture.stats() else {
+                    return "{\"ok\":false,\"error\":\"benchmark captured no frames\"}".into();
+                };
+                let Ok(renderer) = self.renderer_or_err() else {
+                    return "{\"ok\":false,\"error\":\"no adapter for benchmark identity\"}".into();
+                };
+                let info = renderer.info.clone();
+                let fs = renderer.frame_stats();
+                let result = BenchResult {
+                    tuple: BenchTuple {
+                        hardware_fingerprint: hardware_fingerprint(
+                            &info.name,
+                            &info.device_type,
+                            &info.backend,
+                        ),
+                        game_id: meta.game_id,
+                        game_version: meta.game_version,
+                        engine_version: env!("CARGO_PKG_VERSION").into(),
+                        driver_version: meta.driver_version,
+                        os_build: meta.os_build,
+                        gpu_api_backend: info.backend.to_lowercase(),
+                        ram_class: "unknown".into(),
+                        storage_class: "unknown".into(),
+                        resolution: meta.resolution.unwrap_or((0, 0)),
+                        refresh_hz: meta.refresh_hz,
+                    },
+                    run: capture.run,
+                    stats,
+                    per_system_ms: vec![
+                        ("cpu_submit".into(), fs.cpu_submit_ms_ema),
+                        ("shadow".into(), fs.cpu_shadow_ms_ema),
+                        ("scene".into(), fs.cpu_scene_ms_ema),
+                        ("post".into(), fs.cpu_post_ms_ema),
+                    ],
+                    target_fps: meta.refresh_hz,
+                    device_tier: device_tier_name(&info.device_type, info.software, stats.avg_fps)
+                        .into(),
+                    display_class: "internal".into(),
+                    software: info.software,
+                    adapter_name: info.name,
+                    device_type: info.device_type,
+                    frame_time_source: "sevyn-gamed RENDER wall incl publish".into(),
+                    measured_at: rfc3339_now(),
+                    draw_calls: meta.draw_calls,
+                    triangles: 0,
+                };
+                format!(
+                    "{{\"ok\":true,\"summary\":\"{}\",\"g0Eligible\":{},\"profile\":{}}}",
+                    json_escape(&result.summary_line()),
+                    result.g0_eligible(),
+                    result.profile_json()
+                )
+            }
+            _ => "{\"ok\":false,\"error\":\"usage: BENCH START|STOP|STATUS\"}".into(),
+        }
+    }
+
+    /// Feed one rendered frame to an active capture.
+    fn bench_push(&mut self, frame_ms: f32, w: u32, h: u32, draws: u32) {
+        let scale = self
+            .renderer_or_err()
+            .map(|r| r.frame_stats().drs_scale)
+            .unwrap_or(1.0);
+        if let Some(meta) = &mut self.bench_meta {
+            if meta.resolution.is_none() {
+                meta.resolution = Some((w, h));
+            }
+            meta.draw_calls = draws;
+        }
+        if let Some(c) = &mut self.bench {
+            let scale = if c.run.adaptive { scale } else { 1.0 };
+            c.push(frame_ms, scale);
+        }
+    }
+
     fn status_json(&self) -> String {
         match &self.renderer {
             None => format!(
-                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.21.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"probing\",\"error\":\"game service probing GPU adapter\",\"worldProtocol\":1,\"engineVersion\":\"0.23.0\",\"pid\":{},{}}}",
                 std::process::id(),
                 self.present_label()
             ),
@@ -415,7 +574,7 @@ impl Daemon {
                     stats.gpu_skinned_submeshes,
                 );
                 format!(
-                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"engineVersion\":\"0.21.0\",\"pid\":{}, {}}}",
+                    "{{\"ok\":true,\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"frames\":{},\"frameMsEma\":{:.2},\"shadowMsEma\":{:.2},\"sceneMsEma\":{:.2},\"postMsEma\":{:.2},\"planarAutoOff\":{},\"planarEmaMs\":{},\"planarCooldownFrames\":{},\"adaptive\":{},\"effectiveQuality\":{},\"temporal\":{},\"increment2\":{},\"worldProtocol\":1,\"bench\":{},\"engineVersion\":\"0.23.0\",\"pid\":{}, {}}}",
                     json_escape(&r.info.backend),
                     json_escape(&r.info.name),
                     json_escape(&r.info.device_type),
@@ -435,12 +594,13 @@ impl Daemon {
                     effective,
                     temporal,
                     increment2,
+                    self.bench_label(),
                     std::process::id(),
                     self.present_label()
                 )
             }
             Some(Err(e)) => format!(
-                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.21.0\",\"pid\":{},{}}}",
+                "{{\"ok\":false,\"code\":\"no-adapter\",\"error\":\"{}\",\"worldProtocol\":1,\"engineVersion\":\"0.23.0\",\"pid\":{},{}}}",
                 json_escape(e),
                 std::process::id(),
                 self.present_label()
@@ -916,6 +1076,9 @@ impl Daemon {
         if line == "STATUS" {
             return self.status_json();
         }
+        if let Some(rest) = line.strip_prefix("BENCH ") {
+            return self.handle_bench(rest);
+        }
         if let Some(json) = line.strip_prefix("NET ") {
             return self.handle_net(json);
         }
@@ -1201,6 +1364,12 @@ impl Daemon {
                         self.frames += 1;
                         self.note_first_frame();
                         self.last_overhead_ms = pre_ms;
+                        self.bench_push(
+                            render_t0.elapsed().as_secs_f32() * 1000.0,
+                            w,
+                            h,
+                            draws.len() as u32,
+                        );
                         let renderer = self.renderer_or_err().unwrap();
                         return format!(
                             "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"swapchain\",\"models\":[{}]{}{}}}",
@@ -1252,6 +1421,12 @@ impl Daemon {
             self.frames += 1;
             self.note_first_frame();
             self.last_overhead_ms = pre_ms + publish_t0.elapsed().as_secs_f32() * 1000.0;
+            self.bench_push(
+                render_t0.elapsed().as_secs_f32() * 1000.0,
+                w,
+                h,
+                draws.len() as u32,
+            );
             let renderer = self.renderer_or_err().unwrap();
             return format!(
                 "{{\"ok\":true,\"frame\":{},\"backend\":\"{}\",\"device\":\"{}\",\"deviceType\":\"{}\",\"software\":{},\"present\":\"shm\",\"models\":[{}]{}{}}}",
@@ -1267,6 +1442,27 @@ impl Daemon {
         }
         "{\"ok\":false,\"error\":\"unknown verb\"}".into()
     }
+}
+
+/// RFC3339 UTC from unix seconds (no chrono in the tree).
+fn rfc3339_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 /// v0.21.0 perf fragment for RENDER replies: apps/HUD can
@@ -1972,6 +2168,8 @@ fn main() {
         static_scenes: HashMap::new(),
         world_session: sevyn_game_engine::world::WorldSession::new(),
         last_overhead_ms: 0.0,
+        bench: None,
+        bench_meta: None,
         present: None,
         present_error: None,
     };
