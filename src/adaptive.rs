@@ -604,7 +604,15 @@ impl AdaptiveQuality {
                 self.over_frames = 0;
                 let mut stepped = None;
                 for _ in 0..rungs {
-                    match step_down(&mut effective, ratio > 2.5) {
+                    // v0.21.2: at a tier-0 ceiling the emergency
+                    // off-rungs open at ratio > 1.5 (was 2.5):
+                    // the 40-80 ms band is exactly "choppy but
+                    // playable" on integrated graphics and
+                    // nothing shed there.
+                    match step_down(
+                        &mut effective,
+                        ratio > 2.5 || (ceiling.tier == 0 && ratio > 1.5),
+                    ) {
                         Some(feature) => {
                             stepped = Some(feature);
                             self.steps_down += 1;
