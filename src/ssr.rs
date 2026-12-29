@@ -53,6 +53,21 @@ pub fn hit_confidence(uv: Vec2, roughness: f32, travel_uv: f32) -> f32 {
     clamp01(edge_fade * rough_fade * travel_fade)
 }
 
+/// Fresnel weight for SSR confidence (v0.24.0, mirror of
+/// postfx fs_ssr): normalized Schlick — 0.25 at normal
+/// incidence, 1.0 at grazing. `cos_theta` = dot(view, normal).
+pub fn fresnel_weight(cos_theta: f32) -> f32 {
+    0.25 + 0.75 * (1.0 - cos_theta.clamp(0.0, 1.0)).powi(5)
+}
+
+/// Planar early-out (v0.24.0): when the planar reflection
+/// pass is active, up-facing pixels (world normal y above
+/// the planar blend's full-weight region) skip SSR — planar
+/// already reflects them and double-reflection was the bug.
+pub fn planar_early_out(planar_active: bool, world_normal_y: f32) -> bool {
+    planar_active && world_normal_y > 0.8
+}
+
 /// Weight given to the fallback (probe/planar) reflection: the exact
 /// complement of SSR confidence, 1.0 on a miss. Blending is
 /// `color = ssr * (1 - w) + fallback * w` — never a hard switch, which
@@ -237,8 +252,11 @@ fn ssr_march(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let hit_uv = project_to_uv((lo + hi) * 0.5).xy;
                 let edge = min(min(hit_uv.x, 1.0 - hit_uv.x),
                                min(hit_uv.y, 1.0 - hit_uv.y));
+                // Fresnel weight (v0.24.0, ssr.rs mirror).
+                let cos_theta = clamp(dot(-view_dir, normal), 0.0, 1.0);
+                let fresnel_w = 0.25 + 0.75 * pow(1.0 - cos_theta, 5.0);
                 let confidence = smoothstep(0.0, 0.08, edge)
-                    * (1.0 - smoothstep(0.35, 0.7, roughness));
+                    * (1.0 - smoothstep(0.35, 0.7, roughness)) * fresnel_w;
                 let color = textureSampleLevel(scene_color, linear_sampler, hit_uv, 0.0).rgb;
                 result = vec4<f32>(color, confidence);
                 break;
@@ -392,5 +410,15 @@ mod tests {
     fn wgsl_has_entry_point() {
         assert!(SSR_WGSL.contains("fn ssr_march"));
         assert!(SSR_WGSL.contains("thickness"));
+    }
+
+    #[test]
+    fn fresnel_weight_and_planar_early_out() {
+        assert!((fresnel_weight(1.0) - 0.25).abs() < 1e-6);
+        assert!((fresnel_weight(0.0) - 1.0).abs() < 1e-6);
+        assert!(fresnel_weight(0.5) > fresnel_weight(0.9));
+        assert!(planar_early_out(true, 0.95));
+        assert!(!planar_early_out(true, 0.5), "walls keep SSR");
+        assert!(!planar_early_out(false, 0.95), "no planar, no early-out");
     }
 }

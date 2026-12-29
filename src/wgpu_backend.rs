@@ -710,7 +710,8 @@ struct DrawUniforms {
   material: vec4<f32>,
   // xyz emissive, w alpha_mode (0 opaque, 1 mask, 2 blend)
   emissive: vec4<f32>,
-  // x wireframe, y GPU skinning enabled, z/w unused
+  // x wireframe, y GPU skinning enabled, z texture mip
+  // bias (v0.24.0, negative under TAA/DRS), w unused
   flags: vec4<f32>,
   // rgb instance paint colour, w slot (0 none, 1 paint, 2 neon)
   paint: vec4<f32>,
@@ -841,6 +842,21 @@ fn skin_transform(position: vec3<f32>, normal: vec3<f32>,
   }
   return vec4<f32>(p, 1.0);
 }
+// Inverse-transpose normal transform via the cofactor
+// matrix (v0.24.0): columns cross(b,c), cross(c,a),
+// cross(a,b) of the model/bone 3x3. Correct under
+// non-uniform scale (the old direct 3x3 skewed normals on
+// scaled cars/props); the determinant factor is dropped
+// because the result is normalized (its sign is carried
+// by the cross products, so mirrored transforms flip
+// correctly).
+fn normal_transform(m: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
+  let a = m[0].xyz;
+  let b = m[1].xyz;
+  let c = m[2].xyz;
+  let cofactor = mat3x3<f32>(cross(b, c), cross(c, a), cross(a, b));
+  return cofactor * n;
+}
 fn skin_normal(normal: vec3<f32>, joints: vec4<f32>,
                weights: vec4<f32>) -> vec3<f32> {
   var n = vec3<f32>(0.0);
@@ -849,7 +865,7 @@ fn skin_normal(normal: vec3<f32>, joints: vec4<f32>,
     let w = weights[i] / wsum;
     if (w <= 0.0) { continue; }
     let m = bone_palette[u32(joints[i] + 0.5)];
-    n += (m * vec4<f32>(normal, 0.0)).xyz * w;
+    n += normal_transform(m, normal) * w;
   }
   return normalize(n);
 }
@@ -874,7 +890,7 @@ fn vs_mesh(
   out.prev_clip = u.prev_mvp * vec4<f32>(pos, 1.0);
   let world = u.model * vec4<f32>(pos, 1.0);
   out.world = world.xyz;
-  out.normal = normalize((u.model * vec4<f32>(nrm, 0.0)).xyz);
+  out.normal = normalize(normal_transform(u.model, nrm));
   out.uv = uv;
   return out;
 }
@@ -957,34 +973,79 @@ fn attenuation(distance: f32, range: f32) -> f32 {
   return a;
 }
 
-// Directional shadow: 5x5 wide PCF (soft edge), texel from
-// the quality-sized map.
-fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+// Rotated Poisson-disk PCF taps (v0.24.0, replaces the
+// axis-aligned 5x5/3x3 grids whose regular pattern banded
+// on grazing ground): 12 taps in a unit disk, rotated per
+// pixel by an interleaved-gradient-noise angle so the
+// pattern decorrelates spatially and TAA averages it out.
+fn poisson_tap(i: i32) -> vec2<f32> {
+  switch (i) {
+    case 0: { return vec2<f32>(-0.94, -0.40); }
+    case 1: { return vec2<f32>(0.94, 0.40); }
+    case 2: { return vec2<f32>(-0.09, -0.93); }
+    case 3: { return vec2<f32>(0.09, 0.93); }
+    case 4: { return vec2<f32>(-0.71, 0.71); }
+    case 5: { return vec2<f32>(0.71, -0.71); }
+    case 6: { return vec2<f32>(-0.45, 0.05); }
+    case 7: { return vec2<f32>(0.45, -0.05); }
+    case 8: { return vec2<f32>(0.02, -0.45); }
+    case 9: { return vec2<f32>(-0.02, 0.45); }
+    case 10: { return vec2<f32>(-0.30, -0.30); }
+    default: { return vec2<f32>(0.30, 0.30); }
+  }
+}
+fn ign(p: vec2<f32>) -> f32 {
+  // Interleaved gradient noise (Jimenez): cheap, well
+  // distributed per-pixel hash for rotation/dither.
+  return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+fn pcf_rotation(frag: vec2<f32>) -> mat2x2<f32> {
+  let ang = ign(frag) * 6.2831853;
+  let c = cos(ang);
+  let sn = sin(ang);
+  return mat2x2<f32>(vec2<f32>(c, sn), vec2<f32>(-sn, c));
+}
+
+// Directional shadow: rotated Poisson PCF, normal-offset
+// sample position (v0.24.0 — offsets along the surface
+// normal by slope-scaled texels, killing grazing acne
+// without the peter-panning a large depth bias causes),
+// cascade edge fade to lit (no hard shadow cliff where
+// the player-following cascade ends).
+fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>,
+                 frag: vec2<f32>) -> f32 {
   if (lights.dir_color.w < 0.5) { return 1.0; }
-  let clip = lights.shadow_vp * vec4<f32>(world, 1.0);
+  let n_dot_l = clamp(dot(n, l), 0.0, 1.0);
+  let offset_world = world + n * (0.02 + 0.06 * (1.0 - n_dot_l));
+  let clip = lights.shadow_vp * vec4<f32>(offset_world, 1.0);
   let ndc = clip.xyz / clip.w;
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
     return 1.0; // outside the cascade: lit (labeled limit)
   }
-  let bias = max(0.0025 * (1.0 - dot(n, l)), 0.0006);
+  let bias = max(0.0015 * (1.0 - n_dot_l), 0.0003);
   let depth = ndc.z - bias;
-  let step = lights.misc.y * 1.5;
+  // Disk radius ~3 texels (old 5x5 span), rotated per pixel.
+  let radius = lights.misc.y * 3.0;
+  let rot = pcf_rotation(frag);
   var sum = 0.0;
-  for (var dx = -2; dx <= 2; dx++) {
-    for (var dy = -2; dy <= 2; dy++) {
-      sum += textureSampleCompare(
-        shadow_map, shadow_samp,
-        uv + vec2<f32>(f32(dx) * step, f32(dy) * step), depth);
-    }
+  for (var i = 0; i < 12; i++) {
+    sum += textureSampleCompare(
+      shadow_map, shadow_samp,
+      uv + rot * poisson_tap(i) * radius, depth);
   }
-  return sum / 25.0;
+  let pcf = sum / 12.0;
+  // Fade to lit at the cascade border (uv edge + far z).
+  let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  let fade = smoothstep(0.0, 0.08, edge) * (1.0 - smoothstep(0.92, 1.0, ndc.z));
+  return mix(1.0, pcf, fade);
 }
 
 // Spot shadow: perspective map from the lamp, 3x3 PCF,
 // normal-offset + slope bias against acne on the ground
 // under the lamp. layer < 0 = this spot has no map.
-fn spot_shadow_factor(slot: f32, world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+fn spot_shadow_factor(slot: f32, world: vec3<f32>, n: vec3<f32>, l: vec3<f32>,
+                      frag: vec2<f32>) -> f32 {
   if (slot < -0.5) { return 1.0; }
   let idx = i32(slot + 0.5);
   let offset_world = world + n * 0.03;
@@ -1002,17 +1063,20 @@ fn spot_shadow_factor(slot: f32, world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -
   let bias = max(0.002 * (1.0 - dot(n, l)), 0.0005);
   let depth = ndc.z - bias;
   let texel = lights.misc.z; // 1 / atlas size
+  // Rotated Poisson PCF (v0.24.0), disk radius ~2 atlas
+  // texels; taps clamp to the rect so neighbouring maps
+  // never bleed in.
+  let rot = pcf_rotation(frag);
   var sum = 0.0;
-  for (var dx = -1; dx <= 1; dx++) {
-    for (var dy = -1; dy <= 1; dy++) {
-      let tap = clamp(local_uv + vec2<f32>(f32(dx), f32(dy)) * texel / max(rect.zw, vec2<f32>(0.0001)),
-                      vec2<f32>(0.0), vec2<f32>(1.0));
-      sum += textureSampleCompare(
-        spot_shadow_atlas, shadow_samp,
-        rect.xy + tap * rect.zw, depth);
-    }
+  for (var i = 0; i < 12; i++) {
+    let tap = clamp(local_uv + rot * poisson_tap(i) * texel * 2.0
+                      / max(rect.zw, vec2<f32>(0.0001)),
+                    vec2<f32>(0.0), vec2<f32>(1.0));
+    sum += textureSampleCompare(
+      spot_shadow_atlas, shadow_samp,
+      rect.xy + tap * rect.zw, depth);
   }
-  return sum / 9.0;
+  return sum / 12.0;
 }
 
 // Probe GI sample (probe_gi.rs mirror): validity-weighted
@@ -1142,7 +1206,7 @@ fn velocity_ndc(cur: vec4<f32>, prev: vec4<f32>) -> vec2<f32> {
 }
 
 @fragment
-fn fs_mesh(in: VsOut) -> FsOut {
+fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   var out: FsOut;
   out.velocity = velocity_ndc(in.cur_clip, in.prev_clip);
   out.linear_depth = length(lights.cam_pos.xyz - in.world);
@@ -1155,7 +1219,7 @@ fn fs_mesh(in: VsOut) -> FsOut {
     out.normal_rough = vec4<f32>(normalize(in.normal), 1.0);
     return out;
   }
-  let base = textureSample(base_tex, samp, in.uv);
+  let base = textureSampleBias(base_tex, samp, in.uv, u.flags.z);
   let alpha = base.a * u.base_color.a * u.tint.a;
   if (u.emissive.w > 0.5 && u.emissive.w < 1.5 && alpha < u.material.w) {
     discard; // alpha MASK
@@ -1167,13 +1231,17 @@ fn fs_mesh(in: VsOut) -> FsOut {
     // modulates for panel detail authored into the base map).
     albedo = srgb_to_linear(base.rgb * u.paint.rgb);
   }
-  let mr = textureSample(mr_tex, samp, in.uv);
-  let dry_roughness = clamp(u.material.y * mr.g, 0.04, 1.0);
+  let mr = textureSampleBias(mr_tex, samp, in.uv, u.flags.z);
+  var dry_roughness = clamp(u.material.y * mr.g, 0.04, 1.0);
   let metallic = clamp(u.material.x * mr.b, 0.0, 1.0);
 
   // Normal mapping with derivative TBN (no tangent attribute).
   var n = normalize(in.normal);
-  let n_tex = textureSample(normal_tex, samp, in.uv).xyz * 2.0 - 1.0;
+  // Double-sided materials (v0.24.0): back faces shade with
+  // the flipped normal — without this, sign/glass/foliage
+  // backs lit as if facing away (black or wrong-side sun).
+  if (!front_facing) { n = -n; }
+  let n_tex = textureSampleBias(normal_tex, samp, in.uv, u.flags.z).xyz * 2.0 - 1.0;
   if (abs(n_tex.z) < 0.999 || length(n_tex.xy) > 0.001) {
     let dp1 = dpdx(in.world);
     let dp2 = dpdy(in.world);
@@ -1188,6 +1256,18 @@ fn fs_mesh(in: VsOut) -> FsOut {
         + n * n_tex.z;
       n = normalize(mapped);
     }
+  }
+  // Specular AA (v0.24.0): widen roughness by the screen-
+  // space normal variance (Toksvig/Kaplanyan) so sub-pixel
+  // normal detail (grilles, foliage, distant paint) stops
+  // sparkling under TAA jitter instead of aliasing.
+  {
+    let dn_dx = dpdx(n);
+    let dn_dy = dpdy(n);
+    let variance = 0.5 * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy));
+    let alpha = dry_roughness * dry_roughness;
+    let widened = sqrt(clamp(alpha * alpha + min(2.0 * variance, 0.04), 0.0, 1.0));
+    dry_roughness = clamp(sqrt(widened), 0.04, 1.0);
   }
   // Wetness roughness lerp: puddle-mask areas (low MR
   // roughness) fall to ~0.05 when wet; plain asphalt keeps
@@ -1209,7 +1289,7 @@ fn fs_mesh(in: VsOut) -> FsOut {
   // Directional sun/moon + shadow.
   if (lights.dir_light.w > 0.0) {
     let l = normalize(lights.dir_light.xyz);
-    let shadow = shadow_factor(in.world, n, l);
+    let shadow = shadow_factor(in.world, n, l, in.pos.xy);
     color += pbr_light(n, v, l,
       lights.dir_color.rgb * lights.dir_light.w * shadow,
       albedo, metallic, roughness, cc_amount, cc_roughness);
@@ -1253,7 +1333,7 @@ fn fs_mesh(in: VsOut) -> FsOut {
         } else {
           cone = 0.0;
         }
-        shadow = spot_shadow_factor(light.cone.y, in.world, n, l);
+        shadow = spot_shadow_factor(light.cone.y, in.world, n, l, in.pos.xy);
       }
       let radiance = light.color_intensity.rgb * light.color_intensity.w
         * attenuation(distance, light.pos_range.w) * cone * shadow;
@@ -1294,7 +1374,7 @@ fn fs_mesh(in: VsOut) -> FsOut {
     } else if (cos_angle >= cos_outer) {
       cone = 1.0;
     }
-    let shadow = spot_shadow_factor(light.cone.y, in.world, n, l);
+    let shadow = spot_shadow_factor(light.cone.y, in.world, n, l, in.pos.xy);
     let radiance = light.color_intensity.rgb * light.color_intensity.w
       * attenuation(distance, light.pos_range.w) * cone * shadow;
     color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
@@ -1312,12 +1392,16 @@ fn fs_mesh(in: VsOut) -> FsOut {
                      clamp(lights.cam_forward.w, 0.0, 1.0));
   }
   color += albedo * irradiance * (1.0 - metallic * 0.6);
+  // v0.24.0: the old ambient-specular term
+  // (irradiance * fresnel * (1-roughness)) is removed — it
+  // duplicated the env/planar specular lobes below with a
+  // diffuse irradiance source, double-counting ambient
+  // specular on every surface.
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
   let fresnel = fresnel_schlick(max(dot(n, v), 0.0), f0);
-  color += irradiance * fresnel * (1.0 - roughness) * 0.6;
   // Emissive (HDR values preserved for bloom: neon slot and
   // emissive factors above 1 stay above 1 here).
-  let emissive_texel = textureSample(emissive_tex, samp, in.uv).rgb;
+  let emissive_texel = textureSampleBias(emissive_tex, samp, in.uv, u.flags.z).rgb;
   if (u.paint.w > 1.5) {
     // Neon slot: instance colour glows (texture modulates).
     color += srgb_to_linear(emissive_texel) * u.neon.rgb * 2.2;
@@ -1458,24 +1542,56 @@ fn fs_bright(in: PostOut) -> @location(0) vec4<f32> {
   let weight = max(lum - params.amount, 0.0) + soft * soft * knee;
   return vec4<f32>(c * (weight / max(lum, 0.0001)), 1.0);
 }
-// Downsample: 4-tap box around the texel (bilinear taps at
-// half-texel offsets of the source), energy-preserving.
+// Downsample (v0.24.0): Karis 13-tap (CoD/Jimenez) —
+// centre + inner diagonal group + edge/corner groups,
+// each tap Karis-weighted by 1/(1+luminance) so a single
+// HDR firefly texel (neon/specular spike) cannot dominate
+// the whole mip and strobe as it crosses texel centres.
+// params.texel = SOURCE texel size.
+fn karis_tap(uv: vec2<f32>, w: f32) -> vec4<f32> {
+  let c = textureSample(src_tex, src_samp, uv).rgb;
+  let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let kw = w / (1.0 + lum);
+  return vec4<f32>(c * kw, kw);
+}
 @fragment
 fn fs_down(in: PostOut) -> @location(0) vec4<f32> {
-  let t = params.texel * 0.5;
-  var sum = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-t.x, -t.y)).rgb;
-  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, -t.y)).rgb;
-  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(-t.x, t.y)).rgb;
-  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, t.y)).rgb;
-  return vec4<f32>(sum * 0.25, 1.0);
+  let t = params.texel;
+  let h = t * 0.5;
+  var acc = karis_tap(in.uv, 0.125);
+  acc += karis_tap(in.uv + vec2<f32>(-t.x, -t.y), 0.03125);
+  acc += karis_tap(in.uv + vec2<f32>(t.x, -t.y), 0.03125);
+  acc += karis_tap(in.uv + vec2<f32>(-t.x, t.y), 0.03125);
+  acc += karis_tap(in.uv + vec2<f32>(t.x, t.y), 0.03125);
+  acc += karis_tap(in.uv + vec2<f32>(0.0, -t.y), 0.0625);
+  acc += karis_tap(in.uv + vec2<f32>(-t.x, 0.0), 0.0625);
+  acc += karis_tap(in.uv + vec2<f32>(t.x, 0.0), 0.0625);
+  acc += karis_tap(in.uv + vec2<f32>(0.0, t.y), 0.0625);
+  acc += karis_tap(in.uv + vec2<f32>(-h.x, -h.y), 0.125);
+  acc += karis_tap(in.uv + vec2<f32>(h.x, -h.y), 0.125);
+  acc += karis_tap(in.uv + vec2<f32>(-h.x, h.y), 0.125);
+  acc += karis_tap(in.uv + vec2<f32>(h.x, h.y), 0.125);
+  return vec4<f32>(acc.rgb / max(acc.a, 0.00001), 1.0);
 }
-// Upsample accumulate: bilinear sample of the smaller level,
-// weighted; drawn with additive blending into the next level
-// up (tent-ish spread comes from the bilinear kernel).
+// Upsample accumulate (v0.24.0): 9-tap tent filter over
+// the smaller level (weights 1-2-1 / 2-4-2 / 1-2-1),
+// drawn with additive blending into the next level up.
+// The old single bilinear tap left diamond artifacts in
+// wide glows; the tent kernel is the CoD pairing for the
+// Karis downsample. params.texel = SOURCE texel size.
 @fragment
 fn fs_up(in: PostOut) -> @location(0) vec4<f32> {
-  let c = textureSample(src_tex, src_samp, in.uv).rgb;
-  return vec4<f32>(c * params.amount, 1.0);
+  let t = params.texel;
+  var sum = textureSample(src_tex, src_samp, in.uv).rgb * 4.0;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, 0.0)).rgb * 2.0;
+  sum += textureSample(src_tex, src_samp, in.uv - vec2<f32>(t.x, 0.0)).rgb * 2.0;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, t.y)).rgb * 2.0;
+  sum += textureSample(src_tex, src_samp, in.uv - vec2<f32>(0.0, t.y)).rgb * 2.0;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, t.y)).rgb;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(-t.x, t.y)).rgb;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, -t.y)).rgb;
+  sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(-t.x, -t.y)).rgb;
+  return vec4<f32>(sum * (params.amount / 16.0), 1.0);
 }
 fn aces(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
@@ -1507,8 +1623,12 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
     let n2 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, t.y)).rgb + bloom * params.amount) * params.extra.x);
     let n3 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(0.0, t.y)).rgb + bloom * params.amount) * params.extra.x);
     let avg = (n0 + n1 + n2 + n3) * 0.25;
-    let lo = min(min(n0, n1), min(n2, n3));
-    let hi = max(max(n0, n1), max(n2, n3));
+    // Centre included in the clamp box (v0.24.0): without
+    // it a legitimately bright/dark centre texel (neon
+    // edge, specular dot) was clamped INTO the neighbour
+    // range, erasing exactly the detail CAS should keep.
+    let lo = min(min(min(n0, n1), min(n2, n3)), mapped);
+    let hi = max(max(max(n0, n1), max(n2, n3)), mapped);
     mapped = clamp(mapped + (mapped - avg) * params._pad, lo, hi);
   }
   // v0.20.0 night grade (extra.w, atmosphere rigs only):
@@ -1519,10 +1639,26 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
     mapped = clamp(mix(vec3<f32>(lum), mapped, 1.16), vec3<f32>(0.0), vec3<f32>(1.0));
     mapped = clamp((mapped - 0.5) * 1.07 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
   }
-  let vd = distance(in.uv, vec2<f32>(0.5, 0.5));
+  // Aspect-correct vignette (v0.24.0): circular in display
+  // space, not elliptical in uv space (wide screens got
+  // stronger side falloff than top/bottom). Corner
+  // distance normalized to the old uv-space value so the
+  // authored strength is unchanged at the corners.
+  let aspect = params.texel.y / max(params.texel.x, 0.00001);
+  let vp = (in.uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0);
+  let vd = length(vp) * (0.7071 / (0.5 * sqrt(aspect * aspect + 1.0)));
   mapped *= 1.0 - params.extra.y * smoothstep(0.42, 0.95, vd);
+  // IGN dither +-1 LSB (v0.24.0): breaks 8-bit banding in
+  // sky/fog gradients after ACES. Applied in display space
+  // when this shader encodes; when hardware sRGB-encodes,
+  // scaled by the local encode derivative approximation.
+  let ign = fract(52.9829189 * fract(dot(in.pos.xy,
+    vec2<f32>(0.06711056, 0.00583715))));
+  let dither = (ign - 0.5) / 255.0;
   if (params.extra.z < 0.5) {
-    mapped = linear_to_srgb(mapped);
+    mapped = linear_to_srgb(mapped) + vec3<f32>(dither);
+  } else {
+    mapped += vec3<f32>(dither) * (mapped * 2.2 + vec3<f32>(0.02));
   }
   return vec4<f32>(mapped, 1.0);
 }
@@ -3646,8 +3782,10 @@ impl WgpuRenderer {
         // --- Shadow maps (frame graph step 1) ---
         let casters_exist = draws.iter().any(|d| d.cast_shadow && !d.wireframe);
         let shadows_on = lights.shadows_enabled() && casters_exist;
+        let eye0 = camera.map(|c| c.eye).unwrap_or([0.0, 0.0, 5.0]);
         let spot_shadow_indices: Vec<usize> = if casters_exist {
-            lights.spot_shadow_indices()
+            // Importance-sorted selection (v0.24.0).
+            lights.spot_shadow_indices_from(eye0)
         } else {
             Vec::new()
         };
@@ -3690,7 +3828,6 @@ impl WgpuRenderer {
             wgpu::TextureFormat::Depth32Float,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let eye0 = camera.map(|c| c.eye).unwrap_or([0.0, 0.0, 5.0]);
         let mut atlas = ShadowAtlas::new(quality.shadow_atlas_size);
         let mut alloc_order: Vec<usize> = (0..spot_shadow_indices.len()).collect();
         alloc_order.sort_by(|&a, &b| {
@@ -4118,65 +4255,78 @@ impl WgpuRenderer {
                     self.queue.write_buffer(&buf, 0, &palette_bytes);
                     buf
                 });
-                let make_data = |bind_mvp: &Mat4, bind_prev_mvp: &Mat4, bind_vel_mvp: &Mat4| {
-                    let mut data: Vec<u8> = Vec::with_capacity(MESH_UNIFORM_BYTES as usize);
-                    for f in bind_mvp.iter().chain(draw.transform.iter()) {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in draw.tint {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in sub.base_color {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in [
-                        sub.metallic,
-                        sub.roughness,
-                        sub.normal_scale,
-                        sub.alpha_cutoff,
-                    ] {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    let alpha_mode_f = match sub.alpha_mode {
-                        AlphaMode::Opaque => 0.0,
-                        AlphaMode::Mask => 1.0,
-                        AlphaMode::Blend => 2.0,
-                    };
-                    for f in [
-                        sub.emissive[0],
-                        sub.emissive[1],
-                        sub.emissive[2],
-                        alpha_mode_f,
-                    ] {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in [
-                        if draw.wireframe { 1.0f32 } else { 0.0 },
-                        if skin_enabled { 1.0f32 } else { 0.0 },
-                        0.0,
-                        0.0,
-                    ] {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in [
-                        draw.paint[0],
-                        draw.paint[1],
-                        draw.paint[2],
-                        sub.paint_slot as f32,
-                    ] {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in bind_prev_mvp {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for f in bind_vel_mvp {
-                        data.extend_from_slice(&f.to_le_bytes());
-                    }
-                    data
+                // Negative mip bias scaled by render_scale
+                // (v0.24.0): TAA jitter accumulation super-
+                // samples texture detail, so biasing toward
+                // sharper mips recovers the detail DRS
+                // downscale + bilinear upscale softens.
+                // log2(scale) at DRS scales, -0.5 at native
+                // with TAA on, 0 with TAA off / planar pass.
+                let mip_bias = if quality.taa_enabled {
+                    (quality.render_scale.max(0.05).log2() - 0.5).clamp(-1.5, 0.0)
+                } else {
+                    0.0
                 };
+                let make_data =
+                    |bind_mvp: &Mat4, bind_prev_mvp: &Mat4, bind_vel_mvp: &Mat4, bias: f32| {
+                        let mut data: Vec<u8> = Vec::with_capacity(MESH_UNIFORM_BYTES as usize);
+                        for f in bind_mvp.iter().chain(draw.transform.iter()) {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in draw.tint {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in sub.base_color {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [
+                            sub.metallic,
+                            sub.roughness,
+                            sub.normal_scale,
+                            sub.alpha_cutoff,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        let alpha_mode_f = match sub.alpha_mode {
+                            AlphaMode::Opaque => 0.0,
+                            AlphaMode::Mask => 1.0,
+                            AlphaMode::Blend => 2.0,
+                        };
+                        for f in [
+                            sub.emissive[0],
+                            sub.emissive[1],
+                            sub.emissive[2],
+                            alpha_mode_f,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [
+                            if draw.wireframe { 1.0f32 } else { 0.0 },
+                            if skin_enabled { 1.0f32 } else { 0.0 },
+                            bias,
+                            0.0,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [
+                            draw.paint[0],
+                            draw.paint[1],
+                            draw.paint[2],
+                            sub.paint_slot as f32,
+                        ] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in [draw.neon[0], draw.neon[1], draw.neon[2], 0.0] {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in bind_prev_mvp {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        for f in bind_vel_mvp {
+                            data.extend_from_slice(&f.to_le_bytes());
+                        }
+                        data
+                    };
                 bind_groups.push(self.mesh_bind_group(
                     &mesh_arena,
                     draw.cache_key,
@@ -4186,11 +4336,11 @@ impl WgpuRenderer {
                 ));
                 offsets.push(push_mesh_uniform(
                     &mut mesh_bytes,
-                    &make_data(&mvp, &prev_mvp, &vel_mvp),
+                    &make_data(&mvp, &prev_mvp, &vel_mvp, mip_bias),
                 ));
                 planar_offsets.push(if planar_visible {
                     planar_mvp.map(|pmvp| {
-                        push_mesh_uniform(&mut mesh_bytes, &make_data(&pmvp, &pmvp, &pmvp))
+                        push_mesh_uniform(&mut mesh_bytes, &make_data(&pmvp, &pmvp, &pmvp, 0.0))
                     })
                 } else {
                     None
@@ -4777,6 +4927,10 @@ impl WgpuRenderer {
                 let settings = crate::postfx::PostFxSettings {
                     shutter_scale: lights.motion_blur_shutter,
                     ssr_strength: lights.ssr_strength,
+                    // SSR early-outs up-facing pixels the
+                    // planar pass already reflects (v0.24.0).
+                    planar_active: planar_on,
+                    frame_index: lights.frame_index,
                     ..Default::default()
                 };
                 if self.postfx.apply_ssao(
@@ -5140,13 +5294,15 @@ impl WgpuRenderer {
                 // Up chain: additive accumulate smaller into
                 // larger (weight < 1 keeps energy sane).
                 for level in (1..BLOOM_LEVELS).rev() {
+                    let (sw, sh) = sizes[level];
                     post_pass(
                         &mut encoder,
                         &pipelines.post_up,
                         &views[level],
                         &self.black_texture,
                         &views[level - 1],
-                        [0.0, 0.0],
+                        // Tent-filter source texel (v0.24.0).
+                        [1.0 / sw as f32, 1.0 / sh as f32],
                         0.7,
                         0.0,
                         [0.0; 4],

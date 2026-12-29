@@ -352,16 +352,40 @@ mod tests {
     }
 }
 
+/// Staged bounce coefficient (v0.24.0): probes now carry
+/// BOUNCE-ONLY irradiance (see bake_from_scene), which is
+/// much darker than the old direct+hemisphere bake that
+/// double-counted every direct light the mesh shader also
+/// shades per fragment. The coefficient is staged above the
+/// physical ground-albedo product so the correction does
+/// not crater night scenes in one step; screenshot A/B on
+/// llvmpipe (render_underground, mean luminance 60.5
+/// before, 27.0 after the full v0.24 pass) measured 23.4
+/// at coefficient 1.6 with raw
+/// ambient-ground albedo — severe — so the coefficient is
+/// staged at 3.0 with an albedo-clamped ground colour.
+/// Lower toward 1.0 as real occlusion-baked probes land
+/// and scenes re-author ambient around bounce-only GI.
+pub const PROBE_BOUNCE_COEFFICIENT: f32 = 3.0;
+
 /// Bake a probe grid analytically from one frame's scene
-/// lights (increment 2 integration). Irradiance at each
-/// probe = hemisphere ambient + directional (up-facing
-/// cosine) + point/spot direct irradiance with the same
-/// attenuation curve as the shader, scaled by 1/pi-ish
-/// diffuse factor, plus a ground-bounce term (direct
-/// irradiance reflected off the ground plane colour).
-/// Honest label: this is direct-light irradiance + one
-/// bounce approximation, not path-traced GI; validity is
-/// 1 everywhere (no occlusion bake yet — cook-side probe
+/// lights (increment 2 integration; bounce-only v0.24.0).
+///
+/// Irradiance at each probe = hemisphere ambient (the
+/// declared indirect base the shader's fallback also uses)
+/// + ONE ground bounce of the direct lights: directional,
+/// point and spot direct irradiance (same attenuation/cone
+/// curves as the shader, 1/pi-ish diffuse factor) reflected
+/// off the ground ambient colour, fading with height,
+/// scaled by PROBE_BOUNCE_COEFFICIENT.
+///
+/// The direct term itself is deliberately NOT baked in:
+/// fs_mesh shades every direct light per fragment, so a
+/// probe containing direct irradiance double-counted it
+/// (probe ambient + direct = washed, over-bright diffuse
+/// near lamps). Honest label: hemisphere + one-bounce
+/// approximation, not path-traced GI; validity is 1
+/// everywhere (no occlusion bake yet — cook-side probe
 /// occlusion is the declared next step, and the validity
 /// weighting already handles it when it lands).
 pub fn bake_from_scene(
@@ -371,11 +395,7 @@ pub fn bake_from_scene(
     dims: (usize, usize, usize),
 ) -> ProbeGrid {
     let radius = radius.max(1.0);
-    let origin = Vec3::new(
-        center.x - radius,
-        lights.ground_y,
-        center.z - radius,
-    );
+    let origin = Vec3::new(center.x - radius, lights.ground_y, center.z - radius);
     let spacing = Vec3::new(
         (2.0 * radius) / (dims.0.max(2) - 1) as f32,
         (radius * 0.5) / (dims.1.max(2) - 1) as f32,
@@ -391,14 +411,15 @@ pub fn bake_from_scene(
         for y in 0..grid.dims.1 {
             for x in 0..grid.dims.0 {
                 let p = grid.probe_position(x, y, z);
-                let mut irr = hemi;
+                // Direct irradiance at the probe: bounce
+                // SOURCE only, never added to the probe.
+                let mut direct = Vec3::ZERO;
                 if let Some(d) = lights.directional {
                     let up_cos = d.direction[1].clamp(0.0, 1.0);
-                    irr = irr
+                    direct = direct
                         + Vec3::new(d.color[0], d.color[1], d.color[2])
                             * (d.intensity * up_cos * 0.35);
                 }
-                let mut direct = Vec3::ZERO;
                 for pl in &lights.points {
                     let dist = p.distance(Vec3::from_array(pl.position));
                     let a = crate::light::attenuation(dist, pl.range);
@@ -431,18 +452,25 @@ pub fn bake_from_scene(
                 // One ground bounce: direct light reflected by
                 // the ground ambient colour, fading with height.
                 let height_fade = 1.0 / (1.0 + (p.y - lights.ground_y).max(0.0) * 0.15);
+                // Ground albedo estimate from the ambient
+                // ground colour: ambient_ground is a (often
+                // dark night) irradiance colour, not an
+                // albedo — using it raw made the bounce
+                // vanish at night (screenshot A/B: mean
+                // luminance 60 -> 23). Scale + clamp to a
+                // plausible ground albedo range instead.
+                let albedo = |c: f32| (c * 2.5).clamp(0.22, 0.5);
                 let bounce = Vec3::new(
-                    direct.x * lights.ambient_ground[0],
-                    direct.y * lights.ambient_ground[1],
-                    direct.z * lights.ambient_ground[2],
-                ) * (0.5 * height_fade);
-                irr = irr + direct + bounce;
+                    direct.x * albedo(lights.ambient_ground[0]),
+                    direct.y * albedo(lights.ambient_ground[1]),
+                    direct.z * albedo(lights.ambient_ground[2]),
+                ) * (0.5 * height_fade * PROBE_BOUNCE_COEFFICIENT);
                 grid.set(
                     x,
                     y,
                     z,
                     IrradianceProbe {
-                        irradiance: irr,
+                        irradiance: hemi + bounce,
                         validity: 1.0,
                     },
                 );
@@ -474,6 +502,39 @@ mod bake_tests {
         let (far, _) = grid.sample(Vec3::new(9.0, 1.0, 9.0), Vec3::ZERO);
         assert!(cov > 0.9);
         assert!(near.x > far.x * 2.0, "near {near:?} far {far:?}");
-        assert!(near.x > near.y && near.y > near.z, "colour preserved {near:?}");
+        assert!(
+            near.x > near.y && near.y > near.z,
+            "colour preserved {near:?}"
+        );
+    }
+
+    #[test]
+    fn bake_is_bounce_only_no_direct_double_count() {
+        // No ambient at all: the probe near a strong point
+        // light must carry only the ground bounce of its
+        // direct irradiance — a small fraction of the direct
+        // term fs_mesh shades per fragment — never the
+        // direct term itself (the pre-v0.24 double-count).
+        let mut lights = SceneLights::default();
+        lights.directional = None;
+        lights.ambient_intensity = 0.0;
+        lights.points.push(PointLight {
+            position: [0.0, 2.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 50.0,
+            range: 20.0,
+            cast_shadow: false,
+        });
+        let grid = bake_from_scene(&lights, Vec3::ZERO, 10.0, (5, 3, 5));
+        let (near, _) = grid.sample(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO);
+        // Direct irradiance at the sample point (1 m from
+        // the lamp) is intensity * attenuation * 0.32 = 16;
+        // the bounce-only probe must be a small fraction of
+        // that, never the direct term itself.
+        assert!(near.x > 0.05, "bounce present {near:?}");
+        // Staged coefficient (3.0) keeps this under half the
+        // direct term even beside the lamp; it falls as the
+        // coefficient stages down toward physical.
+        assert!(near.x < 16.0 * 0.5, "direct leaked into probe {near:?}");
     }
 }
