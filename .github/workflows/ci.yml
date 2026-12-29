@@ -85,7 +85,7 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
-              assert last.get("engineVersion") in (None, "0.21.0"), last
+              assert last.get("engineVersion") in (None, "0.23.0"), last
               if last.get("ok"):
                   assert os.path.exists(marker), "crash marker cleared before first frame (v0.19.1)"
               if last.get("ok"):
