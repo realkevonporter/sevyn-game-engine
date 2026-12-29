@@ -85,7 +85,7 @@ jobs:
                   time.sleep(1)
               print("STATUS final:", last)
               assert last.get("ok") or last.get("code") == "no-adapter", last
-              assert last.get("engineVersion") in (None, "0.21.0"), last
+              assert last.get("engineVersion") in (None, "0.23.0"), last
               if last.get("ok"):
                   assert os.path.exists(marker), "crash marker cleared before first frame (v0.19.1)"
               if last.get("ok"):
@@ -185,6 +185,21 @@ jobs:
         with:
           name: profile-both-llvmpipe
           path: ${{ runner.temp }}/profile
+          if-no-files-found: ignore
+
+      - name: G0 benchmark mode (v0.23.0, llvmpipe labeled SOFTWARE)
+        run: |
+          cargo run --release --features wgpu --example benchmark_g0 -- --width 854 --height 480 --frames 30 --outdir "$RUNNER_TEMP/g0" --game-version ci --driver llvmpipe-ci --os-build github-runner --refresh 60 | tee "$RUNNER_TEMP/g0.log"
+          grep -q "SOFTWARE - not G0 evidence" "$RUNNER_TEMP/g0.log"
+          grep -q "g0_eligible=false" "$RUNNER_TEMP/g0.log"
+          ls -l "$RUNNER_TEMP/g0"
+          python3 -c "import json,glob; [json.load(open(f)) for f in glob.glob('$RUNNER_TEMP/g0/g0-*.json')]; print('g0 profile JSON parses')"
+      - name: Upload G0 benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g0-benchmark-llvmpipe
+          path: ${{ runner.temp }}/g0
           if-no-files-found: ignore
 
   license-scan:

@@ -21,6 +21,7 @@ pub mod anticheat;
 pub mod audio;
 pub mod audio_authoring;
 pub mod avoidance;
+pub mod benchmark;
 pub mod behavior;
 pub mod block_compression;
 pub mod character;
