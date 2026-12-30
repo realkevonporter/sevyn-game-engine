@@ -325,7 +325,7 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
   // must not be darkened by it; the gate fades AO out as
   // luminance rises past the diffuse range.
   let lum = dot(hdr.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let gate = 1.0 - smoothstep(0.45, 1.4, lum);
+  let gate = 1.0 - smoothstep(0.8, 2.0, lum);
   let factor = mix(1.0, ao, clamp(u.params.x, 0.0, 1.0) * gate);
   return vec4<f32>(hdr.rgb * factor, hdr.a);
 }

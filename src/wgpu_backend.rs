@@ -7154,7 +7154,7 @@ mod tests {
             .filter(|(a, b)| {
                 (b[0] as i32 + b[1] as i32 + b[2] as i32)
                     - (a[0] as i32 + a[1] as i32 + a[2] as i32)
-                    > 30
+                    > 10
             })
             .count();
         eprintln!(
@@ -7162,6 +7162,10 @@ mod tests {
             mean_lum(&on),
             mean_lum(&off)
         );
+        // v0.27.0: SSAO strength 0.9 -> 0.55 (black-crush fix)
+        // roughly halves per-pixel delta, so the strongly-
+        // darkened bar is >10 summed-channel delta, >300 px
+        // (measured llvmpipe mean 184.01 vs 184.89).
         // Thresholds recalibrated for the integrated HDR
         // pipeline (slice B multiplied post-tonemap values):
         // measured on llvmpipe mean 197.28 vs 197.91 and
@@ -7173,7 +7177,7 @@ mod tests {
             mean_lum(&on),
             mean_lum(&off)
         );
-        assert!(darkened > 1000, "contact region darkened: {darkened} px");
+        assert!(darkened > 300, "contact region darkened: {darkened} px");
     }
 
     /// Motion blur (slice B): a bright quad with a previous
