@@ -62,9 +62,11 @@ pub struct PostFxSettings {
     pub ssao_radius: f32,
     /// SSAO depth bias in world units (acne guard).
     pub ssao_bias: f32,
-    /// SSAO apply strength 0..1 (plain multiply, labeled:
-    /// no ambient-only weighting — that needs an ambient
-    /// buffer the frame graph does not carry).
+    /// SSAO apply strength 0..1 (v0.27.0: 0.9 -> 0.55; the
+    /// plain multiply at 0.9 crushed night shadows to black.
+    /// The apply shader luminance-gates AO out of direct-lit /
+    /// emissive pixels — ambient-weighted in effect without an
+    /// ambient buffer the frame graph does not carry).
     pub ssao_strength: f32,
     /// Motion-blur shutter: fraction of frame velocity
     /// integrated (0.5 = 180-degree shutter).
@@ -92,7 +94,7 @@ impl Default for PostFxSettings {
         PostFxSettings {
             ssao_radius: 0.7,
             ssao_bias: 0.025,
-            ssao_strength: 0.9,
+            ssao_strength: 0.55,
             shutter_scale: 0.5,
             motion_blur_max_ndc: 0.35,
             ssr_strength: 0.85,
@@ -323,7 +325,7 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
   // must not be darkened by it; the gate fades AO out as
   // luminance rises past the diffuse range.
   let lum = dot(hdr.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let gate = 1.0 - smoothstep(0.8, 2.0, lum);
+  let gate = 1.0 - smoothstep(0.45, 1.4, lum);
   let factor = mix(1.0, ao, clamp(u.params.x, 0.0, 1.0) * gate);
   return vec4<f32>(hdr.rgb * factor, hdr.a);
 }
@@ -1660,7 +1662,7 @@ impl Default for GradeParams {
             strength: 1.0,
             bloom_strength: 0.62,
             halation: 0.6,
-            vignette: 0.34,
+            vignette: 0.22,
             grain: 0.0015,
         }
     }
@@ -1769,7 +1771,7 @@ pub fn grade_colour(
             0.018 * shadow_w - 0.012 * high_w,
         ];
         for i in 0..3 {
-            mapped[i] = (soft_s_curve(mapped[i], 0.35 * strength) + split[i]).clamp(0.0, 1.0);
+            mapped[i] = (soft_s_curve(mapped[i], 0.15 * strength) + split[i]).clamp(0.0, 1.0);
         }
     }
     let vig = vignette_factor(uv, aspect, params.vignette);
@@ -1824,6 +1826,9 @@ mod tests {
         let mid = linear_view_z(0.99, 0.1, 400.0);
         assert!(mid < -5.0 && mid > -50.0, "mid depth z {mid}");
         assert_eq!(PostFxSettings::default().shutter_scale, 0.5);
+        // v0.27.0 de-crush defaults.
+        assert_eq!(PostFxSettings::default().ssao_strength, 0.55);
+        assert_eq!(GradeParams::default().vignette, 0.22);
     }
     #[test]
     fn grade_aces_and_soft_s() {

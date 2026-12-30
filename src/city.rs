@@ -50,9 +50,17 @@ pub struct Building {
     /// Facade style 0..6 (see underground_models::BUILDING_STYLES).
     pub variant: u8,
     /// Neon sign variant on a road-facing wall, -1 = none.
+    /// Range 0..SIGN_VARIANTS (underground_models).
     pub sign: i8,
     /// Sign wall: 0 = -z, 1 = +z, 2 = -x, 3 = +x.
     pub sign_wall: u8,
+    /// Second wall sign (v0.27.0), -1 = none. Additive field:
+    /// the TS mirror carries it as optional `sign2`/`signWall2`
+    /// so older senders/consumers keep working; placement code
+    /// that ignores it just renders the primary sign as before.
+    pub sign2: i8,
+    /// Second sign wall, perpendicular to `sign_wall`.
+    pub sign_wall2: u8,
 }
 
 impl Building {
@@ -189,8 +197,14 @@ pub fn generate_city(seed: u32) -> City {
                     let height = (base * (0.55 + rng.next_f32() * 0.9)).clamp(11.0, 68.0);
                     let variant = (rng.next_f32() * 6.0) as u8 % 6;
                     let sign_roll = rng.next_f32();
-                    let sign = if sign_roll < 0.34 {
-                        (rng.next_f32() * 4.0) as i8 % 4
+                    // v0.27.0: sign probability 0.34 -> 0.60 and
+                    // variants 4 -> SIGN_VARIANTS (10). NOTE: this
+                    // changes RNG consumption vs v0.26, so the
+                    // generated district differs from older builds
+                    // (TS mirror updated identically).
+                    let sign = if sign_roll < 0.60 {
+                        (rng.next_f32() * crate::underground_models::SIGN_VARIANTS as f32) as i8
+                            % crate::underground_models::SIGN_VARIANTS as i8
                     } else {
                         -1
                     };
@@ -205,6 +219,36 @@ pub fn generate_city(seed: u32) -> City {
                     } else {
                         1
                     };
+                    // Second sign (v0.27.0): derived from a lot
+                    // hash, NOT the RNG, so adding it does not
+                    // shift the mirrored RNG stream. ~30% of
+                    // buildings, on the perpendicular road-facing
+                    // wall, variant always != the primary's.
+                    // TS mirror: Math.imul(idx, 2654435761) >>> 24.
+                    let lot_idx = (((bz * CITY_BLOCKS + bx) * 4 + lot_z * 2 + lot_x) as u32)
+                        .wrapping_mul(2654435761)
+                        >> 24;
+                    let sign2 = if lot_idx % 100 < 30 {
+                        if sign >= 0 {
+                            (sign + 1 + ((lot_idx >> 3) % 9) as i8)
+                                % crate::underground_models::SIGN_VARIANTS as i8
+                        } else {
+                            (lot_idx % crate::underground_models::SIGN_VARIANTS as u32) as i8
+                        }
+                    } else {
+                        -1
+                    };
+                    let sign_wall2 = if sign_wall < 2 {
+                        if lot_x == 0 {
+                            2
+                        } else {
+                            3
+                        }
+                    } else if lot_z == 0 {
+                        0
+                    } else {
+                        1
+                    };
                     buildings.push(Building {
                         x: lx,
                         z: lz,
@@ -214,6 +258,8 @@ pub fn generate_city(seed: u32) -> City {
                         variant,
                         sign,
                         sign_wall,
+                        sign2,
+                        sign_wall2,
                     });
                 }
             }
@@ -430,7 +476,18 @@ mod tests {
             );
         }
         let signed = a.buildings.iter().filter(|b| b.sign >= 0).count();
-        assert!(signed > 25, "neon signs placed: {signed}");
+        // v0.27.0 density: p=0.60 primary over 192 buildings.
+        assert!(signed > 85, "neon signs placed: {signed}");
+        let signed2 = a.buildings.iter().filter(|b| b.sign2 >= 0).count();
+        assert!(signed2 > 30, "second wall signs placed: {signed2}");
+        for b in &a.buildings {
+            assert!(b.sign < crate::underground_models::SIGN_VARIANTS as i8);
+            assert!(b.sign2 < crate::underground_models::SIGN_VARIANTS as i8);
+            if b.sign >= 0 && b.sign2 >= 0 {
+                assert_ne!(b.sign, b.sign2, "second sign differs from primary");
+                assert_ne!(b.sign_wall, b.sign_wall2, "second sign on another wall");
+            }
+        }
     }
 
     #[test]

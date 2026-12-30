@@ -2698,6 +2698,9 @@ export const CITY_BLOCK_SIZE = 60;
 export const CITY_HALF = 274;
 export const CITY_FIRST_LINE = -266;
 export const CITY_SEED = 0x5eed2601;
+/** Wall-sign variants sign-0..sign-9.glb (mirror of
+ * underground_models::SIGN_VARIANTS; v0.27.0: 4 -> 10). */
+export const SIGN_VARIANTS = 10;
 export const LANE_OFFSET = 4;
 
 export function roadLine(i: number): number {
@@ -2719,6 +2722,11 @@ export interface CityBuilding {
   variant: number;
   sign: number;
   signWall: number;
+  /** Second wall sign (v0.27.0), -1 = none. Optional so
+   * older consumers keep compiling; placement that ignores
+   * it renders only the primary sign. */
+  sign2?: number;
+  signWall2?: number;
 }
 export interface CityStreetlight {
   x: number;
@@ -2779,13 +2787,30 @@ export function generateCity(seed: number = CITY_SEED): City {
           const height = clampN(base * (0.55 + rng() * 0.9), 11, 68);
           const variant = Math.floor(rng() * 6) % 6;
           const signRoll = rng();
-          const sign = signRoll < 0.34 ? Math.floor(rng() * 4) % 4 : -1;
+          // v0.27.0: probability 0.34 -> 0.60, variants 4 -> 10
+          // (mirror of city.rs; RNG stream changes vs v0.26).
+          const sign =
+            signRoll < 0.6 ? Math.floor(rng() * SIGN_VARIANTS) % SIGN_VARIANTS : -1;
           let signWall: number;
           if (lotX === 0 && rng() < 0.5) signWall = 2;
           else if (lotX === 1 && rng() < 0.5) signWall = 3;
           else if (lotZ === 0) signWall = 0;
           else signWall = 1;
-          buildings.push({ x: lx, z: lz, w, d, height, variant, sign, signWall });
+          // Second sign (v0.27.0): lot hash, not RNG (mirror of
+          // city.rs wrapping_mul(2654435761) >> 24).
+          const lotIdx =
+            Math.imul((bz * CITY_BLOCKS + bx) * 4 + lotZ * 2 + lotX, 2654435761) >>> 24;
+          const sign2 =
+            lotIdx % 100 < 30
+              ? sign >= 0
+                ? (sign + 1 + ((lotIdx >> 3) % 9)) % SIGN_VARIANTS
+                : lotIdx % SIGN_VARIANTS
+              : -1;
+          const signWall2 =
+            signWall < 2 ? (lotX === 0 ? 2 : 3) : lotZ === 0 ? 0 : 1;
+          buildings.push({
+            x: lx, z: lz, w, d, height, variant, sign, signWall, sign2, signWall2,
+          });
         }
       }
     }
@@ -2992,6 +3017,12 @@ export const UNDERGROUND_MODELS = [
   "sign-1.glb",
   "sign-2.glb",
   "sign-3.glb",
+  "sign-4.glb",
+  "sign-5.glb",
+  "sign-6.glb",
+  "sign-7.glb",
+  "sign-8.glb",
+  "sign-9.glb",
   "billboard.glb",
   "arch.glb",
   "cone.glb",

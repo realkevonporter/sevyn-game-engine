@@ -1267,3 +1267,28 @@ Regression test `wheels_are_annuli_not_black_discs` asserts
 no sidewall/barrel/brake vertex near the axis and spoke-face
 geometry present on every wheel LOD. GLBs regenerated.
 GF65 proof owed after pin bump + Underground publish.
+
+## v0.27.0 — Underground visual overhaul (engine half)
+
+Night-city look pass (Kevon: graphics don't come close to NFS
+Underground). Black crush: composite S-curve 0.35 -> 0.15,
+vignette 0.34 -> 0.22, SSAO strength 0.9 -> 0.55 with a tighter
+luminance gate. Signage emissive raised above the 1.25 bloom
+threshold (sign 3.2, billboard 2.6, facade windows 1.6,
+storefront sign 3.0) and the neon slot now multiplies its
+material emissive factor (was ignored; glow cone renormalised
+so it does not blow out). Wet road: asphalt albedo lifted,
+wet-streak gain 1.9 -> 2.8 with wider elongated falloff, neon
+env horizon band up, puddle threshold 0.62 -> 0.55, paint
+markings narrowed to 3 px / dimmer / more worn. Paint:
+clearcoat roughness default 0.07 -> 0.04, Accord metallic
+0.55 -> 0.75, paint MR roughness/metal range lowered/raised,
+glass roughness down. Signage density: 10 sign variants
+(original generic names), city sign probability 0.34 -> 0.60
+plus a second wall sign (`sign2`/`signWall2`, optional in TS;
+RNG stream changes vs v0.26 — TS mirror updated identically),
+facade lit ratios up. Volumetric/planar/legacy uniform light
+arrays 8 -> 12 points/spots (spot shadows stay 8; senders
+order hero-first). `render_underground` rig updated to the new
+sender values. GLBs NOT regenerated in this change — parent
+stages them after the merge decision; GF65 proof owed.

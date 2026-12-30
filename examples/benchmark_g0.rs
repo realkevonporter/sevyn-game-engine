@@ -331,7 +331,7 @@ fn main() {
                 ground_y: 0.0,
                 fog_height_falloff: 0.18,
                 clearcoat: 1.0,
-                clearcoat_roughness: 0.07,
+                clearcoat_roughness: 0.04,
                 frame_index: frame as u64,
                 motion_blur_shutter: 0.5,
                 planar_enabled: true,

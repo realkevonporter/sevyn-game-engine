@@ -14,6 +14,7 @@ use sevyn_game_engine::mesh::{mat_instance_scale3, Camera3d, Model};
 use sevyn_game_engine::render::Quad;
 use sevyn_game_engine::underground_models::{
     building_authored_height, building_model_name, building_tier_for_height, underground_models,
+    SIGN_PALETTE,
 };
 use sevyn_game_engine::wgpu_backend::{MeshDraw, WgpuRenderer};
 
@@ -148,15 +149,19 @@ fn main() {
             [0.0; 3],
             false,
         );
-        if b.sign >= 0 {
-            let (sx, sz, rot) = match b.sign_wall {
+        // Primary + second wall sign (v0.27.0 sign2).
+        for (variant, wall) in [(b.sign, b.sign_wall), (b.sign2, b.sign_wall2)] {
+            if variant < 0 {
+                continue;
+            }
+            let (sx, sz, rot) = match wall {
                 0 => (b.x, b.z - b.d / 2.0 - 0.15, std::f32::consts::PI),
                 1 => (b.x, b.z + b.d / 2.0 + 0.15, 0.0),
                 2 => (b.x - b.w / 2.0 - 0.15, b.z, -std::f32::consts::FRAC_PI_2),
                 _ => (b.x + b.w / 2.0 + 0.15, b.z, std::f32::consts::FRAC_PI_2),
             };
             push!(
-                get(&format!("sign-{}.glb", b.sign)),
+                get(&format!("sign-{}.glb", variant)),
                 [sx, (b.height * 0.45).min(16.0), sz],
                 rot,
                 [1.0; 3],
@@ -370,26 +375,84 @@ fn main() {
         );
     }
 
+    // Point rig (v0.27.0, matches the live sender): neon sign
+    // wash lights (range 12-20 m, colour from the sign palette)
+    // + nearest streetlights, combined and ordered hero-first
+    // (nearest the player car first) so the volumetric/planar/
+    // legacy first-12 uniform cap keeps the lights that matter.
+    let hero = [cam_x, cam_z];
+    let dist2 = |x: f32, z: f32| (x - hero[0]).powi(2) + (z - hero[1]).powi(2);
+    let mut neon_points: Vec<(f32, PointLight)> = Vec::new();
+    for b in &city.buildings {
+        for (variant, wall) in [(b.sign, b.sign_wall), (b.sign2, b.sign_wall2)] {
+            if variant < 0 {
+                continue;
+            }
+            // Just off the sign face, toward the road.
+            let (sx, sz) = match wall {
+                0 => (b.x, b.z - b.d / 2.0 - 2.5),
+                1 => (b.x, b.z + b.d / 2.0 + 2.5),
+                2 => (b.x - b.w / 2.0 - 2.5, b.z),
+                _ => (b.x + b.w / 2.0 + 2.5, b.z),
+            };
+            let d2 = dist2(sx, sz);
+            if d2 > 70.0 * 70.0 {
+                continue;
+            }
+            let c = SIGN_PALETTE[variant as usize].1;
+            neon_points.push((
+                d2,
+                PointLight {
+                    position: [sx, 7.0, sz],
+                    color: [
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                    ],
+                    intensity: 38.0,
+                    range: 16.0, // staggered 12/16/20 below
+                    cast_shadow: false,
+                },
+            ));
+        }
+    }
+    neon_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    neon_points.truncate(6);
+    for (i, (_, p)) in neon_points.iter_mut().enumerate() {
+        p.range = 12.0 + (i % 3) as f32 * 4.0; // 12 / 16 / 20 m
+    }
+    let mut street_points: Vec<(f32, PointLight)> = city
+        .streetlights
+        .iter()
+        .map(|l| {
+            (
+                dist2(l.x, l.z),
+                PointLight {
+                    position: [l.x, 6.3, l.z],
+                    color: [1.0, 0.72, 0.42],
+                    intensity: 55.0,
+                    range: 42.0,
+                    cast_shadow: false,
+                },
+            )
+        })
+        .filter(|(d2, _)| *d2 < 80.0 * 80.0)
+        .collect();
+    street_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    street_points.truncate(6);
+    let mut point_rig: Vec<(f32, PointLight)> =
+        neon_points.into_iter().chain(street_points).collect();
+    point_rig.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let points: Vec<PointLight> = point_rig.into_iter().take(12).map(|(_, p)| p).collect();
+
     let mut lights = SceneLights {
         directional: Some(DirectionalLight {
             direction: [0.35, 0.8, 0.45],
             color: [0.45, 0.55, 0.85],
-            intensity: 0.55,
+            intensity: 0.65,
             cast_shadow: true,
         }),
-        points: city
-            .streetlights
-            .iter()
-            .filter(|l| (l.x - cam_x).abs() < 60.0 && (l.z - cam_z).abs() < 80.0)
-            .take(6)
-            .map(|l| PointLight {
-                position: [l.x, 6.3, l.z],
-                color: [1.0, 0.72, 0.42],
-                intensity: 55.0,
-                range: 42.0,
-                cast_shadow: false,
-            })
-            .collect(),
+        points,
         spots: vec![
             SpotLight {
                 position: [cam_x - 0.6, 0.8, cam_z - 2.1],
@@ -414,22 +477,22 @@ fn main() {
                 cast_shadow: true,
             },
         ],
-        ambient_sky: [0.10, 0.13, 0.24],
-        ambient_ground: [0.05, 0.05, 0.08],
-        ambient_intensity: 0.85,
+        ambient_sky: [0.13, 0.17, 0.30],
+        ambient_ground: [0.07, 0.07, 0.10],
+        ambient_intensity: 1.05,
         shadow_center: [cam_x, 0.0, cam_z - 10.0],
         shadow_radius: 55.0,
-        exposure: 1.15,
-        fog_color: [0.030, 0.045, 0.095],
+        exposure: 1.3,
+        fog_color: [0.045, 0.065, 0.13],
         fog_density: 0.0055,
         wetness: 0.92,
-        bloom: 0.55,
+        bloom: 0.7,
         time: 12.3,
         quality: sevyn_game_engine::light::RenderQuality::for_tier(1),
         ground_y: 0.0,
         fog_height_falloff: 0.18,
         clearcoat: 1.0,
-        clearcoat_roughness: 0.07,
+        clearcoat_roughness: 0.04,
         frame_index: 1,
         // 12-realism: tier-1 quality already enables SSAO /
         // motion blur / planar / volumetric; wetness + fog

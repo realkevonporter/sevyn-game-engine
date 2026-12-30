@@ -917,7 +917,10 @@ fn blend(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 /// from thresholded fbm. 1 = standing water.
 fn puddle_mask(x: f32, y: f32, seed: u32) -> f32 {
     let n = fbm(x, y, seed);
-    ((n - 0.62) / 0.10).clamp(0.0, 1.0)
+    // v0.27.0: threshold 0.62 -> 0.55 — standing water covers
+    // materially more of the road/sidewalk/plaza tiles, which
+    // is where the wet streaks + planar reflections live.
+    ((n - 0.55) / 0.10).clamp(0.0, 1.0)
 }
 
 #[derive(Clone)]
@@ -949,25 +952,31 @@ fn road_maps_uncached() -> SurfaceMaps {
         // Cracks: thin dark veins where a noise ridge crosses.
         let ridge = (fbm(fx * 7.0, fy * 30.0, 0xc4ac) - 0.5).abs();
         let crack = if ridge < 0.012 { 0.55 } else { 0.0 };
+        // v0.27.0: base asphalt lifted [34,35,41] -> [52,54,62]
+        // (it crushed to black under the night grade; wet
+        // darkening in-shader still takes it down where wet).
         let mut col = [
-            (34.0 + agg * 13.0 + speckle * 5.0) as u8,
-            (35.0 + agg * 13.0 + speckle * 5.0) as u8,
-            (41.0 + agg * 15.0 + speckle * 6.0) as u8,
+            (52.0 + agg * 16.0 + speckle * 6.0) as u8,
+            (54.0 + agg * 16.0 + speckle * 6.0) as u8,
+            (62.0 + agg * 18.0 + speckle * 7.0) as u8,
         ];
-        col = blend(col, [16, 17, 22], oil * 0.7);
-        col = blend(col, [12, 14, 20], puddle * 0.85);
+        col = blend(col, [24, 25, 31], oil * 0.7);
+        col = blend(col, [20, 24, 34], puddle * 0.85);
         col = blend(col, [10, 10, 12], crack);
         // Worn paint: erosion noise eats the stripes.
+        // v0.27.0 paint: 3 px lines (192 px / 16 m = 12 px/m, so
+        // 3 px = a real 25 cm line; the old 7 px edge lines read
+        // as white slabs), dimmer + more worn paint.
         let wear = fbm(x as f32 * 0.22, y as f32 * 0.22, 0x9ea4);
-        let paint_alpha = (0.92 - wear * 0.75).clamp(0.08, 0.92);
-        let edge = x < 7 || x > w - 8;
-        let centre = (w / 2 - 9..w / 2 - 4).contains(&x) || (w / 2 + 4..w / 2 + 9).contains(&x);
-        let dash = (x.abs_diff(w / 4) < 3 || x.abs_diff(3 * w / 4) < 3) && (y % 128) < 64;
+        let paint_alpha = (0.62 - wear * 0.55).clamp(0.05, 0.62);
+        let edge = x < 3 || x > w - 4;
+        let centre = (w / 2 - 7..w / 2 - 4).contains(&x) || (w / 2 + 4..w / 2 + 7).contains(&x);
+        let dash = (x.abs_diff(w / 4) < 2 || x.abs_diff(3 * w / 4) < 2) && (y % 128) < 64;
         if edge || dash {
-            col = blend(col, [205, 210, 216], paint_alpha * (1.0 - puddle * 0.5));
+            col = blend(col, [168, 173, 180], paint_alpha * (1.0 - puddle * 0.5));
         }
         if centre {
-            col = blend(col, [216, 172, 52], paint_alpha * (1.0 - puddle * 0.5));
+            col = blend(col, [178, 140, 46], paint_alpha * (1.0 - puddle * 0.5));
         }
         // Tar seams across the tile.
         if y % 170 < 3 {
@@ -1006,24 +1015,26 @@ fn intersection_maps() -> SurfaceMaps {
         let speckle = hash2i(x as i32, y as i32, 0x59ec);
         let puddle = puddle_mask(fx * 4.0 + 3.0, fy * 4.0, 0x9dd1e);
         let mut col = [
-            (34.0 + agg * 13.0 + speckle * 5.0) as u8,
-            (35.0 + agg * 13.0 + speckle * 5.0) as u8,
-            (41.0 + agg * 15.0 + speckle * 6.0) as u8,
+            (52.0 + agg * 16.0 + speckle * 6.0) as u8,
+            (54.0 + agg * 16.0 + speckle * 6.0) as u8,
+            (62.0 + agg * 18.0 + speckle * 7.0) as u8,
         ];
-        col = blend(col, [12, 14, 20], puddle * 0.85);
+        col = blend(col, [20, 24, 34], puddle * 0.85);
         // Worn crosswalks on all four approaches + stop lines.
+        // v0.27.0: narrower bars, dimmer/more-worn paint (the
+        // old crosswalk read as white slabs under headlights).
         let wear = fbm(x as f32 * 0.22, y as f32 * 0.22, 0x9ea4);
-        let paint_alpha = (0.9 - wear * 0.8).clamp(0.05, 0.9);
-        let cross = (((14..40).contains(&y) || (h - 40..h - 14).contains(&y))
-            && (x % 32) < 18
+        let paint_alpha = (0.60 - wear * 0.55).clamp(0.05, 0.60);
+        let cross = (((16..38).contains(&y) || (h - 38..h - 16).contains(&y))
+            && (x % 32) < 12
             && (40..w - 40).contains(&x))
-            || (((14..40).contains(&x) || (w - 40..w - 14).contains(&x))
-                && (y % 32) < 18
+            || (((16..38).contains(&x) || (w - 38..w - 16).contains(&x))
+                && (y % 32) < 12
                 && (40..h - 40).contains(&y));
-        let stop = ((43..48).contains(&y) && x > w / 2 && x < w - 20)
-            || ((h - 48..h - 43).contains(&y) && x < w / 2 && x > 20);
+        let stop = ((44..47).contains(&y) && x > w / 2 && x < w - 20)
+            || ((h - 47..h - 44).contains(&y) && x < w / 2 && x > 20);
         if cross || stop {
-            col = blend(col, [200, 205, 212], paint_alpha * (1.0 - puddle * 0.5));
+            col = blend(col, [165, 170, 178], paint_alpha * (1.0 - puddle * 0.5));
         }
         // Manhole cover.
         let (dx, dy) = (x as f32 - 142.0, y as f32 - 52.0);
@@ -1174,6 +1185,23 @@ fn plaza_maps() -> SurfaceMaps {
 ///   with terrace, rooftop water towers/HVAC/vents/antennas.
 /// All original procedural assets; no external IP.
 pub const BUILDING_STYLES: u8 = 6;
+/// Wall-sign variants (sign-0..sign-9.glb; v0.27.0: 4 -> 10).
+/// city.rs rolls `sign`/`sign2` in this range and ts/engine.ts
+/// mirrors the count + model list — keep all three in step.
+/// Texts/colours are original generic shop names, no brands.
+pub const SIGN_VARIANTS: u8 = 10;
+pub const SIGN_PALETTE: [(&str, [u8; 3]); SIGN_VARIANTS as usize] = [
+    ("NOODLE BAR", [255, 92, 168]),
+    ("HOTEL", [92, 225, 255]),
+    ("GARAGE", [255, 176, 64]),
+    ("TUNER SHOP", [167, 139, 250]),
+    ("24H MART", [52, 255, 170]),
+    ("RAMEN", [255, 110, 64]),
+    ("CLUB NEON", [255, 64, 200]),
+    ("AUTO PARTS", [80, 160, 255]),
+    ("DINER", [255, 214, 110]),
+    ("KARAOKE", [64, 255, 214]),
+];
 /// (floors above the shop, authored height in metres).
 /// Shop floor 4.2 m + 3.2 m floors + 1.0 m cornice band.
 pub const BUILDING_TIERS: [(u8, f32); 4] = [(3, 14.8), (6, 24.4), (10, 37.2), (15, 53.2)];
@@ -1226,7 +1254,7 @@ fn facade_style(style: u8) -> FacadeStyle {
             cols: 6,
             win_frac: 0.46,
             win_h: 1.7,
-            lit_ratio: 0.40,
+            lit_ratio: 0.52,
             neon: [255, 92, 168],
             sign_text: "NOODLE BAR",
             shop_warm: 0.9,
@@ -1240,7 +1268,7 @@ fn facade_style(style: u8) -> FacadeStyle {
             cols: 8,
             win_frac: 0.72,
             win_h: 1.5,
-            lit_ratio: 0.36,
+            lit_ratio: 0.48,
             neon: [92, 225, 255],
             sign_text: "HOTEL SEVYN",
             shop_warm: 0.45,
@@ -1254,7 +1282,7 @@ fn facade_style(style: u8) -> FacadeStyle {
             cols: 10,
             win_frac: 0.86,
             win_h: 2.3,
-            lit_ratio: 0.30,
+            lit_ratio: 0.42,
             neon: [52, 255, 190],
             sign_text: "SEVYN TOWER",
             shop_warm: 0.25,
@@ -1268,7 +1296,7 @@ fn facade_style(style: u8) -> FacadeStyle {
             cols: 6,
             win_frac: 0.50,
             win_h: 1.95,
-            lit_ratio: 0.38,
+            lit_ratio: 0.50,
             neon: [255, 196, 64],
             sign_text: "RAMEN 24H",
             shop_warm: 0.85,
@@ -1282,7 +1310,7 @@ fn facade_style(style: u8) -> FacadeStyle {
             cols: 8,
             win_frac: 0.58,
             win_h: 1.8,
-            lit_ratio: 0.34,
+            lit_ratio: 0.46,
             neon: [167, 139, 250],
             sign_text: "CLUB NOVA",
             shop_warm: 0.35,
@@ -1296,7 +1324,7 @@ fn facade_style(style: u8) -> FacadeStyle {
             cols: 6,
             win_frac: 0.52,
             win_h: 1.85,
-            lit_ratio: 0.44,
+            lit_ratio: 0.56,
             neon: [255, 150, 90],
             sign_text: "NIGHT CAFE",
             shop_warm: 0.95,
@@ -1356,7 +1384,7 @@ fn window_states(style: u8, tier: usize, cols: usize, floors: usize) -> Vec<Wind
         out.push(WindowState {
             kind,
             temp: temps[ti],
-            intensity: 0.32 + rng.next_f32() * 0.72,
+            intensity: 0.45 + rng.next_f32() * 0.65,
             blind: if rng.next_f32() < 0.45 {
                 0.25 + rng.next_f32() * 0.75
             } else {
@@ -1475,7 +1503,7 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                     col = [30, 32, 40];
                     if ly >= 13 {
                         col = scale_col(st.neon, 0.55);
-                        emi = scale_col(st.neon, 0.75);
+                        emi = scale_col(st.neon, 1.0);
                     }
                     ht = 0.7;
                     rgh = 120;
@@ -1512,7 +1540,7 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                     let edge = lx == 30 || lx == 65 || lx == 47 || lx == 48;
                     if ly < 24 {
                         col = scale_col(st.neon, 0.35);
-                        emi = scale_col(st.neon, 0.4);
+                        emi = scale_col(st.neon, 0.6);
                     } else if edge || ly >= shop_h - 12 {
                         col = st.frame;
                     } else if (38..41).contains(&ly) {
@@ -1522,7 +1550,7 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                     } else {
                         let warm = blend([70, 96, 120], [150, 104, 58], st.shop_warm);
                         col = scale_col(warm, if door_l { 0.85 } else { 0.7 });
-                        emi = scale_col(warm, 0.38);
+                        emi = scale_col(warm, 0.52);
                         rgh = 24;
                     }
                     ht = 0.12;
@@ -1584,7 +1612,7 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                         if streak {
                             col = blend(col, [190, 215, 235], 0.30);
                         }
-                        emi = scale_col(interior, 0.54 + lamp * 0.45);
+                        emi = scale_col(interior, 0.72 + lamp * 0.50);
                         ht = 0.15;
                         rgh = 22;
                     }
@@ -1823,7 +1851,10 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                                         scale_col(interior, 0.85 + ((fx as i32 % 4) as f32) * 0.05);
                                 }
                                 col = scale_col(interior, 0.55);
-                                emi = interior;
+                                // v0.27.0: emissive texel scale up so
+                                // lit windows clear the bloom knee
+                                // with the 1.6 facade factor.
+                                emi = scale_col(interior, 1.12);
                                 rgh = 38;
                             }
                             _ => {
@@ -2097,8 +2128,11 @@ fn paint_maps_uncached() -> SurfaceMaps {
         [v, v, v, 255]
     });
     let mr = tex(w, h, |x, y| {
-        let r = 62.0 + fbm(x as f32 * 0.3, y as f32 * 0.3, 0x9ee1) * 36.0;
-        [0, r as u8, 40, 255]
+        // v0.27.0: roughness range 62..98 -> 40..68 (0.16..0.27)
+        // and metal flake 40 -> 90, so paint holds a tinted
+        // neon/streetlight reflection instead of going matte.
+        let r = 40.0 + fbm(x as f32 * 0.3, y as f32 * 0.3, 0x9ee1) * 28.0;
+        [0, r as u8, 90, 255]
     });
     SurfaceMaps {
         base: png("paint-flake.png", w, h, base),
@@ -2115,7 +2149,7 @@ fn glass_texture() -> (String, Vec<u8>) {
         let grad = y as f32 / h as f32;
         let streak = ((x + y * 2) % 64) as f32;
         let shine = if streak < 9.0 {
-            (1.0 - streak / 9.0) * 26.0
+            (1.0 - streak / 9.0) * 42.0
         } else {
             0.0
         };
@@ -2466,10 +2500,10 @@ const M_DARK: usize = 8;
 const M_PLATE: usize = 9;
 
 fn car_materials() -> Vec<GlbMaterial> {
-    let mut paint = mat("paint", [1.0, 1.0, 1.0, 1.0], 0.35, 1.0);
+    let mut paint = mat("paint", [1.0, 1.0, 1.0, 1.0], 0.5, 1.0);
     apply_maps(&mut paint, paint_maps());
     paint.normal_scale = 0.6;
-    let mut glass = mat("glass", [0.55, 0.65, 0.85, 0.62], 0.9, 0.08);
+    let mut glass = mat("glass", [0.55, 0.65, 0.85, 0.62], 0.9, 0.04);
     glass.png_texture = Some(glass_texture());
     glass.alpha_mode = crate::mesh::AlphaMode::Blend;
     let mut trim = mat("trim", [0.5, 0.5, 0.55, 1.0], 0.3, 0.42);
@@ -3061,15 +3095,16 @@ fn accord_materials() -> Vec<GlbMaterial> {
     let mut mats = car_materials();
     // Clearcoat-look paint: the paint slot already gets the
     // renderer's clearcoat lobe; raise the metallic factor and
-    // drop roughness so the flake MR map (rough ~0.24-0.38,
-    // metal ~0.16) lands at a glossy metallic-paint response
-    // instead of the flatter generic-car finish.
-    mats[M_PAINT].metallic = 0.55;
-    mats[M_PAINT].roughness = 0.82;
+    // drop roughness so the flake MR map (rough ~0.16-0.27,
+    // metal ~0.35, v0.27.0) lands at a glossy metallic-paint
+    // response with a tinted reflection (effective metallic
+    // ~0.26) instead of the flatter generic-car finish.
+    mats[M_PAINT].metallic = 0.75;
+    mats[M_PAINT].roughness = 0.68;
     // Deeper glass tint than the generic cars: the EX-L cabin
     // reads through it, but the glass itself stays dark.
     mats[M_GLASS].base_color = [0.28, 0.38, 0.54, 0.70];
-    mats[M_GLASS].roughness = 0.06;
+    mats[M_GLASS].roughness = 0.035;
     // Chrome trim (grille bar, window surround, handles) at a
     // lower metallic factor so it reads silver in the night
     // env instead of going black between reflections.
@@ -5175,7 +5210,7 @@ fn spoiler_glb(style: u8) -> Vec<u8> {
             b.box_taper(1, [sx, 0.09, -0.06], [0.03, 0.16, 0.30], [1.0, 0.6]);
         }
     }
-    let mut paint = mat("paint", [1.0, 1.0, 1.0, 1.0], 0.35, 1.0);
+    let mut paint = mat("paint", [1.0, 1.0, 1.0, 1.0], 0.5, 1.0);
     apply_maps(&mut paint, paint_maps());
     let mut trim = mat("trim", [0.5, 0.5, 0.55, 1.0], 0.3, 0.42);
     trim.png_texture = Some(carbon_texture());
@@ -5669,7 +5704,7 @@ fn building_glb(style: u8, tier: usize) -> Vec<u8> {
 
     let mut facade = mat("facade", [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
     apply_maps(&mut facade, maps);
-    facade.emissive = [1.15, 1.15, 1.15];
+    facade.emissive = [1.6, 1.6, 1.6];
     facade.emissive_png_texture = Some(lit_tex);
     facade.normal_scale = 1.15;
     let trim_col = [
@@ -5680,7 +5715,7 @@ fn building_glb(style: u8, tier: usize) -> Vec<u8> {
     ];
     let mut awning = mat("awning", [1.0, 1.0, 1.0, 1.0], 0.0, 0.85);
     awning.png_texture = Some(awning_texture(scale_col(st.neon, 0.62)));
-    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [1.9, 1.9, 1.9]);
+    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [3.2, 3.2, 3.2]);
     sign.emissive_png_texture = Some(sign_texture(st.sign_text, st.neon));
     sign.double_sided = true;
     let mut spill = emissive_mat(
@@ -5808,22 +5843,17 @@ fn streetlight_glb() -> Vec<u8> {
 }
 
 fn sign_glb(variant: u8) -> Vec<u8> {
-    let (text, color) = [
-        ("NOODLE BAR", [255, 92, 168]),
-        ("HOTEL SEVYN", [92, 225, 255]),
-        ("RAMEN 24H", [255, 196, 64]),
-        ("CLUB NOVA", [167, 139, 250]),
-    ][variant as usize % 4];
+    let (text, color) = SIGN_PALETTE[variant as usize % SIGN_VARIANTS as usize];
     let mut b = Builder::default();
     b.box_part(1, [0.0, 0.0, -0.10], [7.4, 2.25, 0.20]);
     b.box_part(1, [-2.6, -1.45, -0.10], [0.14, 0.7, 0.14]); // mounts
     b.box_part(1, [2.6, -1.45, -0.10], [0.14, 0.7, 0.14]);
     b.plane_z(0, [0.0, 0.0, 0.015], 7.15, 2.05);
-    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [1.9, 1.9, 1.9]);
+    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [3.2, 3.2, 3.2]);
     sign.emissive_png_texture = Some(sign_texture(text, color));
     sign.double_sided = true;
     let materials = vec![sign, mat("sign-back", [0.08, 0.09, 0.12, 1.0], 0.5, 0.6)];
-    b.finish(&format!("sign-{variant}"), materials)
+    b.finish(&format!("sign-{}", variant % SIGN_VARIANTS), materials)
 }
 
 fn billboard_glb() -> Vec<u8> {
@@ -5837,7 +5867,7 @@ fn billboard_glb() -> Vec<u8> {
     for i in 0..6 {
         b.box_part(2, [-5.0 + i as f32 * 2.0, 5.85, 0.55], [0.34, 0.16, 0.22]);
     }
-    let mut panel = emissive_mat("billboard", [0.05, 0.05, 0.08, 1.0], [1.55, 1.55, 1.55]);
+    let mut panel = emissive_mat("billboard", [0.05, 0.05, 0.08, 1.0], [2.6, 2.6, 2.6]);
     panel.emissive_png_texture = Some(sign_texture("SEVYN UNDERGROUND", [34, 211, 238]));
     panel.double_sided = true;
     let materials = vec![
@@ -5870,7 +5900,7 @@ fn arch_glb() -> Vec<u8> {
         b.box_part(0, [-6.0 + i as f32 * 2.0, 5.60, 0.0], [0.14, 0.28, 0.14]);
     }
     let materials = vec![
-        emissive_mat("neon", [0.05, 0.05, 0.05, 1.0], [1.0, 1.0, 1.0]),
+        emissive_mat("neon", [0.05, 0.05, 0.05, 1.0], [1.35, 1.35, 1.35]),
         mat("arch-post", [0.11, 0.12, 0.16, 1.0], 0.65, 0.42),
     ];
     b.finish("arch", materials)
@@ -5950,7 +5980,7 @@ fn shard_glb() -> Vec<u8> {
     let materials = vec![emissive_mat(
         "neon",
         [0.05, 0.05, 0.05, 1.0],
-        [1.0, 1.0, 1.0],
+        [1.35, 1.35, 1.35],
     )];
     b.finish("shard", materials)
 }
@@ -5967,7 +5997,7 @@ fn wall_glb() -> Vec<u8> {
     apply_maps(&mut concrete, concrete_maps("sidewalk", 0x51de));
     let materials = vec![
         concrete,
-        emissive_mat("neon", [0.05, 0.05, 0.05, 1.0], [1.0, 1.0, 1.0]),
+        emissive_mat("neon", [0.05, 0.05, 0.05, 1.0], [1.35, 1.35, 1.35]),
         mat("wall-rib", [0.14, 0.15, 0.19, 1.0], 0.4, 0.7),
     ];
     b.finish("wall", materials)
@@ -6069,12 +6099,12 @@ fn storefront_glb() -> Vec<u8> {
     let mut interior = emissive_mat(
         "storefront-interior",
         [0.2, 0.16, 0.1, 1.0],
-        [1.05, 1.05, 1.05],
+        [1.35, 1.35, 1.35],
     );
     interior.emissive_png_texture = Some(storefront_texture());
     let mut awning = mat("awning", [1.0, 1.0, 1.0, 1.0], 0.0, 0.85);
     awning.png_texture = Some(awning_texture([158, 52, 74]));
-    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [1.8, 1.8, 1.8]);
+    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [3.0, 3.0, 3.0]);
     sign.emissive_png_texture = Some(sign_texture("OPEN LATE", [255, 196, 64]));
     let mut spill = emissive_mat("spill", [1.0, 0.82, 0.58, 1.0], [0.85, 0.62, 0.36]);
     spill.png_texture = Some(spill_texture());
@@ -6184,10 +6214,10 @@ fn bus_stop_glb() -> Vec<u8> {
     b.box_part(1, [0.0, 1.35, -0.58], [4.5, 2.2, 0.04]); // glass back
     b.box_part(2, [0.0, 0.55, -0.25], [4.2, 0.09, 0.45]); // bench seat
     b.plane_z(3, [1.85, 1.45, -0.50], 0.95, 1.5); // ad panel
-    let mut glass = mat("shelter-glass", [0.55, 0.68, 0.85, 0.38], 0.9, 0.08);
+    let mut glass = mat("shelter-glass", [0.55, 0.68, 0.85, 0.38], 0.9, 0.05);
     glass.alpha_mode = crate::mesh::AlphaMode::Blend;
     glass.double_sided = true;
-    let mut ad = emissive_mat("ad-panel", [0.06, 0.08, 0.12, 1.0], [1.5, 1.5, 1.5]);
+    let mut ad = emissive_mat("ad-panel", [0.06, 0.08, 0.12, 1.0], [2.4, 2.4, 2.4]);
     ad.emissive_png_texture = Some(sign_texture("NIGHT LINE", [92, 225, 255]));
     let materials = vec![
         mat("shelter-frame", [0.14, 0.16, 0.20, 1.0], 0.75, 0.4),
@@ -6224,7 +6254,7 @@ fn glow_cone_glb() -> Vec<u8> {
             );
         }
     }
-    let mut glow = emissive_mat("neon", [1.0, 0.94, 0.82, 0.20], [1.35, 1.25, 1.05]);
+    let mut glow = emissive_mat("neon", [1.0, 0.94, 0.82, 0.20], [1.0, 0.93, 0.78]);
     glow.png_texture = Some(glow_gradient_texture());
     glow.emissive_png_texture = Some(glow_gradient_texture());
     glow.alpha_mode = crate::mesh::AlphaMode::Blend;
@@ -6340,6 +6370,12 @@ fn underground_models_uncached() -> Vec<(&'static str, Vec<u8>)> {
         ("sign-1.glb", sign_glb(1)),
         ("sign-2.glb", sign_glb(2)),
         ("sign-3.glb", sign_glb(3)),
+        ("sign-4.glb", sign_glb(4)),
+        ("sign-5.glb", sign_glb(5)),
+        ("sign-6.glb", sign_glb(6)),
+        ("sign-7.glb", sign_glb(7)),
+        ("sign-8.glb", sign_glb(8)),
+        ("sign-9.glb", sign_glb(9)),
         ("billboard.glb", billboard_glb()),
         ("arch.glb", arch_glb()),
         ("cone.glb", cone_glb()),
@@ -6368,9 +6404,15 @@ mod tests {
         let models = underground_models();
         assert_eq!(
             models.len(),
-            82,
-            "76 leap-B models + Accord x3 LODs + EX-L wheel x3"
+            88,
+            "82 models + 6 new sign variants (v0.27.0, sign-4..9)"
         );
+        // Sign variants: exactly SIGN_VARIANTS, all present.
+        let signs = models
+            .iter()
+            .filter(|(n, _)| n.starts_with("sign-"))
+            .count();
+        assert_eq!(signs, SIGN_VARIANTS as usize, "sign variant count");
         for (name, bytes) in models {
             let model = crate::gltf::load_model_embedded(name, &bytes)
                 .unwrap_or_else(|e| panic!("{name} loads: {e}"));
@@ -6488,7 +6530,7 @@ mod tests {
             .iter()
             .find(|m| m.material_name == "facade")
             .expect("facade mesh");
-        assert!(facade.emissive[0] >= 1.0, "emissive factor drives windows");
+        assert!(facade.emissive[0] >= 1.6, "emissive factor drives windows");
         if let Some(emissive) = facade.emissive_texture.as_ref() {
             let lit = emissive
                 .rgba
@@ -6500,6 +6542,27 @@ mod tests {
                 lit > total / 20 && lit < total / 2,
                 "lit fraction {lit}/{total}"
             );
+        }
+        // v0.27.0: signage emissive sits well above the 1.25
+        // bloom threshold so signs actually bloom.
+        for (name, min) in [
+            ("sign-0.glb", 3.2f32),
+            ("sign-9.glb", 3.2),
+            ("billboard.glb", 2.6),
+            ("storefront.glb", 3.0),
+        ] {
+            let bytes = underground_models()
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            let model = crate::gltf::load_model_embedded(name, &bytes).unwrap();
+            let peak = model
+                .meshes
+                .iter()
+                .map(|m| m.emissive[0])
+                .fold(0.0f32, f32::max);
+            assert!(peak >= min, "{name} sign emissive {peak} >= {min}");
         }
     }
 
