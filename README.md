@@ -201,7 +201,8 @@ original game, procedural everything, no borrowed IP/assets:
   shards, circuit/sprint/drift/drag checkpoint routes.
   Mirrored in ts/engine.ts (same seed/RNG order).
 - `src/underground_models.rs` — procedurally authored glTF:
-  four original cars (hatch/coupe/sedan/SUV, nose +Z), wheels,
+  four original cars (hatch/coupe/sedan/SUV, nose +Z) plus
+  the 2013 Accord EX-L hero sedan, wheels,
   spoilers, buildings
   with emissive lit-window textures, road/intersection/plaza
   tiles, streetlights, original neon signage, checkpoint arch,
@@ -1229,3 +1230,24 @@ ALU / geometry only, no new passes or textures:
 GF65 proof owed after pin bump: grade/sky, car detail,
 perf not regressed. Sandbox screenshots are SwiftShader /
 CPU-reference labeled, not GF65 evidence.
+
+## v0.26.0 — 2013 Accord EX-L hero car
+
+Kevon 2026-12-30: "Underground cars don't look real, design
+the main car as a 2013 Honda Accord EX-L." New model set
+(`car-accord.glb` + lod1/lod2, `wheel-4` EX-L alloy + LODs;
+82 models total), authored to the real sedan's dimensions:
+4.862 m long, 1.849 m wide (body), 1.466 m tall, 2.776 m
+wheelbase, P215/55R17 tires (0.668 m OD) on 17-inch
+split-spoke alloys with brake discs/calipers. 9th-gen cues:
+chrome grille bar + mesh, projector headlights with LED DRL
+strip, fog lamps, hood character lines, fastback-ish
+greenhouse with chrome window surround, body-colour mirrors
+with turn signals, chrome handles, character crease, wrap
+taillights with chrome trunk bar, dual exhaust, shark-fin
+antenna, sunroof, panel gaps, ivory leather interior with
+dual-screen centre stack behind tinted glass, clearcoat-look
+paint PBR. Generic roundel badge — no Honda logo/trademark.
+Tris: hero 11,208 / lod1 2,496 / lod2 1,098; wheel
+4,348 / 1,492 / 504. GF65 proof owed after pin bump (look,
+perf, wheel fitment at the real track).
