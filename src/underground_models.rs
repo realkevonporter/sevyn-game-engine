@@ -350,6 +350,103 @@ impl Builder {
         self.cylinder_x2(material, material, center, radius, width, segments, 1.0);
     }
 
+    /// Annulus (hollow ring) axis X: outer barrel, inner barrel
+    /// and annular side faces between `inner_radius` and
+    /// `outer_radius` — never a full disc cap. Wheels are built
+    /// from these (tire sidewall, rim barrel/lip, brake disc):
+    /// a capped cylinder's side face is an opaque disc in front
+    /// of the spokes, which is exactly how every wheel read as
+    /// a black disc (2026-12-30). Cap UVs stay radial (scaled
+    /// by r/outer) so sidewall/brake textures keep their place.
+    #[allow(clippy::too_many_arguments)]
+    fn annulus_x(
+        &mut self,
+        barrel_mat: usize,
+        cap_mat: usize,
+        center: [f32; 3],
+        outer_radius: f32,
+        inner_radius: f32,
+        width: f32,
+        segments: usize,
+        u_repeat: f32,
+    ) {
+        let (x0, x1) = (center[0] - width / 2.0, center[0] + width / 2.0);
+        let pt = |x: f32, r: f32, s: f32, c: f32| [x, center[1] + r * s, center[2] + r * c];
+        let cap_uv = |r: f32, s: f32, c: f32| {
+            let k = r / outer_radius * 0.5;
+            [0.5 + c * k, 0.5 - s * k]
+        };
+        for i in 0..segments {
+            let a0 = i as f32 / segments as f32 * std::f32::consts::TAU;
+            let a1 = (i + 1) as f32 / segments as f32 * std::f32::consts::TAU;
+            let (s0, c0) = (a0.sin(), a0.cos());
+            let (s1, c1) = (a1.sin(), a1.cos());
+            let n = norm3([0.0, (s0 + s1) / 2.0, (c0 + c1) / 2.0]);
+            let (u0, u1) = (
+                i as f32 / segments as f32 * u_repeat,
+                (i + 1) as f32 / segments as f32 * u_repeat,
+            );
+            // Outer barrel (tread / rim well outer surface).
+            self.quad_uv(
+                barrel_mat,
+                [
+                    pt(x0, outer_radius, s0, c0),
+                    pt(x1, outer_radius, s0, c0),
+                    pt(x1, outer_radius, s1, c1),
+                    pt(x0, outer_radius, s1, c1),
+                ],
+                n,
+                [[u0, 1.0], [u0, 0.0], [u1, 0.0], [u1, 1.0]],
+            );
+            // Inner barrel, normal pointing at the axis (the
+            // surface seen through the spoke pockets).
+            self.quad_uv(
+                cap_mat,
+                [
+                    pt(x1, inner_radius, s0, c0),
+                    pt(x0, inner_radius, s0, c0),
+                    pt(x0, inner_radius, s1, c1),
+                    pt(x1, inner_radius, s1, c1),
+                ],
+                [-n[0], -n[1], -n[2]],
+                [[u0, 1.0], [u0, 0.0], [u1, 0.0], [u1, 1.0]],
+            );
+            // Annular side faces: ring only, centre stays open.
+            self.quad_uv(
+                cap_mat,
+                [
+                    pt(x1, outer_radius, s0, c0),
+                    pt(x1, inner_radius, s0, c0),
+                    pt(x1, inner_radius, s1, c1),
+                    pt(x1, outer_radius, s1, c1),
+                ],
+                [1.0, 0.0, 0.0],
+                [
+                    cap_uv(outer_radius, s0, c0),
+                    cap_uv(inner_radius, s0, c0),
+                    cap_uv(inner_radius, s1, c1),
+                    cap_uv(outer_radius, s1, c1),
+                ],
+            );
+            self.quad_uv(
+                cap_mat,
+                [
+                    pt(x0, outer_radius, s0, c0),
+                    pt(x0, outer_radius, s1, c1),
+                    pt(x0, inner_radius, s1, c1),
+                    pt(x0, inner_radius, s0, c0),
+                ],
+                [-1.0, 0.0, 0.0],
+                [
+                    cap_uv(outer_radius, s0, c0),
+                    cap_uv(outer_radius, s1, c1),
+                    cap_uv(inner_radius, s1, c1),
+                    cap_uv(inner_radius, s0, c0),
+                ],
+            );
+        }
+    }
+
     /// Cylinder axis Y (poles, hydrant, bollards), optional taper.
     fn cylinder_y(
         &mut self,
@@ -4168,11 +4265,11 @@ fn accord_wheel_glb(lod: u8) -> Vec<u8> {
     } else {
         28
     };
-    b.cylinder_x2(0, 1, [0.0, 0.0, 0.0], tire_r, 0.215, tire_seg, 12.0);
-    b.cylinder_x2(6, 6, [0.0, 0.0, 0.0], rim_r, 0.185, rim_seg, 1.0); // barrel
+    b.annulus_x(0, 1, [0.0, 0.0, 0.0], tire_r, rim_r - 0.004, 0.215, tire_seg, 12.0);
+    b.annulus_x(6, 6, [0.0, 0.0, 0.0], rim_r, rim_r - 0.030, 0.185, rim_seg, 1.0); // barrel
     if !far {
         // 11.5-inch front brake disc + unpainted caliper.
-        b.cylinder_x2(6, 4, [0.0, 0.0, 0.0], 0.146, 0.032, rim_seg, 1.0);
+        b.annulus_x(6, 4, [0.0, 0.0, 0.0], 0.146, 0.058, 0.032, rim_seg, 1.0);
         b.box_rot(
             5,
             [0.0, 0.085, -0.105],
@@ -4195,11 +4292,11 @@ fn accord_wheel_glb(lod: u8) -> Vec<u8> {
             }
         }
         for gx in [-0.035f32, 0.035] {
-            b.cylinder_x2(6, 6, [gx, 0.0, 0.0], 0.332, 0.014, 64, 1.0);
+            b.annulus_x(6, 6, [gx, 0.0, 0.0], 0.332, 0.318, 0.014, 64, 1.0);
         }
         for sx in [-0.100f32, 0.100] {
-            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.308, 0.018, 48, 1.0);
-            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.248, 0.018, 48, 1.0);
+            b.annulus_x(1, 1, [sx, 0.0, 0.0], 0.308, 0.272, 0.018, 48, 1.0);
+            b.annulus_x(1, 1, [sx, 0.0, 0.0], 0.248, 0.220, 0.018, 48, 1.0);
         }
         // Disc ventilation vanes + valve stem.
         for i in 0..20 {
@@ -4215,7 +4312,7 @@ fn accord_wheel_glb(lod: u8) -> Vec<u8> {
     }
     if !hero && !far {
         for sx in [-0.100f32, 0.100] {
-            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.305, 0.018, 24, 1.0);
+            b.annulus_x(1, 1, [sx, 0.0, 0.0], 0.305, 0.268, 0.018, 24, 1.0);
         }
     }
     // Split-five-spoke face: 5 pairs of slim spokes with a
@@ -4246,11 +4343,12 @@ fn accord_wheel_glb(lod: u8) -> Vec<u8> {
     if !far {
         // Machined rim lip rings both faces.
         for sx in [-0.094f32, 0.094] {
-            b.cylinder_x2(
+            b.annulus_x(
                 3,
                 3,
                 [sx, 0.0, 0.0],
                 rim_r + 0.004,
+                rim_r - 0.026,
                 0.016,
                 if hero { rim_seg } else { 20 },
                 1.0,
@@ -4815,10 +4913,10 @@ fn wheel_glb(style: u8, lod: u8) -> Vec<u8> {
     } else {
         28
     };
-    b.cylinder_x2(0, 1, [0.0, 0.0, 0.0], 0.34, 0.27, tire_seg, 12.0);
-    b.cylinder_x2(6, 6, [0.0, 0.0, 0.0], 0.218, 0.23, rim_seg, 1.0); // rim barrel
+    b.annulus_x(0, 1, [0.0, 0.0, 0.0], 0.34, 0.214, 0.27, tire_seg, 12.0);
+    b.annulus_x(6, 6, [0.0, 0.0, 0.0], 0.218, 0.188, 0.23, rim_seg, 1.0); // rim barrel
     if !far {
-        b.cylinder_x2(6, 4, [0.0, 0.0, 0.0], 0.185, 0.035, rim_seg, 1.0); // brake disc
+        b.annulus_x(6, 4, [0.0, 0.0, 0.0], 0.185, 0.062, 0.035, rim_seg, 1.0); // brake disc
         b.box_rot(5, [0.0, 0.10, -0.13], [0.09, 0.17, 0.10], [0.65, 0.0, 0.0]); // caliper
     }
     if hero {
@@ -4837,8 +4935,8 @@ fn wheel_glb(style: u8, lod: u8) -> Vec<u8> {
             }
         }
         for sx in [-0.125f32, 0.125] {
-            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.315, 0.02, 48, 1.0);
-            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.255, 0.02, 48, 1.0);
+            b.annulus_x(1, 1, [sx, 0.0, 0.0], 0.315, 0.278, 0.02, 48, 1.0);
+            b.annulus_x(1, 1, [sx, 0.0, 0.0], 0.255, 0.224, 0.02, 48, 1.0);
         }
         for i in 0..24 {
             let a = i as f32 / 24.0 * std::f32::consts::TAU;
@@ -4863,14 +4961,14 @@ fn wheel_glb(style: u8, lod: u8) -> Vec<u8> {
         // Circumferential tread grooves (dark rings seated in
         // the tread band, between the block rows).
         for gx in [-0.045f32, 0.045] {
-            b.cylinder_x2(6, 6, [gx, 0.0, 0.0], 0.338, 0.016, 64, 1.0);
+            b.annulus_x(6, 6, [gx, 0.0, 0.0], 0.338, 0.324, 0.016, 64, 1.0);
         }
     }
     if !hero && !far {
         // Traffic: sidewall shoulder rings so the tyre reads
         // round-shouldered, not a plain cylinder, at distance.
         for sx in [-0.125f32, 0.125] {
-            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.312, 0.02, 24, 1.0);
+            b.annulus_x(1, 1, [sx, 0.0, 0.0], 0.312, 0.274, 0.02, 24, 1.0);
         }
     }
     match if far { 9 } else { style } {
@@ -4904,7 +5002,7 @@ fn wheel_glb(style: u8, lod: u8) -> Vec<u8> {
         3 => {
             // Twisted turbine: seven swept blades (yawed boxes
             // read as aero vanes) over a recessed ring.
-            b.cylinder_x2(6, 6, [0.0, 0.0, 0.0], 0.20, 0.20, rim_seg, 1.0);
+            b.annulus_x(6, 6, [0.0, 0.0, 0.0], 0.20, 0.170, 0.20, rim_seg, 1.0);
             for i in 0..7 {
                 let a = i as f32 / 7.0 * std::f32::consts::TAU;
                 b.box_rot(
@@ -4928,18 +5026,25 @@ fn wheel_glb(style: u8, lod: u8) -> Vec<u8> {
             }
         }
         _ => {
-            // Dish with five windows.
-            b.cylinder_x2(2, 2, [0.0, 0.0, 0.0], 0.205, 0.24, 28, 1.0);
+            // Dish with five real windows: outer dish ring +
+            // five broad spokes; the gaps between spokes are
+            // open to the brake (no fake dark window discs).
+            b.annulus_x(2, 2, [0.0, 0.0, 0.0], 0.205, 0.168, 0.24, 28, 1.0);
             for i in 0..5 {
                 let a = i as f32 / 5.0 * std::f32::consts::TAU;
-                b.cylinder_x(6, [0.0, a.sin() * 0.13, a.cos() * 0.13], 0.048, 0.26, 12);
+                b.box_rot(
+                    2,
+                    [0.0, a.sin() * 0.112, a.cos() * 0.112],
+                    [0.24, 0.20, 0.115],
+                    [-a, 0.0, 0.0],
+                );
             }
         }
     }
     if !far {
         // Polished rim lip rings both faces (hero + traffic).
         for sx in [-0.115f32, 0.115] {
-            b.cylinder_x2(3, 3, [sx, 0.0, 0.0], 0.222, 0.018, if hero { rim_seg } else { 20 }, 1.0);
+            b.annulus_x(3, 3, [sx, 0.0, 0.0], 0.222, 0.192, 0.018, if hero { rim_seg } else { 20 }, 1.0);
         }
         // Centre cap + emblem bar both faces, lug recesses.
         for sx in [-0.135f32, 0.135] {
@@ -6680,6 +6785,50 @@ mod tests {
             wheel.meshes.iter().any(|m| m.material_name == "brake"),
             "wheel-4 brake disc"
         );
+    }
+
+    #[test]
+    fn wheels_are_annuli_not_black_discs() {
+        // 2026-12-30 GF65/assessment: capped cylinders made
+        // every wheel an opaque black disc — the tire sidewall
+        // cap sat in front of the spokes, the rim-barrel cap in
+        // front of the brake. Tire/rim/brake are annuli now:
+        // no sidewall/barrel/brake vertex may sit near the axis
+        // (a disc cap fan has centre vertices), and spoke-face
+        // geometry must exist outboard at spoke radii.
+        let models = underground_models();
+        for style in 0..5 {
+            for suffix in ["", "-lod1", "-lod2"] {
+                let name = format!("wheel-{style}{suffix}.glb");
+                let bytes = &models.iter().find(|(n, _)| *n == name).unwrap().1;
+                let model = crate::gltf::load_model_embedded(&name, bytes).unwrap();
+                let radius = |v: &MeshVertex| (v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2]).sqrt();
+                for (mat_name, min_r) in [("sidewall", 0.20f32), ("barrel", 0.14), ("brake", 0.05)] {
+                    for mesh in model.meshes.iter().filter(|m| m.material_name == mat_name) {
+                        for v in &mesh.vertices {
+                            assert!(
+                                radius(v) >= min_r,
+                                "{name} {mat_name} vertex at r={:.3} — disc cap covering spokes",
+                                radius(v)
+                            );
+                        }
+                    }
+                }
+                // Spoke face: alloy/paint/chrome vertices at
+                // spoke radii on an outboard face.
+                let face_verts = model
+                    .meshes
+                    .iter()
+                    .filter(|m| ["alloy", "paint", "chrome"].contains(&m.material_name.as_str()))
+                    .flat_map(|m| m.vertices.iter())
+                    .filter(|v| {
+                        let r = radius(v);
+                        (0.09..=0.21).contains(&r) && v.pos[0].abs() > 0.085
+                    })
+                    .count();
+                assert!(face_verts > 20, "{name} spoke face verts {face_verts}");
+            }
+        }
     }
 
     #[test]
