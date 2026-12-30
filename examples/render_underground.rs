@@ -542,19 +542,43 @@ fn main() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 9) as f32 / 8388608.0
     };
-    for _ in 0..260 {
+    for i in 0..260 {
         let (x, y) = (next() * 960.0, next() * 540.0);
-        let len = 9.0 + next() * 16.0;
+        // Wave 6 depth layers, mirroring game.ts rainQuads.
+        let near = i % 4 == 0;
+        let len = if near {
+            18.0 + next() * 20.0
+        } else {
+            8.0 + next() * 9.0
+        };
         quads.push(Quad {
             x,
             y,
-            w: 1.1,
+            w: if near { 1.6 } else { 0.9 },
             h: len,
-            color: "#a8c8e888",
+            color: if near { "#bcd8f09e" } else { "#8fb2d452" },
             radius: 0.5,
             z: 900.0,
             material: sevyn_game_engine::render::Material::Particle,
             phase: 0.85,
+        });
+    }
+    // Wave 6 splash rings (mirrors game.ts splashQuads):
+    // expanding flat ellipses low in frame.
+    for _ in 0..90 {
+        let (sx, sy) = (next(), next());
+        let depth = 0.58 + sy * 0.40;
+        let w = (7.0 + sx * 13.0) * (0.6 + depth * 0.7);
+        quads.push(Quad {
+            x: sx * 960.0 - w / 2.0,
+            y: depth * 540.0,
+            w,
+            h: (w * 0.22).max(1.6),
+            color: "#c8dff266",
+            radius: (w * 0.22).max(1.6) / 2.0,
+            z: 895.0,
+            material: sevyn_game_engine::render::Material::Particle,
+            phase: 0.7,
         });
     }
     // Optional second arg: accumulate N frames so TAA

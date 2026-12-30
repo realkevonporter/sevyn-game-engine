@@ -766,10 +766,11 @@ dependencies = [
 
 [[package]]
 name = "sevyn-game-engine"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "image",
  "libc",
+ "naga",
  "pollster",
  "wgpu",
 ]

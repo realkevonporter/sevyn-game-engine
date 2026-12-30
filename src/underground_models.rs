@@ -945,7 +945,9 @@ fn road_maps_uncached() -> SurfaceMaps {
     let mut rough = vec![0u8; (w * h) as usize];
     let base = tex(w, h, |x, y| {
         let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-        let agg = fbm(x as f32 * 0.55, y as f32 * 0.55, 0x20ad);
+        // Wave 6: aggregate at paving scale, not per-pixel
+        // gravel (speckle amp cut below too).
+        let agg = fbm(x as f32 * 0.30, y as f32 * 0.30, 0x20ad);
         let speckle = hash2i(x as i32, y as i32, 0x59ec);
         let puddle = puddle_mask(fx * 5.0, fy * 22.0, 0x9dd1e);
         let oil = ((fbm(fx * 3.0 + 9.0, fy * 14.0, 0x0115) - 0.58) / 0.12).clamp(0.0, 1.0);
@@ -956,9 +958,9 @@ fn road_maps_uncached() -> SurfaceMaps {
         // (it crushed to black under the night grade; wet
         // darkening in-shader still takes it down where wet).
         let mut col = [
-            (52.0 + agg * 16.0 + speckle * 6.0) as u8,
-            (54.0 + agg * 16.0 + speckle * 6.0) as u8,
-            (62.0 + agg * 18.0 + speckle * 7.0) as u8,
+            (50.0 + agg * 11.0 + speckle * 2.5) as u8,
+            (52.0 + agg * 11.0 + speckle * 2.5) as u8,
+            (60.0 + agg * 12.0 + speckle * 3.0) as u8,
         ];
         col = blend(col, [24, 25, 31], oil * 0.7);
         col = blend(col, [20, 24, 34], puddle * 0.85);
@@ -983,7 +985,7 @@ fn road_maps_uncached() -> SurfaceMaps {
             col = blend(col, [14, 14, 17], 0.8);
         }
         let idx = (y * w + x) as usize;
-        height[idx] = agg * 0.35 + speckle * 0.12 - puddle * 0.5 - crack * 0.3;
+        height[idx] = agg * 0.20 + speckle * 0.04 - puddle * 0.5 - crack * 0.3;
         // Dry bake (slice D): asphalt 0.85 (217), worn paint
         // 0.65 (166), puddle mask 0.05 (13). The shader lerps
         // dry->wet (0.2..0.55) by scene wetness; standing
@@ -1000,7 +1002,7 @@ fn road_maps_uncached() -> SurfaceMaps {
     let mr = tex(w, h, |x, y| [0, rough[(y * w + x) as usize], 0, 255]);
     SurfaceMaps {
         base: png("road.png", w, h, base),
-        normal: normal_from_height("road-normal.png", w, h, &height, 1.6),
+        normal: normal_from_height("road-normal.png", w, h, &height, 0.9),
         mr: png("road-mr.png", w, h, mr),
     }
 }
@@ -1011,13 +1013,13 @@ fn intersection_maps() -> SurfaceMaps {
     let mut rough = vec![0u8; (w * h) as usize];
     let base = tex(w, h, |x, y| {
         let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-        let agg = fbm(x as f32 * 0.55, y as f32 * 0.55, 0x1a7e);
+        let agg = fbm(x as f32 * 0.30, y as f32 * 0.30, 0x1a7e);
         let speckle = hash2i(x as i32, y as i32, 0x59ec);
         let puddle = puddle_mask(fx * 4.0 + 3.0, fy * 4.0, 0x9dd1e);
         let mut col = [
-            (52.0 + agg * 16.0 + speckle * 6.0) as u8,
-            (54.0 + agg * 16.0 + speckle * 6.0) as u8,
-            (62.0 + agg * 18.0 + speckle * 7.0) as u8,
+            (50.0 + agg * 11.0 + speckle * 2.5) as u8,
+            (52.0 + agg * 11.0 + speckle * 2.5) as u8,
+            (60.0 + agg * 12.0 + speckle * 3.0) as u8,
         ];
         col = blend(col, [20, 24, 34], puddle * 0.85);
         // Worn crosswalks on all four approaches + stop lines.
@@ -1503,7 +1505,7 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                     col = [30, 32, 40];
                     if ly >= 13 {
                         col = scale_col(st.neon, 0.55);
-                        emi = scale_col(st.neon, 1.0);
+                        emi = scale_col(st.neon, 0.8);
                     }
                     ht = 0.7;
                     rgh = 120;
@@ -1608,11 +1610,11 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                         met = 120;
                     } else {
                         let streak = ((fx + fy * 0.6) % 90.0) < 7.0;
-                        col = scale_col(interior, 0.42);
+                        col = scale_col(interior, 0.32);
                         if streak {
                             col = blend(col, [190, 215, 235], 0.30);
                         }
-                        emi = scale_col(interior, 0.72 + lamp * 0.50);
+                        emi = scale_col(interior, 0.52 + lamp * 0.34);
                         ht = 0.15;
                         rgh = 22;
                     }
@@ -1732,9 +1734,15 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                     col = scale_col(col, 0.86);
                 }
                 let streak = vnoise(fx * 0.35, 3.0, seed ^ 0x5717);
-                if streak > 0.70 {
-                    col = scale_col(col, 1.0 - (streak - 0.70) * 0.9);
+                if streak > 0.66 {
+                    col = scale_col(col, 1.0 - (streak - 0.66) * 1.1);
                 }
+                // Wave 6: rain-washed band low on each floor
+                // (splash-back + runoff darkening toward the
+                // floor line) so walls are not one flat tone.
+                let in_floor2 = (fy - cornice_h as f32) % floor_h;
+                let wash = (in_floor2 / floor_h).clamp(0.0, 1.0);
+                col = scale_col(col, 1.0 - wash * wash * 0.13);
                 // Corner AO.
                 let edge = fx.min(w as f32 - fx);
                 if edge < 10.0 {
@@ -1759,6 +1767,25 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                 if fx >= wx0 - 2.0 && fx < wx1 + 2.0 && fy >= wy1 && fy < wy1 + 3.0 {
                     col = scale_col(st.trim, if fy < wy1 + 1.0 { 1.05 } else { 0.55 });
                     ht = 0.78;
+                }
+                // Wave 6: drip streak under each sill — dark
+                // runoff tongue fading down the wall, seeded
+                // per window so it is not a uniform stripe.
+                if fy >= wy1 + 3.0 && fy < wy1 + floor_h * 0.55 {
+                    let drip_seed =
+                        hash2i(col_i as i32 * 7, row_i as i32 * 13, seed ^ 0xd219);
+                    if drip_seed > 0.35 {
+                        let cxw = (wx0 + wx1) * 0.5
+                            + (drip_seed - 0.65) * (wx1 - wx0) * 0.5;
+                        let dxw = (fx - cxw).abs();
+                        let fade = 1.0 - (fy - wy1) / (floor_h * 0.55);
+                        if dxw < 3.5 {
+                            col = scale_col(
+                                col,
+                                1.0 - 0.34 * fade * (1.0 - dxw / 3.5),
+                            );
+                        }
+                    }
                 }
                 if fx >= wx0 && fx < wx1 && fy >= wy0 && fy < wy1 {
                     let ws = states[row_i * st.cols + col_i];
@@ -1822,12 +1849,12 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                                 // Interior: ceiling-bright top,
                                 // darker floor, lamp glow, furniture
                                 // / plant silhouettes at the sill.
-                                let mut interior = scale_col(temp, (1.05 - v * 0.45) * k.max(0.12));
+                                let mut interior = scale_col(temp, (1.0 - v * 0.58) * k.max(0.12));
                                 let lamp_x = 0.25 + hash2i(ws.seed as i32, 3, 0x1a99) * 0.5;
                                 let dx = (u - lamp_x) * (wx1 - wx0);
                                 let dy = (v - 0.30) * (wy1 - wy0);
                                 let glow = (1.0 - (dx * dx + dy * dy) / 260.0).clamp(0.0, 1.0);
-                                interior = blend(interior, [255, 244, 214], glow * 0.55);
+                                interior = blend(interior, [255, 244, 214], glow * 0.32);
                                 let sil = hash2i(ws.seed as i32, 7, 0x5117);
                                 if v > 0.78 && u > sil * 0.6 && u < sil * 0.6 + 0.34 {
                                     interior = scale_col(interior, 0.38);
@@ -1850,20 +1877,37 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
                                     interior =
                                         scale_col(interior, 0.85 + ((fx as i32 % 4) as f32) * 0.05);
                                 }
-                                col = scale_col(interior, 0.55);
-                                // v0.27.0: emissive texel scale up so
-                                // lit windows clear the bloom knee
-                                // with the 1.6 facade factor.
-                                emi = scale_col(interior, 1.12);
+                                // Wave 6 blow-out fix: v0.27 pushed
+                                // every lit window over the 1.25
+                                // bloom knee (texel ~1.0 x factor
+                                // 1.6), so windows rendered flat
+                                // white-yellow with no interior.
+                                // Now peak window HDR ~0.8: colour
+                                // and silhouettes survive ACES,
+                                // only signs/lamps bloom.
+                                col = scale_col(interior, 0.34);
+                                emi = scale_col(interior, 0.86);
                                 rgh = 38;
                             }
                             _ => {
                                 // Dark reflective glass: sky gradient
                                 // + diagonal neon streak + faint
                                 // curtain / interior shadow.
-                                let sky = blend([26, 38, 58], [58, 84, 116], 1.0 - v);
+                                // Wave 6: per-window glass tone —
+                                // identical dark panes read as a
+                                // printed grid; real glass varies
+                                // with interior depth/curtains.
+                                let gtone = 0.75
+                                    + hash2i(ws.seed as i32, 23, 0x91a5) * 0.55;
+                                let sky = scale_col(
+                                    blend([24, 36, 56], [62, 90, 124], 1.0 - v),
+                                    gtone,
+                                );
                                 col = sky;
-                                let streak = ((fx * 0.7 + fy) % 64.0) < 5.0;
+                                let streak = ((fx * 0.7 + fy
+                                    + hash2i(ws.seed as i32, 29, 0x77c1) * 40.0)
+                                    % 64.0)
+                                    < 5.0;
                                 if streak {
                                     col = blend(col, scale_col(st.neon, 0.8), 0.28);
                                 }
@@ -1966,7 +2010,7 @@ fn building_maps_uncached(style: u8, tier: usize) -> (SurfaceMaps, (String, Vec<
     (
         SurfaceMaps {
             base: png_step(&format!("{name}.png"), w, h, base, 8),
-            normal: normal_from_height(&format!("{name}-normal.png"), hw2, hh2, &height2, 2.6),
+            normal: normal_from_height(&format!("{name}-normal.png"), hw2, hh2, &height2, 3.1),
             mr: png(&format!("{name}-mr.png"), hw2, hh2, mr),
         },
         png_step(&format!("{name}-lit.png"), w, h, emissive, 8),
@@ -2009,7 +2053,10 @@ fn spill_texture() -> (String, Vec<u8>) {
     png("spill.png", w, h, rgba)
 }
 
-// Tiny 5x7 bitmap font for original neon signage (A-Z, 0-9, space).
+// Tiny 5x7 bitmap font for signage text (A-Z, 0-9, space,
+// and the punctuation real OSM names carry). Lowercase is
+// uppercased by the texture builder; styling is original
+// Sevyn neon/fascia/guide-panel work, never a copied logo.
 fn glyph(c: char) -> [u8; 7] {
     match c {
         'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
@@ -2048,6 +2095,20 @@ fn glyph(c: char) -> [u8; 7] {
         '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
         '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        // Punctuation in real OSM business/destination names
+        // (Dunkin', Barnes & Noble, M&M Bistro, I-84 East).
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '&' => [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08],
+        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0e, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
         _ => [0; 7],
     }
 }
@@ -2055,29 +2116,83 @@ fn glyph(c: char) -> [u8; 7] {
 /// Neon sign texture with a soft glow halo (dilated dim pass
 /// under a bright core) — bloom picks the core up at night.
 fn sign_texture(text: &str, color: [u8; 3]) -> (String, Vec<u8>) {
+    sign_texture_lines(&[text], color, [5, 5, 9])
+}
+
+/// Multi-line sign texture: business fascias (one line, name
+/// wrapped by the caller when long) and green highway guide
+/// panels (exit / route / destinations). Text is uppercased;
+/// characters outside the 5x7 font render as spaces, so an
+/// accented OSM name degrades honestly instead of panicking.
+fn sign_texture_lines(
+    lines: &[&str],
+    color: [u8; 3],
+    bg: [u8; 3],
+) -> (String, Vec<u8>) {
+    let (w, h, rgba) = sign_texture_rgba(lines, color, bg);
+    let slug: String = lines
+        .join("-")
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    png(&format!("sign-{}.png", slug.trim_matches('-')), w, h, rgba)
+}
+
+/// Raw RGBA behind sign_texture_lines (tests assert glyph
+/// texels without needing the textures feature's PNG decode).
+fn sign_texture_rgba(
+    lines: &[&str],
+    color: [u8; 3],
+    bg: [u8; 3],
+) -> (u32, u32, Vec<u8>) {
     let scale = 4u32;
     let char_w = 6 * scale;
-    let w = (text.len() as u32 * char_w + 32).max(128);
-    let h = 7 * scale + 32;
+    let line_h = 9 * scale;
+    let upper: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            l.chars()
+                .map(|c| {
+                    let u = c.to_ascii_uppercase();
+                    if u.is_ascii() { u } else { ' ' }
+                })
+                .collect()
+        })
+        .collect();
+    let cols = upper.iter().map(|l| l.len()).max().unwrap_or(0) as u32;
+    let w = (cols * char_w + 32).max(128);
+    let h = (upper.len().max(1) as u32) * line_h + 24;
     let lit = |x: i32, y: i32| -> bool {
         if x < 4 || y < 4 || x >= w as i32 - 4 || y >= h as i32 - 4 {
             return x >= 0 && y >= 0 && x < w as i32 && y < h as i32;
         }
         let lx = x - 16;
-        let ly = y - 16;
+        let ly = y - 12;
         if lx < 0 || ly < 0 {
             return false;
         }
-        let ci = (lx as u32 / char_w) as usize;
-        if ci >= text.len() {
+        let li = (ly as u32 / line_h) as usize;
+        if li >= upper.len() {
             return false;
         }
-        let gx = (lx as u32 % char_w) / scale;
-        let gy = ly as u32 / scale;
+        let line = &upper[li];
+        // Centre each line in the panel.
+        let line_w = line.len() as i32 * char_w as i32;
+        let gx0 = lx - ((w as i32 - 32 - line_w) / 2).max(0);
+        if gx0 < 0 {
+            return false;
+        }
+        let ci = (gx0 as u32 / char_w) as usize;
+        if ci >= line.len() {
+            return false;
+        }
+        let gx = (gx0 as u32 % char_w) / scale;
+        let gy = (ly as u32 % line_h) / scale;
         if gx >= 5 || gy >= 7 {
             return false;
         }
-        let row = glyph(text.chars().nth(ci).unwrap_or(' '))[gy as usize];
+        let row = glyph(line.chars().nth(ci).unwrap_or(' '))[gy as usize];
         row & (0x10 >> gx) != 0
     };
     let rgba = tex(w, h, |x, y| {
@@ -2091,22 +2206,17 @@ fn sign_texture(text: &str, color: [u8; 3]) -> (String, Vec<u8>) {
                     let fall = 1.0 - ((dx * dx + dy * dy) as f32).sqrt() / 4.5;
                     let k = (fall * 0.42).clamp(0.0, 0.42);
                     return [
-                        (color[0] as f32 * k) as u8 + 5,
-                        (color[1] as f32 * k) as u8 + 5,
-                        (color[2] as f32 * k) as u8 + 8,
+                        ((color[0] as f32 * k) as u8).saturating_add(bg[0]),
+                        ((color[1] as f32 * k) as u8).saturating_add(bg[1]),
+                        ((color[2] as f32 * k) as u8).saturating_add(bg[2]),
                         255,
                     ];
                 }
             }
         }
-        [5, 5, 9, 255]
+        [bg[0], bg[1], bg[2], 255]
     });
-    png(
-        &format!("sign-{}.png", text.to_lowercase().replace(' ', "-")),
-        w,
-        h,
-        rgba,
-    )
+    (w, h, rgba)
 }
 
 /// Car paint maps: near-white flake albedo (multiplies the
@@ -5704,9 +5814,9 @@ fn building_glb(style: u8, tier: usize) -> Vec<u8> {
 
     let mut facade = mat("facade", [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
     apply_maps(&mut facade, maps);
-    facade.emissive = [1.6, 1.6, 1.6];
+    facade.emissive = [1.12, 1.12, 1.12];
     facade.emissive_png_texture = Some(lit_tex);
-    facade.normal_scale = 1.15;
+    facade.normal_scale = 1.35;
     let trim_col = [
         st.trim[0] as f32 / 255.0,
         st.trim[1] as f32 / 255.0,
@@ -5854,6 +5964,83 @@ fn sign_glb(variant: u8) -> Vec<u8> {
     sign.double_sided = true;
     let materials = vec![sign, mat("sign-back", [0.08, 0.09, 0.12, 1.0], 0.5, 0.6)];
     b.finish(&format!("sign-{}", variant % SIGN_VARIANTS), materials)
+}
+
+/// Original sign colours for real-name business signs. The
+/// name comes from OSM (ODbL); the styling never does — no
+/// logos, brand colours or trade dress are copied.
+pub const BUSINESS_SIGN_COLORS: [[u8; 3]; 8] = [
+    [255, 92, 168],  // pink neon (food / bars)
+    [92, 225, 255],  // cyan neon (shops / hotels)
+    [255, 176, 64],  // amber neon
+    [52, 255, 170],  // green neon
+    [167, 139, 250], // violet neon
+    [255, 214, 110], // warm fascia (civic / worship / schools)
+    [210, 230, 255], // cool white (banks / offices)
+    [255, 110, 64],  // orange neon
+];
+
+/// Storefront/blade sign carrying a real business name (OSM
+/// `name` tag) in original Sevyn neon styling. Panel width
+/// follows the name so long names stay legible instead of
+/// squeezing into the generic sign-*.glb cabinet. Origin at
+/// panel centre, face toward +Z; rotate 90 degrees for a blade.
+pub fn business_sign_glb(name: &str, color: [u8; 3]) -> Vec<u8> {
+    let text = name.trim();
+    let width = (text.chars().count() as f32 * 0.46).clamp(3.6, 11.0);
+    let mut b = Builder::default();
+    b.box_part(1, [0.0, 0.0, -0.10], [width + 0.25, 1.35, 0.20]);
+    b.box_part(1, [-width / 2.0 + 0.4, -0.95, -0.10], [0.12, 0.6, 0.12]);
+    b.box_part(1, [width / 2.0 - 0.4, -0.95, -0.10], [0.12, 0.6, 0.12]);
+    b.plane_z(0, [0.0, 0.0, 0.015], width, 1.18);
+    let mut sign = emissive_mat("sign", [0.05, 0.05, 0.06, 1.0], [3.2, 3.2, 3.2]);
+    sign.emissive_png_texture = Some(sign_texture(text, color));
+    sign.double_sided = true;
+    let materials = vec![sign, mat("sign-back", [0.08, 0.09, 0.12, 1.0], 0.5, 0.6)];
+    b.finish("business-sign", materials)
+}
+
+/// Highway guide sign from OSM destination tags: green panel,
+/// white text, exit line first, then route ref, then up to
+/// three destinations. Origin at ground between the posts,
+/// face toward +Z (place facing oncoming traffic).
+pub fn highway_guide_sign_glb(
+    exit: Option<&str>,
+    route: Option<&str>,
+    destinations: &[&str],
+) -> Vec<u8> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(exit) = exit.filter(|e| !e.trim().is_empty()) {
+        lines.push(format!("EXIT {}", exit.trim()));
+    }
+    if let Some(route) = route.filter(|r| !r.trim().is_empty()) {
+        lines.push(route.trim().to_string());
+    }
+    for dest in destinations.iter().take(3) {
+        if !dest.trim().is_empty() {
+            lines.push(dest.trim().to_string());
+        }
+    }
+    if lines.is_empty() {
+        lines.push("EXIT".to_string());
+    }
+    let cols = lines.iter().map(|l| l.chars().count()).max().unwrap_or(4);
+    let width = (cols as f32 * 0.52).clamp(4.2, 10.5);
+    let panel_h = 0.85 + lines.len() as f32 * 0.72;
+    let panel_y = 3.4 + panel_h / 2.0;
+    let mut b = Builder::default();
+    for sx in [-width / 2.0 + 0.7, width / 2.0 - 0.7] {
+        b.cylinder_y(1, [sx, panel_y / 2.0, -0.18], 0.11, 0.09, panel_y, 10);
+    }
+    b.box_part(1, [0.0, panel_y, -0.14], [width + 0.2, panel_h + 0.2, 0.22]);
+    b.plane_z(0, [0.0, panel_y, 0.015], width, panel_h);
+    let line_refs: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
+    let mut panel = emissive_mat("guide-sign", [0.02, 0.16, 0.09, 1.0], [1.9, 1.9, 1.9]);
+    panel.emissive_png_texture =
+        Some(sign_texture_lines(&line_refs, [245, 248, 245], [8, 74, 44]));
+    panel.double_sided = true;
+    let materials = vec![panel, mat("guide-frame", [0.16, 0.18, 0.20, 1.0], 0.65, 0.5)];
+    b.finish("highway-guide-sign", materials)
 }
 
 fn billboard_glb() -> Vec<u8> {
@@ -6530,7 +6717,7 @@ mod tests {
             .iter()
             .find(|m| m.material_name == "facade")
             .expect("facade mesh");
-        assert!(facade.emissive[0] >= 1.6, "emissive factor drives windows");
+        assert!((1.0..1.25).contains(&facade.emissive[0]), "wave6: window factor under bloom knee {}", facade.emissive[0]);
         if let Some(emissive) = facade.emissive_texture.as_ref() {
             let lit = emissive
                 .rgba
@@ -6542,6 +6729,15 @@ mod tests {
                 lit > total / 20 && lit < total / 2,
                 "lit fraction {lit}/{total}"
             );
+            // Wave 6 blow-out regression: near-white emissive
+            // texels (all channels > 240) must be ~none; lit
+            // windows keep colour instead of clipping.
+            let blown = emissive
+                .rgba
+                .chunks_exact(4)
+                .filter(|p| p[0] > 240 && p[1] > 240 && p[2] > 240)
+                .count();
+            assert!(blown < total / 200, "blown window texels {blown}/{total}");
         }
         // v0.27.0: signage emissive sits well above the 1.25
         // bloom threshold so signs actually bloom.
@@ -6564,6 +6760,73 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(peak >= min, "{name} sign emissive {peak} >= {min}");
         }
+    }
+
+    #[test]
+    fn real_name_business_and_guide_signs_render_text() {
+        // OSM names with punctuation/lowercase must produce lit
+        // glyph texels, not a blank cabinet (Dunkin', Barnes &
+        // Noble are real downtown Hartford POIs).
+        for name in ["Dunkin'", "Barnes & Noble", "M&M Bistro", "Bin 228"] {
+            let bytes = business_sign_glb(name, BUSINESS_SIGN_COLORS[0]);
+            let model =
+                crate::gltf::load_model_embedded("business-sign.glb", &bytes).unwrap();
+            assert!(model.triangle_count() > 0, "{name} has triangles");
+            let (_w, _h, rgba) =
+                sign_texture_rgba(&[name], BUSINESS_SIGN_COLORS[0], [5, 5, 9]);
+            let lit = rgba
+                .chunks_exact(4)
+                .filter(|p| p[0] > 200 && p[1] > 60)
+                .count();
+            assert!(lit > 200, "{name} glyph texels lit: {lit}");
+            assert!(
+                model.bounds.max[0] - model.bounds.min[0] > 3.5,
+                "{name} panel sized to the name"
+            );
+        }
+        // Long names widen the panel instead of squeezing.
+        let short = business_sign_glb("Bin 228", BUSINESS_SIGN_COLORS[1]);
+        let long = business_sign_glb(
+            "Bear's Smokehouse BBQ",
+            BUSINESS_SIGN_COLORS[1],
+        );
+        let w = |b: &Vec<u8>| {
+            let m = crate::gltf::load_model_embedded("s.glb", b).unwrap();
+            m.bounds.max[0] - m.bounds.min[0]
+        };
+        assert!(w(&long) > w(&short) + 3.0, "long name, wider panel");
+        // Deterministic: same name + colour, identical bytes.
+        assert_eq!(long, business_sign_glb("Bear's Smokehouse BBQ", BUSINESS_SIGN_COLORS[1]));
+
+        // Highway guide sign from OSM destination tags.
+        let bytes = highway_guide_sign_glb(
+            Some("30"),
+            Some("I 84 East"),
+            &["East Hartford", "Boston"],
+        );
+        let model =
+            crate::gltf::load_model_embedded("highway-guide-sign.glb", &bytes).unwrap();
+        assert!(model.triangle_count() > 0);
+        assert!(model.bounds.max[1] > 5.0, "guide panel up on posts");
+        let (_w, _h, rgba) = sign_texture_rgba(
+            &["EXIT 30", "I 84 EAST", "EAST HARTFORD", "BOSTON"],
+            [245, 248, 245],
+            [8, 74, 44],
+        );
+        // Green panel background + near-white glyphs.
+        let green = rgba
+            .chunks_exact(4)
+            .filter(|p| p[1] > 50 && p[1] as i32 > p[0] as i32 + 30)
+            .count();
+        let white = rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] > 220 && p[1] > 220)
+            .count();
+        assert!(green > 1000, "green guide panel: {green}");
+        assert!(white > 200, "white guide text: {white}");
+        // No exit/route still renders destinations honestly.
+        let bare = highway_guide_sign_glb(None, None, &["Downtown Hartford"]);
+        crate::gltf::load_model_embedded("g.glb", &bare).unwrap();
     }
 
     #[test]
