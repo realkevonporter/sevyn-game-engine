@@ -706,6 +706,181 @@ pub fn apply_fog_for_quality(
     )
 }
 
+// ------------------------------------------------- night sky (leap C)
+//
+// CPU reference for the procedural night-sky quad material
+// (wgpu_backend mat 14 mirrors this math in WGSL). Design:
+// a three-stop gradient (zenith indigo -> mid blue -> horizon
+// slate) plus a warm city-glow band hugging the horizon that
+// is stronger toward the city centre azimuth, two star layers
+// with a magnitude distribution (many faint, few bright, warm/
+// cool temperature spread, atmospheric extinction near the
+// horizon), a faint diagonal Milky-Way dust band, a moon with
+// limb darkening + maria mottling + two-lobe halo, and slow
+// value-noise clouds lit warm from below by the city glow that
+// occlude stars/moon. Output is authored display colour in
+// [0,1] (the quad path inverse-ACES-compensates it, so values
+// must stay <= 1 and the moon deliberately does not bloom).
+//
+// Perf budget: sky-quad pixels only. ~14 hash evaluations +
+// 3 value-noise octaves per pixel, no textures, no extra
+// passes; on a full-screen 1080p sky that is the same order
+// as the old single-hash star field plus the cloud octaves
+// the existing grain() helper already pays for other mats.
+
+/// Tunables for the night sky. Defaults are the Underground
+/// night-city look; `city_glow` 0 = rural dark sky.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NightSkyParams {
+    /// City-glow horizon band strength 0..1.
+    pub city_glow: f32,
+    /// Screen x (0..1) of the brightest glow azimuth.
+    pub glow_center_x: f32,
+    /// Star layer brightness 0..1.
+    pub star_brightness: f32,
+    /// Cloud coverage 0..1 (0 = clear).
+    pub cloud_coverage: f32,
+    /// Moon centre in aspect-corrected screen space
+    /// (x scaled by aspect, y 0 top .. 1 bottom).
+    pub moon_pos: (f32, f32),
+    /// Moon disc radius in the same space.
+    pub moon_radius: f32,
+    /// Cloud drift / twinkle phase (seconds or frame phase;
+    /// 0 = still frame, deterministic for screenshots).
+    pub phase: f32,
+}
+
+impl Default for NightSkyParams {
+    fn default() -> Self {
+        Self {
+            city_glow: 0.85,
+            glow_center_x: 0.5,
+            star_brightness: 1.0,
+            cloud_coverage: 0.45,
+            moon_pos: (1.22, 0.14),
+            moon_radius: 0.045,
+            phase: 0.0,
+        }
+    }
+}
+
+fn sky_hash(x: f32, y: f32) -> f32 {
+    let s = (x * 127.1 + y * 311.7).sin() * 43758.5453;
+    s - s.floor()
+}
+
+fn sky_value_noise(x: f32, y: f32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (fx, fy) = (x - ix, y - iy);
+    let (ux, uy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let a = sky_hash(ix, iy);
+    let b = sky_hash(ix + 1.0, iy);
+    let c = sky_hash(ix, iy + 1.0);
+    let d = sky_hash(ix + 1.0, iy + 1.0);
+    lerp(lerp(a, b, ux), lerp(c, d, ux), uy)
+}
+
+/// One star layer: jittered point in each cell, magnitude
+/// from a power distribution so bright stars are rare.
+/// Returns (brightness, warmth 0 cool .. 1 warm).
+fn star_layer(uv: (f32, f32), cells: (f32, f32), density: f32, phase: f32) -> (f32, f32) {
+    let p = (uv.0 * cells.0, uv.1 * cells.1);
+    let cell = (p.0.floor(), p.1.floor());
+    let h = sky_hash(cell.0, cell.1);
+    if h < 1.0 - density {
+        return (0.0, 0.5);
+    }
+    let jx = sky_hash(cell.0 + 17.0, cell.1 + 3.0);
+    let jy = sky_hash(cell.0 + 5.0, cell.1 + 23.0);
+    let d = ((p.0 - cell.0 - jx).powi(2) + (p.1 - cell.1 - jy).powi(2)).sqrt();
+    // Magnitude: remap hash tail through a power curve.
+    let mag = ((h - (1.0 - density)) / density.max(1e-4)).powf(2.2);
+    let core = smoothstep(0.18, 0.0, d);
+    let twinkle = 0.85 + 0.15 * (phase * 2.0 + h * 40.0).sin();
+    (core * (0.25 + 0.75 * mag) * twinkle, jx)
+}
+
+/// Night-sky authored colour at screen `uv` (x 0..1 left to
+/// right, y 0 top .. 1 bottom), `aspect` = width/height.
+pub fn night_sky_colour(uv: (f32, f32), aspect: f32, params: &NightSkyParams) -> Vec3 {
+    let y = clamp01(uv.1);
+    // Three-stop gradient; horizon stop is slate, the warm
+    // city band is added separately so rural skies stay blue.
+    let zenith = Vec3::new(0.012, 0.020, 0.060);
+    let mid = Vec3::new(0.035, 0.055, 0.130);
+    let horizon = Vec3::new(0.085, 0.110, 0.220);
+    let mut rgb = if y < 0.45 {
+        zenith.lerp(mid, smoothstep(0.0, 0.45, y))
+    } else {
+        mid.lerp(horizon, smoothstep(0.45, 0.72, y))
+    };
+    // City glow: exponential band above the horizon line
+    // (y ~0.62 in the sky quad), azimuth-weighted toward the
+    // city centre, warm sodium/LED mix. This is the single
+    // biggest "night city" cue the old flat gradient lacked.
+    let glow_band = (-((y - 0.62).abs()) * 7.0).exp() * smoothstep(0.78, 0.62, y);
+    let azimuth = 1.0 - 0.45 * clamp01((uv.0 - params.glow_center_x).abs() * 2.0);
+    let glow = glow_band * azimuth * clamp01(params.city_glow);
+    rgb = rgb + Vec3::new(0.50, 0.30, 0.14) * (glow * 0.65);
+    // Faint cool counter-glow higher up (scattered city light).
+    rgb =
+        rgb + Vec3::new(0.05, 0.07, 0.11) * (glow_band * azimuth * clamp01(params.city_glow) * 0.5);
+
+    // Clouds first (coverage mask occludes stars/moon):
+    // two value-noise octaves, stretched horizontally,
+    // drifting slowly with phase.
+    let drift = params.phase * 0.004;
+    let cloud_n = sky_value_noise(uv.0 * 3.0 + drift, y * 7.0) * 0.65
+        + sky_value_noise(uv.0 * 7.0 + 13.0 + drift * 1.7, y * 15.0) * 0.35;
+    let coverage = clamp01(params.cloud_coverage);
+    let cloud = smoothstep(1.05 - coverage, 1.35 - coverage, cloud_n) * smoothstep(0.85, 0.55, y);
+    let clear = 1.0 - cloud;
+
+    // Milky-Way dust: faint diagonal band, noise-modulated,
+    // killed near the horizon glow.
+    let band_d = (uv.0 * 0.7 + y - 0.55).abs();
+    let dust = (-band_d * band_d * 14.0).exp()
+        * sky_value_noise(uv.0 * 9.0 + 31.0, y * 9.0)
+        * smoothstep(0.62, 0.25, y);
+    rgb = rgb + Vec3::new(0.10, 0.11, 0.14) * (dust * 0.35 * clear);
+
+    // Stars: two layers, extinction toward horizon + glow.
+    let extinction = smoothstep(0.68, 0.30, y) * (1.0 - glow * 0.8);
+    for (cells, density, gain) in [((420.0, 260.0), 0.012, 1.0), ((180.0, 110.0), 0.006, 1.6)] {
+        let (b, warmth) = star_layer(uv, cells, density, params.phase);
+        let tint = Vec3::new(0.75, 0.85, 1.0).lerp(Vec3::new(1.0, 0.88, 0.72), warmth);
+        rgb = rgb + tint * (b * gain * extinction * clear * clamp01(params.star_brightness));
+    }
+
+    // Moon: disc with limb darkening + maria mottling,
+    // tight corona + wide halo, occluded by cloud.
+    let mp = (uv.0 * aspect, y);
+    let moon_d = ((mp.0 - params.moon_pos.0).powi(2) + (mp.1 - params.moon_pos.1).powi(2)).sqrt();
+    let r = params.moon_radius.max(0.005);
+    let halo = (clamp01(1.0 - moon_d).powi(6) * 0.35 + clamp01(1.0 - moon_d * 0.55).powi(3) * 0.10)
+        * clear;
+    rgb = rgb + Vec3::new(0.80, 0.86, 1.0) * halo;
+    if moon_d < r {
+        let limb = (1.0 - (moon_d / r).powi(2)).max(0.0).sqrt();
+        let maria = sky_value_noise(mp.0 * 90.0, mp.1 * 90.0);
+        let disc = (0.72 + 0.28 * limb) * (0.88 + 0.12 * maria);
+        let moon_rgb = Vec3::new(0.93, 0.95, 1.0) * disc;
+        rgb = rgb.lerp(moon_rgb, clear);
+    }
+
+    // Cloud shading: dark blue-grey bodies, warm-lit bellies
+    // near the horizon glow, faint moonlit tops.
+    if cloud > 0.001 {
+        let belly = glow_band * azimuth * clamp01(params.city_glow);
+        let cloud_rgb = Vec3::new(0.016, 0.022, 0.045)
+            .lerp(Vec3::new(0.30, 0.19, 0.11), clamp01(belly * 1.4))
+            + Vec3::new(0.05, 0.06, 0.08) * (cloud_n - 0.5).max(0.0);
+        rgb = rgb.lerp(cloud_rgb, cloud * 0.85);
+    }
+
+    Vec3::new(clamp01(rgb.x), clamp01(rgb.y), clamp01(rgb.z))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,5 +1174,101 @@ mod tests {
         );
         assert!(low.distance(state.fog_colour) < 1e-6);
         assert_eq!(counters.fog_evals, 1);
+    }
+    #[test]
+    fn night_sky_gradient_glow_and_bounds() {
+        let p = NightSkyParams::default();
+        let zenith = night_sky_colour((0.5, 0.02), 16.0 / 9.0, &p);
+        let horizon = night_sky_colour((0.5, 0.62), 16.0 / 9.0, &p);
+        assert!(
+            horizon.x > zenith.x + 0.05,
+            "city glow warms horizon {horizon:?} vs {zenith:?}"
+        );
+        assert!(
+            horizon.x > horizon.z * 0.7,
+            "glow is warm, not blue: {horizon:?}"
+        );
+        // Rural sky: no warm band.
+        let rural = NightSkyParams {
+            city_glow: 0.0,
+            ..p
+        };
+        let rh = night_sky_colour((0.5, 0.62), 16.0 / 9.0, &rural);
+        assert!(rh.z > rh.x, "rural horizon stays blue {rh:?}");
+        // Glow stronger toward city centre azimuth.
+        let centre = night_sky_colour((0.5, 0.60), 16.0 / 9.0, &p);
+        let edge = night_sky_colour((0.02, 0.60), 16.0 / 9.0, &p);
+        assert!(centre.x > edge.x, "azimuth falloff {centre:?} {edge:?}");
+        // Everywhere in [0,1] (quad inverse-ACES contract).
+        for yi in 0..20 {
+            for xi in 0..20 {
+                let c = night_sky_colour((xi as f32 / 19.0, yi as f32 / 19.0), 1.78, &p);
+                assert!(
+                    c.x >= 0.0
+                        && c.x <= 1.0
+                        && c.y >= 0.0
+                        && c.y <= 1.0
+                        && c.z >= 0.0
+                        && c.z <= 1.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn night_sky_moon_stars_clouds() {
+        let clear = NightSkyParams {
+            cloud_coverage: 0.0,
+            ..Default::default()
+        };
+        // Moon centre (aspect space x=1.22 -> uv x=1.22/1.78).
+        let moon = night_sky_colour((1.22 / 1.78, 0.14), 1.78, &clear);
+        assert!(moon.x > 0.6, "moon disc bright {moon:?}");
+        let away = night_sky_colour((0.1, 0.14), 1.78, &clear);
+        assert!(away.x < 0.2, "away from moon dark {away:?}");
+        // Stars exist somewhere in the upper sky, are sparse,
+        // and are extinguished near the horizon glow. Counted
+        // as the delta vs star_brightness=0 so the city-glow
+        // band itself is not mistaken for stars.
+        let no_stars = NightSkyParams {
+            star_brightness: 0.0,
+            ..clear
+        };
+        let mut bright_top = 0;
+        let mut bright_horizon = 0;
+        for yi in 0..120 {
+            for xi in 0..480 {
+                let uv = (xi as f32 / 480.0, yi as f32 / 120.0 * 0.7);
+                let delta = night_sky_colour(uv, 1.78, &clear).x
+                    - night_sky_colour(uv, 1.78, &no_stars).x;
+                if uv.1 < 0.35 && delta > 0.06 {
+                    bright_top += 1;
+                }
+                if uv.1 > 0.55 && delta > 0.06 {
+                    bright_horizon += 1;
+                }
+            }
+        }
+        assert!(bright_top > 5, "stars visible: {bright_top}");
+        assert!(bright_top < 2000, "stars sparse, not noise: {bright_top}");
+        assert!(
+            bright_horizon < bright_top,
+            "extinction {bright_horizon} vs {bright_top}"
+        );
+        // Full cloud cover dims the moon and stars.
+        let overcast = NightSkyParams {
+            cloud_coverage: 1.0,
+            ..Default::default()
+        };
+        let moon_cloudy = night_sky_colour((1.22 / 1.78, 0.14), 1.78, &overcast);
+        assert!(
+            moon_cloudy.x < moon.x,
+            "cloud occludes moon {moon_cloudy:?} vs {moon:?}"
+        );
+        // Deterministic at phase 0 (screenshot-stable).
+        assert_eq!(
+            night_sky_colour((0.3, 0.3), 1.78, &clear),
+            night_sky_colour((0.3, 0.3), 1.78, &clear)
+        );
     }
 }

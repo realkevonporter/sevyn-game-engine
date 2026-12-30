@@ -1617,6 +1617,177 @@ impl PostFx {
     }
 }
 
+// ------------------------------------------------- grade (leap C)
+//
+// CPU reference for the composite grade (wgpu_backend
+// fs_composite mirrors this in WGSL). Replaces the flat
+// saturation*1.16 + linear contrast pivot, which clipped
+// neon hues and crushed shadow detail, with: restrained
+// halation-tinted bloom (soft-capped so headlight/neon
+// cores cannot blow out), ACES, luminance-weighted
+// saturation restore (strong in mids, gentle in highlights
+// where ACES already rolls off), a soft S-curve with toe
+// and shoulder instead of a hard pivot, subtle split tone
+// (cool shadows / warm highlights — the night-city grade),
+// aspect-correct vignette, and luminance-weighted grain
+// merged with the existing +-1 LSB IGN dither (strongest in
+// shadows where banding lives, zero in highlights).
+//
+// Perf budget: composite is one fullscreen pass already;
+// this adds ~20 ALU ops/pixel, no extra taps or passes.
+
+/// Composite grade tunables. Defaults = night-city grade;
+/// `strength` 0 reproduces plain ACES (daytime rigs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradeParams {
+    pub exposure: f32,
+    /// Overall grade strength 0..1 (saturation/S/split).
+    pub strength: f32,
+    /// Bloom additive strength (pre-tonemap).
+    pub bloom_strength: f32,
+    /// Halation warmth 0..1: warm tint on strong bloom.
+    pub halation: f32,
+    /// Vignette strength 0..1.
+    pub vignette: f32,
+    /// Grain amplitude in display units (0.0015, sub-LSB after encode).
+    pub grain: f32,
+}
+
+impl Default for GradeParams {
+    fn default() -> Self {
+        Self {
+            exposure: 1.0,
+            strength: 1.0,
+            bloom_strength: 0.62,
+            halation: 0.6,
+            vignette: 0.34,
+            grain: 0.0015,
+        }
+    }
+}
+
+fn grade_luma(c: [f32; 3]) -> f32 {
+    c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+}
+
+/// Narkowicz ACES fit, per channel (mirror of light::aces).
+pub fn aces_film(x: f32) -> f32 {
+    let x = x.max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+/// Soft-knee bright-pass weight (mirror of fs_bright):
+/// 0 below threshold-knee, full above threshold+knee.
+pub fn bloom_soft_knee(luma: f32, threshold: f32, knee: f32) -> f32 {
+    let soft = ((luma - threshold + knee) / (2.0 * knee.max(1e-4))).clamp(0.0, 1.0);
+    (luma - threshold).max(0.0) + soft * soft * knee
+}
+
+/// Restrained bloom contribution: halation-warm tint that
+/// grows with bloom energy, soft-capped per channel so a
+/// 10x HDR core adds glow, not a white hole. This is also
+/// the cheap headlight-volumetric feel: the spot cones are
+/// already volumetric (reflection_volumetric.rs); warm,
+/// capped halation around their cores sells the scatter
+/// without another raymarch.
+pub fn bloom_contribution(bloom: [f32; 3], params: &GradeParams) -> [f32; 3] {
+    let energy = grade_luma(bloom).max(0.0);
+    let warm = (energy / (energy + 0.6)) * params.halation.clamp(0.0, 1.0);
+    let tint = [1.0 + 0.10 * warm, 1.0 - 0.04 * warm, 1.0 - 0.16 * warm];
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let b = bloom[i].max(0.0) * params.bloom_strength.max(0.0) * tint[i];
+        out[i] = b / (1.0 + b * 0.18);
+    }
+    out
+}
+
+/// Soft S-curve with toe/shoulder: identity at 0, 0.5, 1,
+/// slope > 1 in mids, < 1 at both ends (no hard clipping
+/// of shadow detail or neon highlights like a linear pivot).
+pub fn soft_s_curve(x: f32, strength: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let s = x * x * (3.0 - 2.0 * x);
+    x + (s - x) * strength.clamp(0.0, 1.0)
+}
+
+/// Aspect-correct vignette factor (mirror of fs_composite):
+/// 1 at centre, ~`1 - 0.56*strength` at the corners
+/// (vd normalizes to 0.707 there, inside the smoothstep).
+pub fn vignette_factor(uv: (f32, f32), aspect: f32, strength: f32) -> f32 {
+    let px = (uv.0 - 0.5) * aspect;
+    let py = uv.1 - 0.5;
+    let vd = (px * px + py * py).sqrt() * (0.7071 / (0.5 * (aspect * aspect + 1.0).sqrt()));
+    let t = ((vd - 0.42) / (0.95 - 0.42)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    1.0 - strength.clamp(0.0, 1.0) * smooth
+}
+
+/// Grain amplitude weight by display luminance: full in
+/// shadows, fading through mids, zero in highlights (film
+/// grain + banding both live in the dark end).
+pub fn grain_weight(luma: f32) -> f32 {
+    let t = ((luma.clamp(0.0, 1.0) - 0.55) / 0.35).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Full composite grade on linear HDR scene + bloom.
+/// `ign` is the interleaved-gradient-noise value 0..1 for
+/// this pixel (dither+grain source). Returns display-
+/// referred colour before sRGB encode, clamped [0,1].
+pub fn grade_colour(
+    scene: [f32; 3],
+    bloom: [f32; 3],
+    uv: (f32, f32),
+    aspect: f32,
+    ign: f32,
+    params: &GradeParams,
+) -> [f32; 3] {
+    let add = bloom_contribution(bloom, params);
+    let mut mapped = [0.0; 3];
+    for i in 0..3 {
+        mapped[i] = aces_film((scene[i].max(0.0) + add[i]) * params.exposure.max(0.001));
+    }
+    let strength = params.strength.clamp(0.0, 1.0);
+    if strength > 0.001 {
+        let lum = grade_luma(mapped);
+        // Saturation restore: ACES desaturates most in mids;
+        // highlights keep their rolloff (neon stays neon,
+        // not clipped primary).
+        let sat = 1.0 + 0.20 * strength * (1.0 - ((lum - 0.45) / 0.55).clamp(0.0, 1.0));
+        for c in mapped.iter_mut() {
+            *c = (lum + (*c - lum) * sat).clamp(0.0, 1.0);
+        }
+        // Soft contrast + split tone (cool shadows, warm
+        // highlights), both scaled by strength.
+        let lum2 = grade_luma(mapped);
+        let shadow_w = (1.0 - lum2).powi(2) * strength;
+        let high_w = lum2.powi(2) * strength;
+        let split = [
+            -0.012 * shadow_w + 0.014 * high_w,
+            -0.004 * shadow_w + 0.006 * high_w,
+            0.018 * shadow_w - 0.012 * high_w,
+        ];
+        for i in 0..3 {
+            mapped[i] = (soft_s_curve(mapped[i], 0.35 * strength) + split[i]).clamp(0.0, 1.0);
+        }
+    }
+    let vig = vignette_factor(uv, aspect, params.vignette);
+    let lum = grade_luma(mapped);
+    // Grain/dither amplitude is display-space (post-encode
+    // in the shader); scale by the encode-derivative inverse
+    // approximation so it stays ~constant after sRGB encode
+    // instead of exploding in the shadows.
+    let grain = (ign.clamp(0.0, 1.0) - 0.5)
+        * (1.0 / 255.0 + params.grain.max(0.0) * grain_weight(lum))
+        * (lum * 2.2 + 0.02);
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        out[i] = (mapped[i] * vig + grain).clamp(0.0, 1.0);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1653,5 +1824,80 @@ mod tests {
         let mid = linear_view_z(0.99, 0.1, 400.0);
         assert!(mid < -5.0 && mid > -50.0, "mid depth z {mid}");
         assert_eq!(PostFxSettings::default().shutter_scale, 0.5);
+    }
+    #[test]
+    fn grade_aces_and_soft_s() {
+        assert_eq!(aces_film(0.0), 0.0);
+        assert!(aces_film(0.18) > 0.15 && aces_film(0.18) < 0.35);
+        assert!(aces_film(4.0) > 0.9 && aces_film(100.0) <= 1.0);
+        assert_eq!(soft_s_curve(0.0, 1.0), 0.0);
+        assert_eq!(soft_s_curve(0.5, 1.0), 0.5);
+        assert_eq!(soft_s_curve(1.0, 1.0), 1.0);
+        assert!(soft_s_curve(0.25, 1.0) < 0.25 && soft_s_curve(0.75, 1.0) > 0.75);
+        assert_eq!(soft_s_curve(0.25, 0.0), 0.25);
+        // Monotonic.
+        let mut prev = 0.0;
+        for i in 0..=20 {
+            let v = soft_s_curve(i as f32 / 20.0, 0.35);
+            assert!(v >= prev);
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn grade_bloom_halation_restraint() {
+        let p = GradeParams::default();
+        assert_eq!(bloom_contribution([0.0; 3], &p), [0.0; 3]);
+        // Huge HDR core is soft-capped, not linear blowout.
+        let huge = bloom_contribution([20.0, 20.0, 20.0], &p);
+        assert!(huge[0] < 6.0, "capped {huge:?}");
+        // Halation warms strong bloom (r > b), weak bloom neutral.
+        let strong = bloom_contribution([2.0, 2.0, 2.0], &p);
+        assert!(strong[0] > strong[2] + 0.05, "warm halation {strong:?}");
+        let no_hal = GradeParams { halation: 0.0, ..p };
+        let neutral = bloom_contribution([2.0, 2.0, 2.0], &no_hal);
+        assert!((neutral[0] - neutral[2]).abs() < 1e-6);
+        // Soft knee: nothing below threshold-knee, grows above.
+        assert!(bloom_soft_knee(0.5, 1.25, 0.25) < 0.01);
+        assert!(bloom_soft_knee(2.0, 1.25, 0.25) > 0.7);
+    }
+
+    #[test]
+    fn grade_vignette_grain_and_full_path() {
+        assert_eq!(vignette_factor((0.5, 0.5), 1.78, 0.34), 1.0);
+        let corner = vignette_factor((0.0, 0.0), 1.78, 0.34);
+        assert!((corner - 0.81).abs() < 0.02, "corner {corner}"); // vd=0.707 at corner, smoothstep partial
+        assert_eq!(grain_weight(0.0), 1.0);
+        assert_eq!(grain_weight(1.0), 0.0);
+        let p = GradeParams::default();
+        // Black stays near-black (grain only), neon stays neon.
+        let black = grade_colour([0.0; 3], [0.0; 3], (0.5, 0.5), 1.78, 0.5, &p);
+        assert!(black.iter().all(|c| *c < 0.02), "{black:?}");
+        let neon = grade_colour([0.1, 0.2, 3.0], [0.05, 0.1, 1.5], (0.5, 0.5), 1.78, 0.5, &p);
+        assert!(
+            neon[2] > 0.7 && neon[2] > neon[0] * 2.0,
+            "neon survives {neon:?}"
+        );
+        // Strength 0 = plain ACES at centre (plus dither 0 at ign .5).
+        let plain = GradeParams {
+            strength: 0.0,
+            vignette: 0.0,
+            grain: 0.0,
+            bloom_strength: 0.0,
+            ..p
+        };
+        let c = grade_colour([0.18, 0.18, 0.18], [0.0; 3], (0.5, 0.5), 1.78, 0.5, &plain);
+        assert!((c[0] - aces_film(0.18)).abs() < 0.01, "{c:?}");
+        // Split tone: shadows cooler, highlights warmer than plain.
+        let shadow = grade_colour([0.02, 0.02, 0.02], [0.0; 3], (0.5, 0.5), 1.78, 0.5, &p);
+        assert!(shadow[2] >= shadow[0], "cool shadows {shadow:?}");
+        let high = grade_colour([2.0, 2.0, 2.0], [0.0; 3], (0.5, 0.5), 1.78, 0.5, &p);
+        assert!(high[0] >= high[2], "warm highlights {high:?}");
+        // Bounds over a sweep.
+        for i in 0..50 {
+            let v = i as f32 * 0.2;
+            let c = grade_colour([v, v * 0.5, v * 2.0], [v, v, v], (0.1, 0.9), 1.78, 0.9, &p);
+            assert!(c.iter().all(|x| *x >= 0.0 && *x <= 1.0));
+        }
     }
 }

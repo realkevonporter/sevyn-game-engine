@@ -17,6 +17,20 @@
 //! hemisphere ambient. One shadow cascade fitted by the
 //! caller (SceneLights.shadow_center/radius).
 //!
+//! PBR core (leap A, 2026-12-29): height-correlated Smith
+//! visibility, energy-calibrated Burley diffuse (retro-
+//! reflection on rough surfaces), multiscatter energy
+//! compensation for rough metal/paint, split-sum DFG env
+//! weighting + roughness-capped fresnel + horizon occlusion,
+//! procedural world-space micro-detail (correlated albedo/
+//! roughness variation + derivative-bump normals, distance/
+//! footprint faded, paint/neon/glossy excluded), wet-surface
+//! diffuse darkening, smooth animated wet-streak ripples, and
+//! directional fog inscattering. CPU mirror + energy-
+//! conservation integration tests: pbr.rs. No new uniforms,
+//! textures or passes -- fragment ALU only, detail noise is
+//! two value-noise octaves (~16 integer hashes).
+//!
 //! HDR frame graph (v0.10.0, all-12 realism A+B+C integrated;
 //! SPEC.md in the work dir is the contract):
 //!   1. Shadow maps: directional (quality-sized, wide PCF) +
@@ -198,16 +212,81 @@ fn fs_main_color(in: VsOut) -> vec4<f32> {
     rgb += vec3<f32>(1.0, 0.92, 0.66) * pow(clamp(1.0 - sun_d, 0.0, 1.0), 3.0) * 0.55;
     light = 1.0;
   } else if (mat == 14) {
-    // Night sky: deep gradient, hash stars, moon glow.
-    let top = vec3<f32>(0.015, 0.025, 0.075);
-    let horizon = vec3<f32>(0.10, 0.13, 0.26);
-    rgb = mix(top, horizon, clamp(in.screen.y / 0.62, 0.0, 1.0));
-    let star_cell = floor(in.screen * vec2<f32>(420.0, 260.0));
-    let star = step(0.997, hash(star_cell));
-    rgb += vec3<f32>(0.9, 0.95, 1.0) * star * (1.0 - clamp(in.screen.y, 0.0, 1.0));
-    let moon_d = distance(in.screen * vec2<f32>(1.6, 1.0), vec2<f32>(1.22, 0.14));
-    rgb += vec3<f32>(0.85, 0.90, 1.0) * pow(clamp(1.0 - moon_d, 0.0, 1.0), 6.0) * 0.8;
-    rgb += vec3<f32>(0.95, 0.97, 1.0) * smoothstep(0.045, 0.038, moon_d);
+    // Night sky (leap C; CPU reference water_sky::night_sky_colour):
+    // three-stop gradient + warm city-glow horizon band with
+    // azimuth falloff, two magnitude-distributed star layers
+    // with horizon extinction, faint Milky-Way dust, moon with
+    // limb darkening/maria/two-lobe halo, and value-noise
+    // clouds lit warm from below occluding stars/moon.
+    // Authored colour stays <= 1 (inverse-ACES quad contract).
+    let uv = in.screen;
+    let aspect = viewport.size.x / max(viewport.size.y, 1.0);
+    let zenith = vec3<f32>(0.012, 0.020, 0.060);
+    let mid = vec3<f32>(0.035, 0.055, 0.130);
+    let horizon = vec3<f32>(0.085, 0.110, 0.220);
+    rgb = mix(zenith, mid, smoothstep(0.0, 0.45, uv.y));
+    rgb = mix(rgb, horizon, smoothstep(0.45, 0.72, uv.y));
+    let glow_band = exp(-abs(uv.y - 0.62) * 7.0)
+      * (1.0 - smoothstep(0.62, 0.78, uv.y));
+    let azimuth = 1.0 - 0.45 * clamp(abs(uv.x - 0.5) * 2.0, 0.0, 1.0);
+    let glow = glow_band * azimuth * 0.85;
+    rgb += vec3<f32>(0.50, 0.30, 0.14) * (glow * 0.65);
+    rgb += vec3<f32>(0.05, 0.07, 0.11) * (glow * 0.5);
+    // Clouds (coverage mask occludes stars/moon).
+    let drift = fract(in.phase * 0.004) * 4.0;
+    let cloud_n = grain(vec2<f32>(uv.x * 3.0 + drift, uv.y * 7.0)) * 0.65
+      + grain(vec2<f32>(uv.x * 7.0 + 13.0 + drift * 1.7, uv.y * 15.0)) * 0.35;
+    let cloud = smoothstep(0.60, 0.90, cloud_n)
+      * (1.0 - smoothstep(0.55, 0.85, uv.y));
+    let clear = 1.0 - cloud;
+    // Milky-Way dust band.
+    let band_d = abs(uv.x * 0.7 + uv.y - 0.55);
+    let dust = exp(-band_d * band_d * 14.0)
+      * grain(vec2<f32>(uv.x * 9.0 + 31.0, uv.y * 9.0))
+      * (1.0 - smoothstep(0.25, 0.62, uv.y));
+    rgb += vec3<f32>(0.10, 0.11, 0.14) * (dust * 0.35 * clear);
+    // Stars: two jittered layers, magnitude power curve,
+    // temperature spread, extinction near horizon/glow.
+    let extinction = (1.0 - smoothstep(0.30, 0.68, uv.y)) * (1.0 - glow * 0.8);
+    for (var layer = 0; layer < 2; layer++) {
+      let cells = select(vec2<f32>(180.0, 110.0), vec2<f32>(420.0, 260.0), layer == 0);
+      let density = select(0.006, 0.012, layer == 0);
+      let gain = select(1.6, 1.0, layer == 0);
+      let p = uv * cells;
+      let cell = floor(p);
+      let h = hash(cell);
+      if (h >= 1.0 - density) {
+        let j = vec2<f32>(hash(cell + vec2<f32>(17.0, 3.0)),
+                          hash(cell + vec2<f32>(5.0, 23.0)));
+        let d = length(p - cell - j);
+        let mag = pow((h - (1.0 - density)) / density, 2.2);
+        let core = 1.0 - smoothstep(0.0, 0.18, d);
+        let twinkle = 0.85 + 0.15 * sin(in.phase * 2.0 + h * 40.0);
+        let tint = mix(vec3<f32>(0.75, 0.85, 1.0),
+                       vec3<f32>(1.0, 0.88, 0.72), j.x);
+        rgb += tint * (core * (0.25 + 0.75 * mag) * twinkle
+          * gain * extinction * clear);
+      }
+    }
+    // Moon: two-lobe halo + limb-darkened maria disc.
+    let mp = vec2<f32>(uv.x * aspect, uv.y);
+    let moon_d = distance(mp, vec2<f32>(1.22, 0.14));
+    let halo = (pow(clamp(1.0 - moon_d, 0.0, 1.0), 6.0) * 0.35
+      + pow(clamp(1.0 - moon_d * 0.55, 0.0, 1.0), 3.0) * 0.10) * clear;
+    rgb += vec3<f32>(0.80, 0.86, 1.0) * halo;
+    if (moon_d < 0.045) {
+      let limb = sqrt(max(1.0 - pow(moon_d / 0.045, 2.0), 0.0));
+      let maria = grain(mp * 90.0);
+      let disc = (0.72 + 0.28 * limb) * (0.88 + 0.12 * maria);
+      rgb = mix(rgb, vec3<f32>(0.93, 0.95, 1.0) * disc, clear);
+    }
+    // Cloud shading: dark bodies, warm city-lit bellies.
+    if (cloud > 0.001) {
+      var cloud_rgb = mix(vec3<f32>(0.016, 0.022, 0.045),
+        vec3<f32>(0.30, 0.19, 0.11), clamp(glow * 1.4, 0.0, 1.0));
+      cloud_rgb += vec3<f32>(0.05, 0.06, 0.08) * max(cloud_n - 0.5, 0.0);
+      rgb = mix(rgb, cloud_rgb, cloud * 0.85);
+    }
     light = 1.0;
   } else if (mat == 1) {
     let n = grain(vec2<f32>(in.local.x * 0.32, in.local.y * 0.32 + in.phase * 7.0));
@@ -916,12 +995,72 @@ fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
   let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
   return a2 / max(3.14159265 * d * d, 1e-7);
 }
-fn geometry_schlick(n_dot_v: f32, roughness: f32) -> f32 {
-  let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-  return n_dot_v / (n_dot_v * (1.0 - k) + k);
+// Height-correlated Smith visibility (leap A, replaces
+// the separable Schlick-GGX product): masking and
+// shadowing correlate through the microfacet height, so
+// rough grazing specular keeps the energy the separable
+// term leaked. V already includes 1/(4*NdotL*NdotV), so
+// specular = D * V * F. Mirror: pbr::visibility_smith.
+fn visibility_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+  let a = roughness * roughness;
+  let a2 = a * a;
+  let ggx_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+  let ggx_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+  return 0.5 / max(ggx_v + ggx_l, 1e-5);
 }
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
   return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+// Lagarde roughness-aware fresnel for image-based terms
+// (leap A): grazing reflectance caps at (1 - roughness)
+// instead of 1, so rough asphalt/concrete no longer
+// mirrors at grazing angles. Mirror: pbr::fresnel_roughness.
+fn fresnel_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+  let f90 = max(vec3<f32>(1.0 - roughness), f0);
+  return f0 + (f90 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+// Energy-calibrated Burley diffuse (leap A, replaces
+// Lambert): rough surfaces retro-reflect at grazing --
+// asphalt toward headlights, tires, cloth -- instead of
+// the flat Lambert falloff that read as matte plastic.
+// FD90 coefficient 1.2, not Disney's 2.0: 2.0 integrates
+// to directional albedo ~1.38 at roughness 1 / grazing
+// view; 1.2 keeps every integrated configuration
+// <= ~1.09 (pbr.rs tests). Mirror: pbr::burley_diffuse.
+fn burley_diffuse(n_dot_v: f32, n_dot_l: f32, v_dot_h: f32,
+                  roughness: f32) -> f32 {
+  let fd90 = 0.5 + 1.2 * roughness * v_dot_h * v_dot_h;
+  let light = 1.0 + (fd90 - 1.0) * pow(1.0 - clamp(n_dot_l, 0.0, 1.0), 5.0);
+  let view = 1.0 + (fd90 - 1.0) * pow(1.0 - clamp(n_dot_v, 0.0, 1.0), 5.0);
+  return light * view;
+}
+// Multiscatter energy compensation (leap A): single-
+// scatter GGX integrates to ~0.31 for a white metal at
+// roughness 1 / normal view -- rough metal and paint
+// read dead black. This calibrated multiplier restores
+// part of the multiscattered energy, scaled by F0
+// (metals gain, dielectrics barely move) and faded at
+// grazing view where single scatter already returns
+// most energy. Deliberately conservative (compensated
+// directional albedo <= ~1.07 integrated, pbr.rs tests):
+// the analytic 1 + F0*(1/Ess - 1) form overshoots
+// rough metal by 20-50% with the Karis DFG fit.
+// Mirror: pbr::energy_compensation.
+fn energy_compensation(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+  let t = max((roughness - 0.35) / 0.65, 0.0);
+  let k = 0.9 * t * t * (0.35 + 0.65 * clamp(n_dot_v, 0.0, 1.0));
+  return vec3<f32>(1.0) + f0 * k;
+}
+// Karis/Lazarov analytic split-sum DFG (leap A): env
+// specular weight = F0 * scale + bias, replacing the
+// ad-hoc fresnel * (1-roughness)^2 weight that starved
+// rough-metal env reflection and over-brightened smooth
+// dielectrics at grazing. Mirror: pbr::env_brdf_approx.
+fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
+  let r = vec4<f32>(-1.0, -0.0275, -0.572, 0.022) * roughness
+    + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+  return vec2<f32>(-1.04 * a004 + r.z, 1.04 * a004 + r.w);
 }
 
 // One light's PBR contribution incl. the clearcoat lobe.
@@ -933,7 +1072,8 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 // materials, or sender turned it off).
 fn pbr_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
              albedo: vec3<f32>, metallic: f32, roughness: f32,
-             cc_amount: f32, cc_roughness: f32) -> vec3<f32> {
+             cc_amount: f32, cc_roughness: f32,
+             spec_comp: vec3<f32>) -> vec3<f32> {
   let h = normalize(l + v);
   let n_dot_l = max(dot(n, l), 0.0);
   if (n_dot_l <= 0.0) { return vec3<f32>(0.0); }
@@ -942,17 +1082,18 @@ fn pbr_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
   let v_dot_h = max(dot(v, h), 0.0);
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
   let d = distribution_ggx(n_dot_h, roughness);
-  let g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(n_dot_l, roughness);
+  let vis = visibility_smith(n_dot_v, n_dot_l, roughness);
   let f = fresnel_schlick(v_dot_h, f0);
-  let spec = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
+  let spec = spec_comp * d * vis * f;
   let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-  var base = (kd * albedo / 3.14159265 + spec) * radiance * n_dot_l;
+  let diffuse = kd * albedo / 3.14159265
+    * burley_diffuse(n_dot_v, n_dot_l, v_dot_h, roughness);
+  var base = (diffuse + spec) * radiance * n_dot_l;
   if (cc_amount > 0.001) {
     let cc_d = distribution_ggx(n_dot_h, cc_roughness);
-    let cc_g = geometry_schlick(n_dot_v, cc_roughness)
-      * geometry_schlick(n_dot_l, cc_roughness);
+    let cc_vis = visibility_smith(n_dot_v, n_dot_l, cc_roughness);
     let cc_f = fresnel_schlick(v_dot_h, vec3<f32>(0.04));
-    let cc_spec = (cc_d * cc_g * cc_f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
+    let cc_spec = cc_d * cc_vis * cc_f;
     base = base * (vec3<f32>(1.0) - cc_f * cc_amount)
       + cc_spec * cc_amount * radiance * n_dot_l;
   }
@@ -1119,6 +1260,49 @@ fn hash2(p: vec2<f32>) -> f32 {
   return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
 }
 
+// Procedural micro-detail (leap A): world-space value
+// noise so untextured / low-frequency surfaces (asphalt,
+// concrete, walls, tires) stop reading as flat CG
+// planes -- the single biggest "70s" tell after the
+// BRDF. Integer hash (no sin-hash banding, cheap on
+// integrated GPUs); two octaves in fs_mesh via
+// derivative bump mapping (Mikkelsen surface gradient:
+// one height evaluation, screen-space derivatives give
+// the perturbation, no extra taps). Faded by distance
+// and by screen footprint so it never sparkles at range
+// (specular AA then widens roughness by its variance).
+fn hash13(p: vec3<i32>) -> f32 {
+  var n = u32(p.x) * 374761393u + u32(p.y) * 668265263u
+    + u32(p.z) * 1274126177u;
+  n = (n ^ (n >> 13u)) * 1274126177u;
+  return f32(n ^ (n >> 16u)) * (1.0 / 4294967295.0);
+}
+fn value_noise3(p: vec3<f32>) -> f32 {
+  let cell = vec3<i32>(floor(p));
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let c000 = hash13(cell);
+  let c100 = hash13(cell + vec3<i32>(1, 0, 0));
+  let c010 = hash13(cell + vec3<i32>(0, 1, 0));
+  let c110 = hash13(cell + vec3<i32>(1, 1, 0));
+  let c001 = hash13(cell + vec3<i32>(0, 0, 1));
+  let c101 = hash13(cell + vec3<i32>(1, 0, 1));
+  let c011 = hash13(cell + vec3<i32>(0, 1, 1));
+  let c111 = hash13(cell + vec3<i32>(1, 1, 1));
+  return mix(mix(mix(c000, c100, u.x), mix(c010, c110, u.x), u.y),
+             mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y), u.z);
+}
+// Detail height: coarse octave ~17 cm features (aggregate,
+// panel wear) + fine octave ~4 cm (grain). Returns
+// (height, coarse) -- coarse also drives roughness and
+// albedo variation so the three stay correlated (worn
+// patches are rougher and lighter, crevices darker).
+fn detail_height(world: vec3<f32>) -> vec2<f32> {
+  let coarse = value_noise3(world * 6.0);
+  let fine = value_noise3(world * 24.0 + vec3<f32>(17.3, 9.1, 4.7));
+  return vec2<f32>(coarse * 0.65 + fine * 0.35, coarse);
+}
+
 // Procedural night environment: dark zenith, neon-lit horizon
 // band with azimuth striping (signs/windows across the street).
 // Reflected by paint, glass and wet asphalt — the cheap env
@@ -1148,12 +1332,20 @@ fn wet_streak(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
   let up = smoothstep(0.55, 0.92, n.y);
   if (up <= 0.0) { return vec3<f32>(0.0); }
   let puddle = smoothstep(0.55, 0.10, roughness);
-  // Rain-rippled micro-normal jitter breaks the streak up.
-  let jitter = hash2(floor(world.xz * 14.0) + floor(lights.atmo.z * 7.0));
-  let nn = normalize(n + vec3<f32>((jitter - 0.5) * 0.045, 0.0,
-                                   (hash2(floor(world.zx * 11.0)) - 0.5) * 0.045));
+  // Rain-rippled micro-normal jitter breaks the streak
+  // up. Smooth value noise (leap A) replaces the old
+  // per-cell floor-hash, whose blocky squares sparkled
+  // as the camera moved; the ripple field drifts with
+  // time so puddles shimmer instead of sitting static.
+  let ripple = vec2<f32>(
+    value_noise3(vec3<f32>(world.xz * 9.0, lights.atmo.z * 0.9)),
+    value_noise3(vec3<f32>(world.zx * 9.0 + 31.7, lights.atmo.z * 0.9 + 7.3)));
+  let nn = normalize(n + vec3<f32>((ripple.x - 0.5) * 0.09, 0.0,
+                                   (ripple.y - 0.5) * 0.09));
   let r = reflect(-l, nn);
-  let spec = pow(max(dot(r, v), 0.0), 64.0);
+  // Anisotropic-feeling streak: puddle areas keep the
+  // tight core, merely-damp asphalt spreads wider.
+  let spec = pow(max(dot(r, v), 0.0), mix(24.0, 96.0, puddle));
   let sheen = pow(max(dot(r, v), 0.0), 7.0) * 0.16;
   return radiance * (spec * 1.9 + sheen) * wet * up * (0.25 + 0.75 * puddle);
 }
@@ -1235,12 +1427,51 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   var dry_roughness = clamp(u.material.y * mr.g, 0.04, 1.0);
   let metallic = clamp(u.material.x * mr.b, 0.0, 1.0);
 
-  // Normal mapping with derivative TBN (no tangent attribute).
-  var n = normalize(in.normal);
+  // Geometric normal (pre normal-map/detail): wetness,
+  // horizon occlusion and clearcoat ride this, not the
+  // perturbed shading normal.
+  var geo_n = normalize(in.normal);
   // Double-sided materials (v0.24.0): back faces shade with
   // the flipped normal — without this, sign/glass/foliage
   // backs lit as if facing away (black or wrong-side sun).
-  if (!front_facing) { n = -n; }
+  if (!front_facing) { geo_n = -geo_n; }
+
+  // Procedural micro-detail (leap A): correlated albedo /
+  // roughness variation + derivative-bump normal detail
+  // (applied after the normal map below). Paint and neon
+  // slots stay smooth; glossy surfaces (glass, polished
+  // metal) get almost none via the roughness gate.
+  // Height + derivatives are evaluated unconditionally
+  // (derivatives in non-uniform control flow are
+  // undefined on some GL drivers); the strength fades
+  // the effect out by distance and screen footprint.
+  let detail = detail_height(in.world);
+  let detail_dh = vec2<f32>(dpdx(detail.x), dpdy(detail.x));
+  let footprint = max(length(dpdx(in.world)), length(dpdy(in.world)));
+  var detail_strength = smoothstep(0.08, 0.45, dry_roughness)
+    * (1.0 - smoothstep(0.03, 0.12, footprint))
+    * (1.0 - smoothstep(30.0, 70.0, out.linear_depth));
+  if (is_paint || u.paint.w > 1.5) { detail_strength = 0.0; }
+  albedo *= mix(1.0, 0.84 + 0.32 * detail.y,
+                detail_strength * 0.7 * (1.0 - metallic));
+  dry_roughness = clamp(
+    dry_roughness * mix(1.0, 0.80 + 0.45 * detail.y, detail_strength),
+    0.04, 1.0);
+
+  // Wet darkening (leap A): water fills surface pores and
+  // kills diffuse scatter, so wet asphalt/concrete goes
+  // markedly darker while its specular streaks pop --
+  // previously wetness only lowered roughness, leaving a
+  // bright grey road with highlights on top. Dielectrics
+  // only; paint already reads wet via clearcoat.
+  let wet_amount = lights.atmo.x
+    * mix(0.35, 1.0, smoothstep(0.2, 0.85, geo_n.y));
+  if (!is_paint) {
+    albedo *= mix(1.0, 0.60, wet_amount * (1.0 - metallic));
+  }
+
+  // Normal mapping with derivative TBN (no tangent attribute).
+  var n = geo_n;
   let n_tex = textureSampleBias(normal_tex, samp, in.uv, u.flags.z).xyz * 2.0 - 1.0;
   if (abs(n_tex.z) < 0.999 || length(n_tex.xy) > 0.001) {
     let dp1 = dpdx(in.world);
@@ -1255,6 +1486,25 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
         + bitangent * (n_tex.y * u.material.z)
         + n * n_tex.z;
       n = normalize(mapped);
+    }
+  }
+  // Derivative bump mapping (leap A, Mikkelsen surface
+  // gradient): perturb the shading normal by the detail
+  // height gradient. Slope is clamped so silhouettes
+  // (where the world-space footprint degenerates) cannot
+  // spike; specular AA below then widens roughness by
+  // the resulting normal variance, anti-sparkling it.
+  if (detail_strength > 0.001) {
+    let sigma_x = dpdx(in.world);
+    let sigma_y = dpdy(in.world);
+    let det = dot(sigma_x, cross(n, sigma_y));
+    if (abs(det) > 1e-9) {
+      let grad = detail_dh.x * cross(n, sigma_y)
+        + detail_dh.y * cross(sigma_x, n);
+      var slope = grad / abs(det) * sign(det);
+      let slope_len = length(slope);
+      if (slope_len > 1.5) { slope *= 1.5 / slope_len; }
+      n = normalize(n - slope * (0.25 * detail_strength));
     }
   }
   // Specular AA (v0.24.0): widen roughness by the screen-
@@ -1276,7 +1526,8 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   // Up-facing surfaces wet fully, walls partially.
   let puddle = smoothstep(0.55, 0.10, dry_roughness);
   let wet_target = mix(dry_roughness * 0.6, 0.05, puddle);
-  let wet_amount = lights.atmo.x * mix(0.35, 1.0, smoothstep(0.2, 0.85, n.y));
+  // wet_amount computed above from the geometric normal
+  // (leap A: stable under normal/detail perturbation).
   let roughness = clamp(mix(dry_roughness, wet_target, wet_amount), 0.04, 1.0);
 
   let v = normalize(lights.cam_pos.xyz - in.world);
@@ -1284,6 +1535,11 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   // scene amount/roughness uniforms control the lobe.
   let cc_amount = select(0.0, lights.fog2.z, is_paint);
   let cc_roughness = clamp(lights.fog2.w, 0.01, 1.0);
+  // Multiscatter compensation depends only on F0 /
+  // roughness / NdotV: compute once, share across lights.
+  let f0_base = mix(vec3<f32>(0.04), albedo, metallic);
+  let spec_comp = energy_compensation(
+    f0_base, roughness, max(dot(n, v), 0.0));
   var color = vec3<f32>(0.0);
 
   // Directional sun/moon + shadow.
@@ -1292,7 +1548,8 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
     let shadow = shadow_factor(in.world, n, l, in.pos.xy);
     color += pbr_light(n, v, l,
       lights.dir_color.rgb * lights.dir_light.w * shadow,
-      albedo, metallic, roughness, cc_amount, cc_roughness);
+      albedo, metallic, roughness, cc_amount, cc_roughness,
+      spec_comp);
   }
   if (lights.cluster_params.x > 0.5) {
     // Clustered forward (increment 2): this pixel shades
@@ -1338,7 +1595,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
       let radiance = light.color_intensity.rgb * light.color_intensity.w
         * attenuation(distance, light.pos_range.w) * cone * shadow;
       color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
-                         cc_amount, cc_roughness);
+                         cc_amount, cc_roughness, spec_comp);
       color += wet_streak(n, v, l, radiance, roughness, in.world);
     }
   } else {
@@ -1353,7 +1610,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
     let radiance = light.color_intensity.rgb * light.color_intensity.w
       * attenuation(distance, light.pos_range.w);
     color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
-                       cc_amount, cc_roughness);
+                       cc_amount, cc_roughness, spec_comp);
     color += wet_streak(n, v, l, radiance, roughness, in.world);
   }
   // Spot lights (+ real shadow maps where assigned).
@@ -1378,27 +1635,30 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
     let radiance = light.color_intensity.rgb * light.color_intensity.w
       * attenuation(distance, light.pos_range.w) * cone * shadow;
     color += pbr_light(n, v, l, radiance, albedo, metallic, roughness,
-                       cc_amount, cc_roughness);
+                       cc_amount, cc_roughness, spec_comp);
     color += wet_streak(n, v, l, radiance, roughness, in.world);
   }
   }
   // Ambient: probe GI irradiance when enabled (increment
   // 2), hemisphere as the declared fallback/coverage fade.
-  let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
+  let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb,
+                 geo_n.y * 0.5 + 0.5);
   var irradiance = hemi * lights.ambient_sky.w;
   if (lights.cam_forward.w > 0.001) {
     irradiance = mix(irradiance,
                      sample_probes(in.world, irradiance),
                      clamp(lights.cam_forward.w, 0.0, 1.0));
   }
-  color += albedo * irradiance * (1.0 - metallic * 0.6);
-  // v0.24.0: the old ambient-specular term
-  // (irradiance * fresnel * (1-roughness)) is removed — it
-  // duplicated the env/planar specular lobes below with a
-  // diffuse irradiance source, double-counting ambient
-  // specular on every surface.
-  let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-  let fresnel = fresnel_schlick(max(dot(n, v), 0.0), f0);
+  // Ambient diffuse (leap A): metals have no diffuse lobe
+  // (the old (1 - metallic*0.6) left 40% diffuse on pure
+  // metal, washing it milky), and the diffuse share is
+  // attenuated by the roughness-aware fresnel so energy
+  // moves to the env specular lobe at grazing instead of
+  // being counted in both.
+  let n_dot_v = max(dot(n, v), 0.0);
+  let fresnel = fresnel_roughness(n_dot_v, f0_base, roughness);
+  color += albedo * irradiance * (1.0 - metallic)
+    * (vec3<f32>(1.0) - fresnel);
   // Emissive (HDR values preserved for bloom: neon slot and
   // emissive factors above 1 stay above 1 here).
   let emissive_texel = textureSampleBias(emissive_tex, samp, in.uv, u.flags.z).rgb;
@@ -1430,43 +1690,65 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
         if (puv.x > 0.001 && puv.x < 0.999 && puv.y > 0.001 && puv.y < 0.999) {
           let mip = clamp(roughness, 0.0, 1.0) * lights.planar_params.x * 0.75;
           planar_color = textureSampleLevel(planar_tex, planar_samp, puv, mip).rgb;
-          let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+          // Roughness-capped fresnel (leap A): damp asphalt
+          // no longer mirrors like a puddle at grazing.
+          let fres = fresnel_roughness(
+            n_dot_v, vec3<f32>(0.04), roughness).x;
           planar_weight = lights.misc.w * lights.atmo.x * up * puddle_m
             * mix(0.35, 1.0, fres);
         }
       }
     }
   }
-  // Environment reflection (paint/glass/wet ground): fresnel-
-  // weighted procedural night env, roughness-blurred by mixing
-  // toward the hemisphere average. Clearcoat adds its own
-  // env lobe at coat roughness.
+  // Environment reflection (paint/glass/wet ground):
+  // split-sum DFG-weighted procedural night env (leap A),
+  // roughness-blurred by mixing toward the hemisphere
+  // average, horizon-occluded against the geometric
+  // normal so reflections cannot leak through the ground
+  // plane on walls. Clearcoat adds its own env lobe at
+  // coat roughness.
   {
     let refl = reflect(-v, n);
     let env = env_color(refl);
     let blur_mix = clamp(roughness * 1.15, 0.0, 1.0);
     let env_blurred = mix(env, hemi * 0.7, blur_mix);
-    let wet_boost = 0.35 + 0.50 * lights.atmo.x * smoothstep(0.5, 0.92, n.y);
-    var env_strength = fresnel * (1.0 - roughness) * (1.0 - roughness)
+    let wet_boost = 0.35 + 0.50 * lights.atmo.x
+      * smoothstep(0.5, 0.92, geo_n.y);
+    let dfg = env_brdf_approx(roughness, n_dot_v);
+    var env_strength = (f0_base * dfg.x + vec3<f32>(dfg.y))
       * wet_boost * max(lights.ambient_sky.w, 0.35);
+    let horizon = clamp(1.0 + dot(refl, geo_n), 0.0, 1.0);
+    env_strength *= horizon * horizon;
     // The real planar reflection replaces most of the
     // procedural env term where it applies (no double-count).
     env_strength *= 1.0 - 0.8 * planar_weight;
     color += env_blurred * env_strength * 1.15;
     if (cc_amount > 0.001) {
-      let cc_fresnel = fresnel_schlick(max(dot(n, v), 0.0), vec3<f32>(0.04));
+      let cc_dfg = env_brdf_approx(cc_roughness, n_dot_v);
       let cc_blur = clamp(cc_roughness * 1.15, 0.0, 1.0);
       let cc_env = mix(env, hemi * 0.7, cc_blur);
-      color += cc_env * cc_fresnel * cc_amount
-        * (1.0 - cc_roughness) * (1.0 - cc_roughness)
+      color += cc_env * (0.04 * cc_dfg.x + cc_dfg.y) * cc_amount
+        * horizon * horizon
         * max(lights.ambient_sky.w, 0.35) * 1.15;
     }
   }
   color += planar_color * planar_weight * 0.92;
-  // Height fog, pre-tonemap (linear HDR in/out).
+  // Height fog, pre-tonemap (linear HDR in/out), with
+  // directional inscattering (leap A): fog brightens
+  // toward the directional light (sun/moon glow through
+  // haze) instead of mixing to one flat colour in every
+  // direction -- the flat mix is what made distance read
+  // as a grey card.
   let fog_f = height_fog_factor(in.world);
   if (fog_f > 0.0) {
-    color = mix(color, lights.fog.rgb, fog_f);
+    var fog_color = lights.fog.rgb;
+    if (lights.dir_light.w > 0.0) {
+      let sun_amount = pow(
+        max(dot(-v, normalize(lights.dir_light.xyz)), 0.0), 6.0);
+      fog_color += lights.dir_color.rgb * lights.dir_light.w
+        * sun_amount * 0.30;
+    }
+    color = mix(color, fog_color, fog_f);
   }
   out.color = vec4<f32>(color, alpha);
   out.normal_rough = vec4<f32>(n, roughness);
@@ -1609,7 +1891,15 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
   let scene = textureSample(src_tex, src_samp, in.uv).rgb;
   let bloom = textureSample(bloom_tex, src_samp, in.uv).rgb;
-  var mapped = aces((scene + bloom * params.amount) * params.extra.x);
+  // Leap C halation + restraint (CPU ref postfx::bloom_contribution):
+  // warm tint grows with bloom energy, soft cap per channel so
+  // headlight/neon cores glow instead of blowing to white.
+  let bloom_energy = dot(bloom, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let warm = (bloom_energy / (bloom_energy + 0.6)) * 0.6;
+  let bloom_tint = vec3<f32>(1.0 + 0.10 * warm, 1.0 - 0.04 * warm, 1.0 - 0.16 * warm);
+  let bloom_raw = bloom * params.amount * bloom_tint;
+  let bloom_add = bloom_raw / (vec3<f32>(1.0) + bloom_raw * 0.18);
+  var mapped = aces((scene + bloom_add) * params.extra.x);
   // v0.21.0 CAS-style sharpening for DRS upscale (params._pad
   // = amount, 0 at native res): unsharp against the 4 render-
   // texel neighbours, clamped to the neighbour min/max so
@@ -1618,10 +1908,10 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
   // (the other half: DRS floor 0.67 + cost sheds first).
   if (params._pad > 0.001) {
     let t = params.texel;
-    let n0 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, 0.0)).rgb + bloom * params.amount) * params.extra.x);
-    let n1 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(t.x, 0.0)).rgb + bloom * params.amount) * params.extra.x);
-    let n2 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, t.y)).rgb + bloom * params.amount) * params.extra.x);
-    let n3 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(0.0, t.y)).rgb + bloom * params.amount) * params.extra.x);
+    let n0 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(t.x, 0.0)).rgb + bloom_add) * params.extra.x);
+    let n1 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(t.x, 0.0)).rgb + bloom_add) * params.extra.x);
+    let n2 = aces((textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, t.y)).rgb + bloom_add) * params.extra.x);
+    let n3 = aces((textureSample(src_tex, src_samp, in.uv - vec2<f32>(0.0, t.y)).rgb + bloom_add) * params.extra.x);
     let avg = (n0 + n1 + n2 + n3) * 0.25;
     // Centre included in the clamp box (v0.24.0): without
     // it a legitimately bright/dark centre texel (neon
@@ -1631,13 +1921,27 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
     let hi = max(max(max(n0, n1), max(n2, n3)), mapped);
     mapped = clamp(mapped + (mapped - avg) * params._pad, lo, hi);
   }
-  // v0.20.0 night grade (extra.w, atmosphere rigs only):
-  // ACES desaturates; restore saturation + a gentle
-  // contrast S so night city reads neon, not washed blue.
+  // Night grade (extra.w, atmosphere rigs only; leap C,
+  // CPU ref postfx::grade_colour): luminance-weighted
+  // saturation restore (mids strong, highlights gentle so
+  // neon keeps its ACES rolloff), soft S-curve with toe/
+  // shoulder instead of the old linear pivot that clipped
+  // shadows/highlights, subtle split tone (cool shadows,
+  // warm highlights).
   if (params.extra.w > 0.5) {
     let lum = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
-    mapped = clamp(mix(vec3<f32>(lum), mapped, 1.16), vec3<f32>(0.0), vec3<f32>(1.0));
-    mapped = clamp((mapped - 0.5) * 1.07 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    let sat = 1.0 + 0.20 * (1.0 - clamp((lum - 0.45) / 0.55, 0.0, 1.0));
+    mapped = clamp(mix(vec3<f32>(lum), mapped, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    let lum2 = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let shadow_w = pow(1.0 - lum2, 2.0);
+    let high_w = lum2 * lum2;
+    let split = vec3<f32>(
+      -0.012 * shadow_w + 0.014 * high_w,
+      -0.004 * shadow_w + 0.006 * high_w,
+       0.018 * shadow_w - 0.012 * high_w);
+    let s_curve = mapped * mapped * (vec3<f32>(3.0) - 2.0 * mapped);
+    mapped = clamp(mapped + (s_curve - mapped) * 0.35 + split,
+                   vec3<f32>(0.0), vec3<f32>(1.0));
   }
   // Aspect-correct vignette (v0.24.0): circular in display
   // space, not elliptical in uv space (wide screens got
@@ -1654,7 +1958,12 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
   // scaled by the local encode derivative approximation.
   let ign = fract(52.9829189 * fract(dot(in.pos.xy,
     vec2<f32>(0.06711056, 0.00583715))));
-  let dither = (ign - 0.5) / 255.0;
+  // Leap C: luminance-weighted grain merged with the dither
+  // (full in shadows where banding lives, zero in highlights;
+  // sub-LSB after encode, subtle by design).
+  let grain_w = 1.0 - smoothstep(0.55, 0.90,
+    dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722)));
+  let dither = (ign - 0.5) * (1.0 / 255.0 + 0.0015 * grain_w);
   if (params.extra.z < 0.5) {
     mapped = linear_to_srgb(mapped) + vec3<f32>(dither);
   } else {

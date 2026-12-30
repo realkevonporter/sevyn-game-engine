@@ -52,6 +52,7 @@ pub mod net;
 pub mod net_prediction;
 pub mod perception;
 pub mod physics;
+pub mod pbr;
 pub mod png;
 #[cfg(feature = "wgpu")]
 pub mod postfx;

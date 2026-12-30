@@ -201,7 +201,8 @@ original game, procedural everything, no borrowed IP/assets:
   shards, circuit/sprint/drift/drag checkpoint routes.
   Mirrored in ts/engine.ts (same seed/RNG order).
 - `src/underground_models.rs` — procedurally authored glTF:
-  three original cars (nose +Z), wheels, spoilers, buildings
+  four original cars (hatch/coupe/sedan/SUV, nose +Z), wheels,
+  spoilers, buildings
   with emissive lit-window textures, road/intersection/plaza
   tiles, streetlights, original neon signage, checkpoint arch,
   barriers, ramps, shards, perimeter wall. `paint`/`neon`
@@ -361,12 +362,19 @@ What changed:
   `renderQualityForTier`. Frame-time EMA stats on the
   renderer (CPU submit + shadow/scene/post groups) and in
   daemon STATUS (`frameMsEma`, `planarAutoOff`, ...).
-- Content (slice D): hero cars under their original names
-  (`car-hatch/coupe/sedan.glb`, 11,292-11,520 tris; wheels
-  `wheel-0/1/2.glb` ~4.1k tris) with traffic/distance LOD
-  variants `car-*-lod1.glb` (~2.2k) / `car-*-lod2.glb`
-  (~1.4k) and `wheel-*-lod1/lod2.glb` — 70 underground
-  models total (CI count updated). Bayview surfaces rebaked
+- Content (slice D + leap B car models): hero cars under
+  their original names plus the new SUV (`car-hatch/coupe/
+  sedan/suv.glb`, 10,066-10,474 tris — curved 11-point body /
+  10-point glasshouse loft profiles, panoramic roof, light
+  signatures per style, ambient interior; strip geometry as
+  flank quads so hero GLBs shrank despite the detail; wheels
+  `wheel-0/1/2/3.glb` ~5.0-5.2k tris incl. twisted-turbine
+  style 3, tread grooves, polished lips, spoke face plates;
+  segmented swept GT wing `spoiler-0.glb` 468 tris) with
+  traffic/distance LOD variants `car-*-lod1.glb`
+  (2,830-2,978, panel gaps/DRL/interior hint) /
+  `car-*-lod2.glb` (1,384-1,494) and `wheel-*-lod1/lod2.glb`
+  — 76 underground models total (CI count updated). Bayview surfaces rebaked
   with dry roughness + puddle mask (asphalt dry 0.85 ->
   puddle 0.05) so the wetness lerp has real dry values to
   start from. The Hartford full-PBR generator (tileable
@@ -1184,3 +1192,40 @@ passes, same contracts):
   shadow 4096, spot shadows 8 @ 1024 in a 4096 atlas,
   cluster lights 128, SSR 1.0/96 steps, TAA history 0.96.
   Mirrored in protocol parsing and ts/engine.ts.
+
+## v0.25.0 — graphics leap
+
+Kevon GF65 verdict on v0.24: performance good, "the games
+looks like something from the 70s". Three tracks, fragment
+ALU / geometry only, no new passes or textures:
+
+- **PBR/lighting** (`src/pbr.rs` CPU mirror + WGSL):
+  height-correlated Smith visibility, energy-calibrated
+  Burley diffuse, multiscatter compensation (rough metal
+  no longer dead black), split-sum DFG env weighting,
+  Lagarde roughness-capped fresnel, horizon occlusion,
+  metal-free ambient diffuse, procedural micro-detail
+  (correlated albedo/roughness + derivative-bump normals,
+  distance/footprint faded, paint excluded), wet diffuse
+  darkening + smooth wet-streak ripples, directional fog
+  inscattering.
+- **Night sky + grade** (`water_sky.rs`/`postfx.rs` CPU
+  references + WGSL mirrors): three-stop gradient, warm
+  city-glow horizon with azimuth falloff, two star layers
+  with horizon extinction, Milky-Way band, limb-darkened
+  moon with maria/halo, value-noise clouds lit from below;
+  halation-warm soft-capped bloom, luminance-weighted
+  saturation restore, soft S-curve toe/shoulder, split
+  tone, luminance-weighted grain merged with dither.
+- **Car models** (`underground_models.rs`, assets
+  regenerated): 11-point curved loft profiles, distinct
+  coupe/hatch/sedan silhouettes + new SUV and turbine
+  wheel (76 models), DRL/light signatures per style,
+  panoramic roof/B-pillar/mirrors, interior neon/seat
+  detail, traffic-lod1 panel gaps/creases, segmented GT
+  wing. Hero tris ~10.1k (down from ~11.3k), traffic
+  lod1 within 3k budget.
+
+GF65 proof owed after pin bump: grade/sky, car detail,
+perf not regressed. Sandbox screenshots are SwiftShader /
+CPU-reference labeled, not GF65 evidence.
