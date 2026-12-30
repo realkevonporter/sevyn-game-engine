@@ -109,6 +109,7 @@ use crate::reflection_volumetric::{
     mirrored_camera, planar_view_proj, PlanarAutoOff, PlanarState, ReflectionVolumetric,
     VolumetricFrame,
 };
+use crate::raytrace::{RtCapability, RtPath, RtScene, RtSettings};
 use crate::render::Quad;
 
 const SHADER: &str = r#"
@@ -565,6 +566,13 @@ pub struct FrameStats {
     pub draws_submitted: u32,
     pub draws_culled: u32,
     pub submeshes_submitted: u32,
+    /// Wave 8 ray tracing: hardware path selected for this
+    /// device (never true on GF65/llvmpipe/GL or when
+    /// SEVYN_RAYTRACING is off) + the named raster-fallback
+    /// reason when it is not. Selection is not proof: RT is
+    /// unproven until it runs on RTX hardware.
+    pub rt_hardware_selected: bool,
+    pub rt_fallback_reason: Option<&'static str>,
 }
 
 impl FrameStats {
@@ -710,6 +718,12 @@ pub struct WgpuRenderer {
     /// dominant Hero cost (cloth re-sim) because it only
     /// saw render_ops time.
     frame_overhead_ms: Mutex<f32>,
+    /// Wave 8 ray tracing selection for this device, decided
+    /// once at construction (raytrace.rs). Raster fallback
+    /// allocates nothing RT and runs no RT pass.
+    rt_settings: RtSettings,
+    rt_capability: RtCapability,
+    rt_path: RtPath,
 }
 
 /// One growable uniform buffer packed per frame.
@@ -1298,9 +1312,13 @@ fn value_noise3(p: vec3<f32>) -> f32 {
 // albedo variation so the three stay correlated (worn
 // patches are rougher and lighter, crevices darker).
 fn detail_height(world: vec3<f32>) -> vec2<f32> {
-  let coarse = value_noise3(world * 6.0);
-  let fine = value_noise3(world * 24.0 + vec3<f32>(17.3, 9.1, 4.7));
-  return vec2<f32>(coarse * 0.65 + fine * 0.35, coarse);
+  // Wave 6: frequencies halved (6/24 -> 3/11 per metre). The
+  // old field read as gravel/sparkle on wet asphalt at chase
+  // distance; real aggregate is sub-centimetre and belongs in
+  // the texture, not a world-space bump at 4 cm wavelength.
+  let coarse = value_noise3(world * 3.0);
+  let fine = value_noise3(world * 11.0 + vec3<f32>(17.3, 9.1, 4.7));
+  return vec2<f32>(coarse * 0.72 + fine * 0.28, coarse);
 }
 
 // Procedural night environment: dark zenith, neon-lit horizon
@@ -1308,17 +1326,34 @@ fn detail_height(world: vec3<f32>) -> vec2<f32> {
 // Reflected by paint, glass and wet asphalt — the cheap env
 // probe that makes clearcoat read at night.
 fn env_color(dir: vec3<f32>) -> vec3<f32> {
+  // Wave 6 env probe: smooth azimuth blend (the old floor-hash
+  // stripes reflected as hard pink/cyan bands on every car and
+  // puddle regardless of where the signs actually were) plus a
+  // fine window-light speckle in the horizon band. Local colour
+  // comes from the probe-GI tint applied by the caller, which
+  // is baked from the scene's real lights.
   let horizon = 1.0 - smoothstep(0.0, 0.55, abs(dir.y));
   let az = atan2(dir.z, dir.x);
-  let stripe = hash2(vec2<f32>(floor((az + 3.14159) * 9.0), 3.0));
-  var neon = vec3<f32>(0.16, 0.25, 0.47);
-  if (stripe > 0.72) { neon = vec3<f32>(0.86, 0.22, 0.53); }
-  else if (stripe > 0.45) { neon = vec3<f32>(0.12, 0.66, 0.81); }
-  else if (stripe > 0.25) { neon = vec3<f32>(0.78, 0.50, 0.16); }
-  let zenith = vec3<f32>(0.025, 0.040, 0.095);
-  let ground = vec3<f32>(0.035, 0.035, 0.050);
+  let a1 = value_noise3(vec3<f32>(cos(az) * 2.2 + 7.0, sin(az) * 2.2, 3.0));
+  let a2 = value_noise3(vec3<f32>(cos(az) * 5.0, sin(az) * 5.0 + 11.0, 8.0));
+  var neon = mix(vec3<f32>(0.10, 0.20, 0.42), vec3<f32>(0.10, 0.52, 0.66),
+                 smoothstep(0.35, 0.75, a1));
+  neon = mix(neon, vec3<f32>(0.62, 0.20, 0.42),
+             smoothstep(0.62, 0.88, a2) * 0.75);
+  neon = mix(neon, vec3<f32>(0.66, 0.42, 0.16),
+             smoothstep(0.70, 0.92, a1 * a2 * 1.8) * 0.6);
+  // Lit-window speckle: small warm points in the band, the
+  // thing a real street reflection is mostly made of.
+  let win = hash2(vec2<f32>(floor((az + 3.14159) * 90.0),
+                            floor(dir.y * 60.0)));
+  let win_band = smoothstep(0.02, 0.10, dir.y)
+    * (1.0 - smoothstep(0.18, 0.42, dir.y));
+  neon += vec3<f32>(0.85, 0.62, 0.34)
+    * step(0.93, win) * win_band * 0.55;
+  let zenith = vec3<f32>(0.022, 0.036, 0.085);
+  let ground = vec3<f32>(0.030, 0.032, 0.045);
   var col = mix(ground, zenith, smoothstep(-0.25, 0.6, dir.y));
-  col += neon * horizon * 1.25;
+  col += neon * horizon * 0.85;
   return col;
 }
 
@@ -1347,7 +1382,7 @@ fn wet_streak(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
   // tight core, merely-damp asphalt spreads wider.
   let spec = pow(max(dot(r, v), 0.0), mix(16.0, 72.0, puddle));
   let sheen = pow(max(dot(r, v), 0.0), 5.0) * 0.28;
-  return radiance * (spec * 2.8 + sheen) * wet * up * (0.35 + 0.65 * puddle);
+  return radiance * (spec * 2.0 + sheen) * wet * up * (0.35 + 0.65 * puddle);
 }
 
 // Height fog: density falls exp(-falloff * height above
@@ -1452,7 +1487,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
     * (1.0 - smoothstep(0.03, 0.12, footprint))
     * (1.0 - smoothstep(30.0, 70.0, out.linear_depth));
   if (is_paint || u.paint.w > 1.5) { detail_strength = 0.0; }
-  albedo *= mix(1.0, 0.84 + 0.32 * detail.y,
+  albedo *= mix(1.0, 0.90 + 0.20 * detail.y,
                 detail_strength * 0.7 * (1.0 - metallic));
   dry_roughness = clamp(
     dry_roughness * mix(1.0, 0.80 + 0.45 * detail.y, detail_strength),
@@ -1504,7 +1539,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
       var slope = grad / abs(det) * sign(det);
       let slope_len = length(slope);
       if (slope_len > 1.5) { slope *= 1.5 / slope_len; }
-      n = normalize(n - slope * (0.25 * detail_strength));
+      n = normalize(n - slope * (0.13 * detail_strength));
     }
   }
   // Specular AA (v0.24.0): widen roughness by the screen-
@@ -1714,7 +1749,19 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   // coat roughness.
   {
     let refl = reflect(-v, n);
-    let env = env_color(refl);
+    var env = env_color(refl);
+    // Wave 6: tint the procedural env by the scene-baked probe
+    // irradiance at this point (normalized so brightness is
+    // preserved, hue follows the local signs/streetlights).
+    // Reflections beside a pink sign now lean pink; beside
+    // sodium lamps, warm — the cheap stand-in for a captured
+    // reflection probe until cubemap capture lands (G1 gap).
+    if (lights.cam_forward.w > 0.001) {
+      let probe = sample_probes(in.world, irradiance);
+      let lum = max(dot(probe, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.02);
+      let tint = clamp(probe / lum, vec3<f32>(0.45), vec3<f32>(2.2));
+      env *= mix(vec3<f32>(1.0), tint, 0.45);
+    }
     let blur_mix = clamp(roughness * 1.15, 0.0, 1.0);
     let env_blurred = mix(env, hemi * 0.7, blur_mix);
     let wet_boost = 0.35 + 0.50 * lights.atmo.x
@@ -2105,15 +2152,28 @@ impl WgpuRenderer {
             device_type: format!("{:?}", ai.device_type),
             software: is_software_adapter(&ai.name, ai.device_type),
         };
+        // Wave 8: RT capability + selection before device
+        // creation. Opt-in (SEVYN_RAYTRACING=auto|on); on every
+        // raster-fallback path required_features gains nothing,
+        // so GF65 device creation is unchanged.
+        let rt_settings = RtSettings::from_env();
+        let rt_capability =
+            crate::raytrace_gpu::capability_from_adapter(&adapter, info.software);
+        let rt_path = crate::raytrace::select_path(&rt_settings, &rt_capability);
+        eprintln!(
+            "GAMED {}",
+            crate::raytrace_gpu::status_label(&rt_settings, &rt_capability)
+        );
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("sevyn-game-engine"),
                 // Block-compression features when the adapter
                 // has them (VT atlas BC3/ASTC, v0.17.0);
                 // absence is handled by labeled RGBA8 fallback.
-                required_features: adapter.features()
+                required_features: (adapter.features()
                     & (wgpu::Features::TEXTURE_COMPRESSION_BC
-                        | wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+                        | wgpu::Features::TEXTURE_COMPRESSION_ASTC))
+                    | crate::raytrace_gpu::required_features(&rt_settings, &rt_capability),
                 required_limits: wgpu::Limits::downlevel_defaults(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -2618,6 +2678,9 @@ impl WgpuRenderer {
             identity_palette,
             bind_cache: Mutex::new(HashMap::new()),
             frame_overhead_ms: Mutex::new(0.0),
+            rt_settings,
+            rt_capability,
+            rt_path,
         };
         // STATUS before the first frame must already report
         // the adaptive seed/config, not FrameStats defaults.
@@ -2698,7 +2761,56 @@ impl WgpuRenderer {
 
     /// Frame-time EMA stats (CPU submit + pass groups).
     pub fn frame_stats(&self) -> FrameStats {
-        *self.stats.lock().unwrap()
+        let mut stats = *self.stats.lock().unwrap();
+        stats.rt_hardware_selected = self.rt_path.is_hardware();
+        stats.rt_fallback_reason = match self.rt_path {
+            RtPath::Raster { reason } => Some(reason.label()),
+            RtPath::HardwareRayQuery => None,
+        };
+        stats
+    }
+
+    /// Wave 8 ray-tracing status line (honest: selection is not
+    /// RTX proof; fallback names its reason).
+    pub fn raytracing_status(&self) -> String {
+        crate::raytrace_gpu::status_label(&self.rt_settings, &self.rt_capability)
+    }
+    pub fn raytracing_path(&self) -> RtPath {
+        self.rt_path
+    }
+    pub fn raytracing_settings(&self) -> RtSettings {
+        self.rt_settings
+    }
+    pub fn raytracing_capability(&self) -> &RtCapability {
+        &self.rt_capability
+    }
+
+    /// Build the GPU ray tracer for a frame's mesh draws.
+    /// Raster-fallback devices get a loud Err naming the reason
+    /// (callers keep SSR/planar/probe-GI/shadow-maps). Skinned
+    /// meshes enter at bind pose; alpha-blend meshes are
+    /// excluded and counted in the scene stats (raytrace.rs).
+    /// Frame-graph compositing is the coordinator's wiring step;
+    /// this is the AS + pass object it drives.
+    pub fn build_ray_tracer(
+        &self,
+        draws: &[MeshDraw],
+        max_pixels: u32,
+    ) -> Result<crate::raytrace_gpu::GpuRayTracer, String> {
+        if !self.rt_path.is_hardware() {
+            return Err(self.raytracing_status());
+        }
+        let scene = RtScene::from_meshes(draws.iter().flat_map(|d| {
+            d.model.meshes.iter().map(move |m| {
+                (
+                    m,
+                    crate::math3::Mat4(d.transform),
+                    d.paint,
+                    d.neon,
+                )
+            })
+        }))?;
+        crate::raytrace_gpu::GpuRayTracer::new(&self.device, &self.queue, &scene, max_pixels)
     }
 
     /// Planar reflection auto-off state (slice C), reported

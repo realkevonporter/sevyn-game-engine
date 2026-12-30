@@ -213,10 +213,16 @@ original game, procedural everything, no borrowed IP/assets:
   GLB writer, and a daemon static-scene cache (`staticScene`
   upload + `useStatic` reference) so a streamed city is not
   resent every frame.
-- Audio: engine RPM-band loops (idle/low/mid/high — bands,
-  labeled, because audiod plays files and cannot pitch-shift),
-  nitro, skid, checkpoint, countdown, finish, horn, cash, and
-  a 16 s original night-drive music loop.
+- Audio: engine RPM-band loops (bands, labeled, because audiod
+  plays files and cannot pitch-shift), nitro, skid, checkpoint,
+  countdown, finish, horn, cash, and a 16 s original night-drive
+  music loop. Wave 5 (2026-12-30): the engine voice is a
+  synthesized 4-cyl firing-pulse stack (exhaust formants +
+  load-scaled intake + crank burble) in 8 RPM bands x load/coast
+  with audible-band harmonics and RMS-normalized levels, plus a
+  quiet city-ambience bed, doppler pass-by and shift cue; the
+  night loop is softened (pad + bass, no square arp/kick) and
+  skid/crash/horn/chimes are balanced down. See src/audio.rs.
 
 ## Sevyn Underground realism pass (2026-12-26, v0.7.0)
 
@@ -1292,3 +1298,28 @@ arrays 8 -> 12 points/spots (spot shadows stay 8; senders
 order hero-first). `render_underground` rig updated to the new
 sender values. GLBs NOT regenerated in this change — parent
 stages them after the merge decision; GF65 proof owed.
+
+## v0.28.0 — Underground 8-wave overhaul (2026-12-30)
+
+Integration of eight parallel waves on top of v0.27.0:
+
+- Terrain/I-84: vehicle slope gravity, crest launch, deck-edge
+  airborne fall (TS + Rust mirror).
+- Collision: exact footprint polygon collision
+  (`collideVehiclePolygons`/`polygonDistance`), two-circle
+  car-vs-car footprints.
+- Business signs: sign font punctuation, multi-line sign
+  textures, `business_sign_glb` / `highway_guide_sign_glb`
+  (real OSM names as plain text, no logos/trade dress).
+- Audio: synthesized 4-cylinder engine voice (8 RPM bands x
+  load/coast, audible on laptop speakers), city-ambience bed,
+  doppler pass-by, softened skid/crash/chimes.
+- Graphics: window emissive below bloom blow-out, smooth env
+  probe + probe-GI-tinted specular, facade grime/normal detail,
+  road gravel fix.
+- Ray tracing: experimental wgpu ray-query path
+  (`raytrace.rs`/`raytrace_gpu.rs`), default **off**, raster
+  fallback with named reasons; GF65 (GTX 1660 Ti, no RT cores)
+  selects raster. **RT is built + structurally tested, unproven
+  until RTX hardware**; no frame-graph wiring yet.
+- Engine gates G0-G14 remain unpassed (GF65 fps never measured).

@@ -957,10 +957,29 @@ export type SoundName =
   | "ui"
   | "start"
   | "loop"
+  // Legacy engine band names (render the wave-5 voice at
+  // 900/2200/3900/5800 rpm under load).
   | "engine-idle"
   | "engine-low"
   | "engine-mid"
   | "engine-high"
+  // Wave 5 (2026-12-30): 8 RPM bands x {load, coast/lift}.
+  | "engine-900"
+  | "engine-900-coast"
+  | "engine-1500"
+  | "engine-1500-coast"
+  | "engine-2200"
+  | "engine-2200-coast"
+  | "engine-3000"
+  | "engine-3000-coast"
+  | "engine-3900"
+  | "engine-3900-coast"
+  | "engine-4800"
+  | "engine-4800-coast"
+  | "engine-5800"
+  | "engine-5800-coast"
+  | "engine-6900"
+  | "engine-6900-coast"
   | "nitro"
   | "skid"
   | "checkpoint"
@@ -969,23 +988,71 @@ export type SoundName =
   | "finish"
   | "horn"
   | "cash"
-  | "night-loop";
+  | "night-loop"
+  | "city-ambience"
+  | "passby"
+  | "shift";
+
+/** Engine band centers (rpm) for the wave-5 voice, ascending. */
+export const ENGINE_BAND_RPMS = [900, 1500, 2200, 3000, 3900, 4800, 5800, 6900];
+
+/** Band sound name for a center rpm + coast (throttle lift). */
+export function engineSoundName(rpm: number, coast: boolean): SoundName {
+  return ("engine-" + rpm + (coast ? "-coast" : "")) as SoundName;
+}
+
+/** Exact engine-loop length: integer firing cycles nearest
+ * 4 s (firing rate = rpm/30 Hz, 4-cyl 4-stroke). */
+export function engineLoopSeconds(rpm: number): number {
+  const firingHz = rpm / 30;
+  return Math.max(1, Math.round(4 * firingHz)) / firingHz;
+}
+
+/** (rpm center, load) for engine-voice sounds, else null. */
+export function engineVoice(sound: SoundName): [number, number] | null {
+  const legacy: Record<string, number> = {
+    "engine-idle": 900,
+    "engine-low": 2200,
+    "engine-mid": 3900,
+    "engine-high": 5800,
+  };
+  if (sound in legacy) return [legacy[sound], 1.0];
+  const m = /^engine-(\d+)(-coast)?$/.exec(sound);
+  if (!m) return null;
+  return [Number(m[1]), m[2] ? 0.25 : 1.0];
+}
 
 export const SOUND_DURATIONS: Record<SoundName, number> = {
   coin: 0.28,
   jump: 0.22,
   slide: 0.3,
   land: 0.18,
-  crash: 0.55,
+  crash: 0.6,
   ui: 0.09,
   start: 0.45,
   loop: 8.0,
-  "engine-idle": 1.2,
-  "engine-low": 1.0,
-  "engine-mid": 1.0,
-  "engine-high": 1.0,
+  "engine-idle": engineLoopSeconds(900),
+  "engine-low": engineLoopSeconds(2200),
+  "engine-mid": engineLoopSeconds(3900),
+  "engine-high": engineLoopSeconds(5800),
+  "engine-900": engineLoopSeconds(900),
+  "engine-900-coast": engineLoopSeconds(900),
+  "engine-1500": engineLoopSeconds(1500),
+  "engine-1500-coast": engineLoopSeconds(1500),
+  "engine-2200": engineLoopSeconds(2200),
+  "engine-2200-coast": engineLoopSeconds(2200),
+  "engine-3000": engineLoopSeconds(3000),
+  "engine-3000-coast": engineLoopSeconds(3000),
+  "engine-3900": engineLoopSeconds(3900),
+  "engine-3900-coast": engineLoopSeconds(3900),
+  "engine-4800": engineLoopSeconds(4800),
+  "engine-4800-coast": engineLoopSeconds(4800),
+  "engine-5800": engineLoopSeconds(5800),
+  "engine-5800-coast": engineLoopSeconds(5800),
+  "engine-6900": engineLoopSeconds(6900),
+  "engine-6900-coast": engineLoopSeconds(6900),
   nitro: 0.9,
-  skid: 0.7,
+  skid: 0.8,
   checkpoint: 0.35,
   countdown: 0.18,
   "countdown-go": 0.5,
@@ -993,6 +1060,9 @@ export const SOUND_DURATIONS: Record<SoundName, number> = {
   horn: 0.5,
   cash: 0.4,
   "night-loop": 16.0,
+  "city-ambience": 16.0,
+  passby: 1.1,
+  shift: 0.22,
 };
 
 export const SOUND_FILES: Record<SoundName, string> = {
@@ -1008,6 +1078,22 @@ export const SOUND_FILES: Record<SoundName, string> = {
   "engine-low": "engine-low.wav",
   "engine-mid": "engine-mid.wav",
   "engine-high": "engine-high.wav",
+  "engine-900": "engine-900.wav",
+  "engine-900-coast": "engine-900-coast.wav",
+  "engine-1500": "engine-1500.wav",
+  "engine-1500-coast": "engine-1500-coast.wav",
+  "engine-2200": "engine-2200.wav",
+  "engine-2200-coast": "engine-2200-coast.wav",
+  "engine-3000": "engine-3000.wav",
+  "engine-3000-coast": "engine-3000-coast.wav",
+  "engine-3900": "engine-3900.wav",
+  "engine-3900-coast": "engine-3900-coast.wav",
+  "engine-4800": "engine-4800.wav",
+  "engine-4800-coast": "engine-4800-coast.wav",
+  "engine-5800": "engine-5800.wav",
+  "engine-5800-coast": "engine-5800-coast.wav",
+  "engine-6900": "engine-6900.wav",
+  "engine-6900-coast": "engine-6900-coast.wav",
   nitro: "nitro.wav",
   skid: "skid.wav",
   checkpoint: "checkpoint.wav",
@@ -1017,6 +1103,9 @@ export const SOUND_FILES: Record<SoundName, string> = {
   horn: "horn.wav",
   cash: "cash.wav",
   "night-loop": "night-loop.wav",
+  "city-ambience": "city-ambience.wav",
+  passby: "passby.wav",
+  shift: "shift.wav",
 };
 
 /** Bundled-asset path inside an installed .sevyn package
@@ -1064,57 +1153,303 @@ function loopSample(
   return bass + arpV + hat;
 }
 
-function engineSample(t: number, fundamental: number, load: number): number {
-  const phase = fundamental * t;
-  const pulse = 0.72 + 0.28 * square(phase * 2);
-  const body =
-    sine(phase) * 0.52 +
-    sine(phase * 2) * (0.2 + 0.18 * load) +
-    sine(phase * 3) * 0.12 * load +
-    sine(phase * 4) * 0.07 * load +
-    square(phase) * 0.06 * load;
-  return body * pulse * 0.82;
+// Wave-5 buffer-rendered voices — mirror of src/audio.rs
+// (identical recipes/constants). See audio.rs for the root
+// cause writeup: the old engine bands were sine-dominant
+// under laptop-speaker cutoff, the menu loop was the loudest
+// file in the game, skid/crash were piercing/bodyless.
+
+function rmsOf(pcm: Float32Array): number {
+  let sum = 0;
+  for (const v of pcm) sum += v * v;
+  return Math.sqrt(sum / Math.max(1, pcm.length));
 }
 
-function nightLoopSample(
-  t: number,
-  noise: { v: number },
-  lp: { v: number },
-): number {
-  const chords: [number, number[], number][] = [
-    [73.42, [293.66, 349.23, 440.0], 587.33],
-    [58.27, [233.08, 293.66, 349.23], 466.16],
-    [87.31, [349.23, 440.0, 523.25], 698.46],
-    [65.41, [261.63, 329.63, 392.0], 523.25],
+function peakOf(pcm: Float32Array): number {
+  let peak = 0;
+  for (const v of pcm) peak = Math.max(peak, Math.abs(v));
+  return peak;
+}
+
+function normalizePcm(pcm: Float32Array, targetRmsDb: number, peakCap: number): void {
+  const rms = rmsOf(pcm);
+  if (rms > 0) {
+    const gain = Math.pow(10, targetRmsDb / 20) / rms;
+    for (let i = 0; i < pcm.length; i++) pcm[i] *= gain;
+  }
+  const peak = peakOf(pcm);
+  if (peak > peakCap) {
+    const gain = peakCap / peak;
+    for (let i = 0; i < pcm.length; i++) pcm[i] *= gain;
+  }
+}
+
+function endFades(pcm: Float32Array, fadeSeconds: number): void {
+  const fade = Math.min(Math.floor(fadeSeconds * SAMPLE_RATE), Math.floor(pcm.length / 2));
+  for (let i = 0; i < fade; i++) {
+    const g = i / fade;
+    pcm[i] *= g;
+    pcm[pcm.length - 1 - i] *= g;
+  }
+}
+
+function loopedFilteredNoise(count: number, alpha: number, seed: number): Float32Array {
+  const xf = Math.floor(0.12 * SAMPLE_RATE);
+  const noise = { v: seed };
+  let lp = 0;
+  const raw = new Float32Array(count + xf);
+  for (let i = 0; i < raw.length; i++) {
+    lp += alpha * (synthNoise(noise) - lp);
+    raw[i] = lp;
+  }
+  const out = raw.slice(0, count);
+  for (let i = 0; i < Math.min(xf, count); i++) {
+    const w = i / xf;
+    out[i] = raw[i] * w + raw[i + count] * (1 - w);
+  }
+  return out;
+}
+
+/** Synthesized 4-cyl 4-stroke: exhaust firing-pulse harmonic
+ * stack (formant-shaped, load-brightened) + crank-rate burble
+ * + load-scaled intake noise. RMS -19 dBFS idle load rising
+ * to -12 at 6900; coast 5 dB under load. */
+function renderEngine(rpm: number, load: number): Float32Array {
+  const firingHz = rpm / 30;
+  const count = Math.round(engineLoopSeconds(rpm) * SAMPLE_RATE);
+  const TABLE = 4096;
+  const table = new Float32Array(TABLE);
+  for (let k = 1; firingHz * k <= 6500; k++) {
+    const fk = firingHz * k;
+    const formant =
+      0.55 +
+      0.9 * Math.exp(-(Math.log2(fk / 130) ** 2) / 0.8) +
+      0.75 * Math.exp(-(Math.log2(fk / 460) ** 2) / 0.55) +
+      0.35 * Math.exp(-(Math.log2(fk / 1150) ** 2) / 0.7);
+    const bright = k === 1 ? 1 : 0.7 + 0.5 * load;
+    const amp = (formant / Math.pow(k, 1.02 - 0.28 * load)) * bright;
+    const phaseOff = 0.35 * Math.sin(k * 1.7);
+    for (let i = 0; i < TABLE; i++) {
+      const phase = (i / TABLE) * 2;
+      table[i] += amp * Math.sin(phase * k * Math.PI * 2 + phaseOff);
+    }
+  }
+  const amDepth = (0.32 - 0.18 * load) * (1.15 - Math.min(1, rpm / 3500) * 0.55);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const phase = ((firingHz * t) % 2) / 2;
+    const pos = phase * TABLE;
+    const idx = Math.floor(pos) % TABLE;
+    const frac = pos - Math.floor(pos);
+    const a = table[idx];
+    const b = table[(idx + 1) % TABLE];
+    const burble =
+      1 - amDepth * 0.5 + amDepth * 0.5 * Math.sin((rpm / 60) * t * Math.PI * 2 + 1.1);
+    out[i] = (a + (b - a) * frac) * burble;
+  }
+  const intakeGain = (0.015 + 0.3 * Math.pow(load, 1.6)) * Math.min(1, rpm / 4200 + 0.25);
+  if (intakeGain > 0.001) {
+    const fast = loopedFilteredNoise(count, 0.38, 0x5eed);
+    const slow = loopedFilteredNoise(count, 0.1, 0x5eed);
+    const scale = intakeGain * peakOf(out) * 0.9;
+    for (let i = 0; i < count; i++) out[i] += (fast[i] - slow[i]) * scale;
+  }
+  const rpmFrac = Math.max(0, Math.min(1, (rpm - 900) / 6000));
+  normalizePcm(out, -19 + 7 * rpmFrac - (load < 0.5 ? 5 : 0), 0.78);
+  endFades(out, 0.003);
+  return out;
+}
+
+/** Quiet city ambience bed: dark noise wash + traffic swells,
+ * no tones, ~14 dB under the idle engine. */
+function renderCityAmbience(): Float32Array {
+  const count = Math.floor(16 * SAMPLE_RATE);
+  const wash = loopedFilteredNoise(count, 0.06, 0x0c17);
+  const bandFast = loopedFilteredNoise(count, 0.3, 0x0c17);
+  const bandSlow = loopedFilteredNoise(count, 0.07, 0x0c17);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const swell =
+      0.78 +
+      0.22 * Math.sin((t / 8) * Math.PI * 2) +
+      0.14 * Math.sin((t / 3.2) * Math.PI * 2 + 1.3);
+    let pass = 0;
+    for (const center of [3.1, 9.4, 13.8]) {
+      const d = (t - center) / 1.2;
+      pass += Math.exp(-d * d);
+    }
+    out[i] = wash[i] * 2.2 * swell + (bandFast[i] - bandSlow[i]) * (0.05 + 0.22 * pass);
+  }
+  normalizePcm(out, -33, 0.22);
+  endFades(out, 0.005);
+  return out;
+}
+
+/** AI/traffic doppler pass-by (pitch falls as it passes). */
+function renderPassby(): Float32Array {
+  const duration = 1.1;
+  const count = Math.round(duration * SAMPLE_RATE);
+  const noise = { v: 0x9a55 };
+  let lpFast = 0;
+  let lpSlow = 0;
+  let phase = 0;
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const frac = t / duration;
+    const firingHz = 190 + (135 - 190) * frac;
+    phase += firingHz / SAMPLE_RATE;
+    let stack = 0;
+    for (let k = 1; k <= 14 && firingHz * k <= 5000; k++) {
+      const fk = firingHz * k;
+      const formant =
+        0.55 +
+        0.9 * Math.exp(-(Math.log2(fk / 130) ** 2) / 0.8) +
+        0.75 * Math.exp(-(Math.log2(fk / 460) ** 2) / 0.55);
+      stack +=
+        (formant / Math.pow(k, 0.95)) *
+        Math.sin(phase * k * Math.PI * 2 + 0.35 * Math.sin(k * 1.7));
+    }
+    const n = synthNoise(noise);
+    lpFast += 0.5 * (n - lpFast);
+    lpSlow += 0.09 * (n - lpSlow);
+    const swell = Math.pow(Math.sin(frac * Math.PI), 1.5);
+    out[i] = (stack * 0.55 + (lpFast - lpSlow) * 0.8) * swell;
+  }
+  normalizePcm(out, -17, 0.5);
+  endFades(out, 0.004);
+  return out;
+}
+
+/** Upshift cue: exhaust pitch drop + soft clutch thunk. */
+function renderShift(): Float32Array {
+  const duration = 0.22;
+  const count = Math.round(duration * SAMPLE_RATE);
+  let phase = 0;
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const frac = t / duration;
+    const firingHz = 155 + (98 - 155) * Math.min(1, frac);
+    phase += firingHz / SAMPLE_RATE;
+    let stack = 0;
+    for (let k = 1; k <= 10; k++) {
+      stack +=
+        (1 / Math.pow(k, 0.9)) *
+        Math.sin(phase * k * Math.PI * 2 + 0.35 * Math.sin(k * 1.7));
+    }
+    const thunk = sine(68 * t) * decay(t, 0.09) * 0.5;
+    const env = Math.min(1, Math.sin(frac * Math.PI));
+    out[i] = (stack * 0.5 + thunk) * env;
+  }
+  normalizePcm(out, -16, 0.45);
+  endFades(out, 0.003);
+  return out;
+}
+
+/** Tire skid: band-passed noise, no sine squeal. */
+function renderSkid(): Float32Array {
+  const duration = 0.8;
+  const count = Math.round(duration * SAMPLE_RATE);
+  const noise = { v: 0x5eed };
+  let lpFast = 0;
+  let lpSlow = 0;
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const n = synthNoise(noise);
+    lpFast += 0.3 * (n - lpFast);
+    lpSlow += 0.07 * (n - lpSlow);
+    const wobble = 0.85 + 0.15 * sine(7 * t);
+    out[i] = (lpFast - lpSlow) * wobble * Math.sin((t / duration) * Math.PI);
+  }
+  normalizePcm(out, -19, 0.38);
+  endFades(out, 0.004);
+  return out;
+}
+
+/** Collision thud: low pitch-drop body + dark crunch. */
+function renderCrash(): Float32Array {
+  const duration = 0.6;
+  const count = Math.round(duration * SAMPLE_RATE);
+  const noise = { v: 0x5eed };
+  let lp = 0;
+  let phase = 0;
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const frac = t / duration;
+    phase += (95 - 57 * frac) / SAMPLE_RATE;
+    const body = Math.sin(phase * Math.PI * 2) * decay(t, 0.45);
+    const n = synthNoise(noise);
+    lp += 0.34 * (n - lp);
+    const crunch = lp * decay(t, 0.22) * 1.35;
+    const tick = t < 0.03 ? (n - lp) * decay(t, 0.03) * 0.25 : 0;
+    out[i] = body + crunch + tick;
+  }
+  normalizePcm(out, -15, 0.62);
+  endFades(out, 0.003);
+  return out;
+}
+
+/** Night-drive loop, softened: pad + soft bass only (square
+ * arp/kick/hats removed), RMS-normalized quiet. */
+function renderNightLoop(): Float32Array {
+  const chords: [number, number[]][] = [
+    [73.42, [293.66, 349.23, 440.0]],
+    [58.27, [233.08, 293.66, 349.23]],
+    [87.31, [349.23, 440.0, 523.25]],
+    [65.41, [261.63, 329.63, 392.0]],
   ];
-  const chord = Math.min(3, Math.floor(t / 4));
-  const [root, pad, top] = chords[chord];
-  const ct = t - chord * 4;
-  const eighth = Math.floor(ct / 0.25);
-  const bt = ct - eighth * 0.25;
-  const bassF = eighth % 8 === 6 ? root * 1.5 : eighth % 4 === 3 ? root * 2 : root;
-  const bass = (triangle(bassF * bt) * 0.5 + square(bassF * bt) * 0.12) * decay(bt, 0.23);
-  const padEnv = Math.min(1, ct / 0.6) * Math.max(0, Math.min(1, (4 - ct) / 0.6));
-  const padV = pad.reduce((sum, f) => sum + sine(f * t), 0) * 0.055 * padEnv;
-  const sixteenth = Math.floor(ct / 0.125);
-  const at = ct - sixteenth * 0.125;
-  const arpNotes = [pad[0] * 2, pad[1] * 2, pad[2] * 2, top * 2];
-  const arp = square(arpNotes[sixteenth % 4] * at) * decay(at, 0.1) * 0.05;
-  const quarterT = ct % 0.5;
-  const kick =
-    sine((120 - 70 * Math.min(1, quarterT / 0.12)) * quarterT) *
-    decay(quarterT, 0.13) *
-    0.5;
-  const n = synthNoise(noise);
-  lp.v += 0.7 * (n - lp.v);
-  const hat = eighth % 2 === 1 && bt < 0.04 ? (n - lp.v) * decay(bt, 0.04) * 0.13 : 0;
-  return bass + padV + arp + kick + hat;
+  const count = Math.floor(16 * SAMPLE_RATE);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const t = i / SAMPLE_RATE;
+    const chord = Math.min(3, Math.floor(t / 4));
+    const [root, pad] = chords[chord];
+    const ct = t - chord * 4;
+    const eighth = Math.floor(ct / 0.25);
+    const bt = ct - eighth * 0.25;
+    const bassF = eighth % 8 === 6 ? root * 1.5 : eighth % 4 === 3 ? root * 2 : root;
+    const bass = triangle(bassF * bt) * decay(bt, 0.23) * 0.5;
+    const padEnv = Math.min(1, ct / 0.6) * Math.max(0, Math.min(1, (4 - ct) / 0.6));
+    const padV = pad.reduce((sum, f) => sum + sine(f * t), 0) * 0.16 * padEnv;
+    out[i] = bass + padV;
+  }
+  normalizePcm(out, -27, 0.34);
+  endFades(out, 0.005);
+  return out;
 }
 
 /** Render one sound to mono PCM in [-1, 1]. Deterministic;
  * identical recipes/constants to src/audio.rs. */
 export function synthPcm(sound: SoundName, volume = 1): Float32Array {
   const vol = Math.max(0, Math.min(1, volume));
+  const voice = engineVoice(sound);
+  const buffered =
+    voice !== null
+      ? renderEngine(voice[0], voice[1])
+      : sound === "city-ambience"
+        ? renderCityAmbience()
+        : sound === "passby"
+          ? renderPassby()
+          : sound === "shift"
+            ? renderShift()
+            : sound === "skid"
+              ? renderSkid()
+              : sound === "crash"
+                ? renderCrash()
+                : sound === "night-loop"
+                  ? renderNightLoop()
+                  : null;
+  if (buffered !== null) {
+    for (let i = 0; i < buffered.length; i++) {
+      buffered[i] = Math.max(-1, Math.min(1, buffered[i] * vol));
+    }
+    return buffered;
+  }
   const duration = SOUND_DURATIONS[sound];
   const count = Math.round(duration * SAMPLE_RATE);
   const out = new Float32Array(count);
@@ -1148,15 +1483,10 @@ export function synthPcm(sound: SoundName, volume = 1): Float32Array {
         v = (sine(85 * t) * 0.8 + lp.v * 0.35) * decay(t, duration);
         break;
       }
-      case "crash": {
-        const n = synthNoise(noise);
-        lp.v += 0.5 * (n - lp.v);
-        const f = 220 - 160 * (t / duration);
-        v = (lp.v * 0.85 + square(f * t) * 0.22) * decay(t, duration);
-        break;
-      }
+      case "crash":
+        break; // buffer-rendered above
       case "ui":
-        v = sine(659.25 * t) * decay(t, duration) * 0.45;
+        v = sine(659.25 * t) * decay(t, duration) * 0.3;
         break;
       case "start": {
         const notes = [523.25, 659.25, 783.99, 1046.5];
@@ -1167,54 +1497,34 @@ export function synthPcm(sound: SoundName, volume = 1): Float32Array {
         break;
       }
       case "loop": {
-        const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
+        const fade = Math.max(0, Math.min(1, t / 0.003, (duration - t) / 0.003));
         v = loopSample(t, noise, lp) * fade;
         break;
       }
-      case "engine-idle":
-      case "engine-low":
-      case "engine-mid":
-      case "engine-high": {
-        const bands: Record<string, [number, number]> = {
-          "engine-idle": [55, 0.35],
-          "engine-low": [90, 0.5],
-          "engine-mid": [140, 0.68],
-          "engine-high": [210, 0.85],
-        };
-        const [f, load] = bands[sound];
-        const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
-        v = engineSample(t, f, load) * fade;
-        break;
-      }
+      default:
+        break; // engine bands + ambience/passby/shift are buffer-rendered above
       case "nitro": {
         const n = synthNoise(noise);
         const alpha = 0.08 + 0.5 * (t / duration);
         lp.v += alpha * (n - lp.v);
         v =
-          (lp.v * 0.95 + sine(48 * t) * decay(t, duration) * 0.5) *
+          (lp.v * 0.72 + sine(48 * t) * decay(t, duration) * 0.38) *
           Math.sin((t / duration) * Math.PI);
         break;
       }
-      case "skid": {
-        const n = synthNoise(noise);
-        lp.v += 0.22 * (n - lp.v);
-        const wobble = 880 + 140 * sine(6 * t);
-        v =
-          ((n - lp.v) * 0.55 + sine(wobble * t) * 0.16) *
-          Math.sin((t / duration) * Math.PI);
-        break;
-      }
+      case "skid":
+        break; // buffer-rendered above
       case "checkpoint":
         v =
           t < 0.12
-            ? sine(1318.51 * t) * decay(t, 0.12) * 0.5
-            : sine(1760 * (t - 0.12)) * decay(t - 0.12, duration - 0.12) * 0.5;
+            ? sine(880 * t) * decay(t, 0.12) * 0.28
+            : sine(1174.66 * (t - 0.12)) * decay(t - 0.12, duration - 0.12) * 0.28;
         break;
       case "countdown":
-        v = square(440 * t) * decay(t, duration) * 0.32;
+        v = (sine(440 * t) * 0.26 + square(440 * t) * 0.05) * decay(t, duration);
         break;
       case "countdown-go":
-        v = (square(880 * t) * 0.3 + sine(880 * t) * 0.35) * decay(t, duration);
+        v = (square(880 * t) * 0.07 + sine(880 * t) * 0.3) * decay(t, duration);
         break;
       case "finish": {
         const notes = [587.33, 739.99, 880.0, 1174.66];
@@ -1222,7 +1532,7 @@ export function synthPcm(sound: SoundName, volume = 1): Float32Array {
         const idx = Math.min(3, Math.floor(t / step));
         const t2 = t - idx * step;
         v =
-          (triangle(notes[idx] * t2) * 0.5 + sine(notes[idx] * 2 * t2) * 0.18) *
+          (triangle(notes[idx] * t2) * 0.38 + sine(notes[idx] * 2 * t2) * 0.12) *
           decay(t2, step * 1.8);
         break;
       }
@@ -1231,7 +1541,12 @@ export function synthPcm(sound: SoundName, volume = 1): Float32Array {
           t < duration * 0.7
             ? Math.min(1, t / 0.02)
             : decay(t - duration * 0.7, duration * 0.3);
-        v = (square(370 * t) * 0.2 + square(466.16 * t) * 0.2) * env;
+        v =
+          (sine(370 * t) * 0.15 +
+            sine(466.16 * t) * 0.15 +
+            sine(740 * t) * 0.04 +
+            sine(932.32 * t) * 0.04) *
+          env;
         break;
       }
       case "cash": {
@@ -1239,14 +1554,14 @@ export function synthPcm(sound: SoundName, volume = 1): Float32Array {
         const step = duration / 4;
         const idx = Math.min(3, Math.floor(t / step));
         const t2 = t - idx * step;
-        v = sine(notes[idx] * t2) * decay(t2, step * 1.7) * 0.48;
+        v = sine(notes[idx] * t2) * decay(t2, step * 1.7) * 0.32;
         break;
       }
-      case "night-loop": {
-        const fade = Math.max(0, Math.min(1, t / 0.005, (duration - t) / 0.005));
-        v = nightLoopSample(t, noise, lp) * fade;
-        break;
-      }
+      case "night-loop":
+      case "city-ambience":
+      case "passby":
+      case "shift":
+        break; // buffer-rendered above
     }
     out[i] = Math.max(-1, Math.min(1, v * vol));
   }
@@ -1290,7 +1605,7 @@ export interface GameAudioState {
 }
 
 export function newGameAudio(): GameAudioState {
-  return { volume: 0.8, muted: false, unavailable: null };
+  return { volume: 0.7, muted: false, unavailable: null };
 }
 
 export function planSound(
@@ -2299,6 +2614,8 @@ export interface Vehicle {
   landed: boolean;
   airtime: number;
   prevGroundY: number;
+  /** Previous step ground vertical velocity (crest launch). */
+  groundVel: number;
 }
 
 export function newVehicle(
@@ -2335,6 +2652,7 @@ export function newVehicle(
     landed: false,
     airtime: 0,
     prevGroundY: 0,
+    groundVel: 0,
   };
 }
 
@@ -2461,7 +2779,13 @@ export function stepVehicle(
     accel += spec.nitroAccel;
   }
   accel -= vf * Math.abs(vf) * 0.0006;
-  if (v.grounded) accel -= vf * 0.03;
+  if (v.grounded) {
+    accel -= vf * 0.03;
+    // Slope gravity: hills cost speed, descents gain it
+    // (pitch is last step's suspension attitude, which
+    // tracks ground pitch; mirror of vehicle.rs).
+    accel -= 9.81 * Math.sin(v.pitch);
+  }
 
   const [fx0, fz0] = vehicleForward(v);
   const [rx0, rz0] = vehicleRight(v);
@@ -2514,8 +2838,17 @@ export function stepVehicle(
 
   const halfWb = spec.wheelbase / 2;
   const halfTrack = 0.82;
+  // Corners clamped to centre ±1.2 m: a wheel over a deck
+  // edge / parapet must not drag the average down 7 m and
+  // false-launch the car; centre leaving the deck still
+  // drops the average and edge-launches honestly.
+  const gCentre = groundHeight(v.x, v.z);
   const corner = (along: number, side: number): number =>
-    groundHeight(v.x + fx * along + rx * side, v.z + fz * along + rz * side);
+    clampN(
+      groundHeight(v.x + fx * along + rx * side, v.z + fz * along + rz * side),
+      gCentre - 1.2,
+      gCentre + 1.2,
+    );
   const gFl = corner(halfWb, -halfTrack);
   const gFr = corner(halfWb, halfTrack);
   const gRl = corner(-halfWb, -halfTrack);
@@ -2524,11 +2857,27 @@ export function stepVehicle(
   const groundPitch = Math.atan2((gFl + gFr) / 2 - (gRl + gRr) / 2, spec.wheelbase);
   const groundRoll = Math.atan2((gFr + gRr) / 2 - (gFl + gRl) / 2, halfTrack * 2);
   const restY = groundAvg + REST_HEIGHT;
+  const groundVel = dt > 0 ? (groundAvg - v.prevGroundY) / dt : 0;
   if (v.grounded) {
     const groundDrop = v.prevGroundY - groundAvg;
-    if (groundDrop > 0.22 && vf > 7 && v.pitch > 0.03) {
+    // Crest launch: ground was rising under the car and now
+    // falls away faster than gravity can follow.
+    const crest =
+      vf > 7 &&
+      v.groundVel > 1.2 &&
+      groundVel < v.groundVel - 9.81 * dt;
+    // Edge launch: deck/ramp lip — ground drops out from
+    // under the car (flat deck edge included, pitch ~0).
+    const edge = groundDrop > 0.35 && vf > 3;
+    const lip = groundDrop > 0.22 && vf > 7 && v.pitch > 0.03;
+    if (crest || edge || lip) {
       v.grounded = false;
-      v.vy = Math.max(2.2, Math.sin(v.pitch) * vf * 0.92);
+      v.vy = crest
+        ? v.groundVel
+        : Math.max(
+            v.groundVel,
+            v.pitch > 0.03 ? Math.max(2.2, Math.sin(v.pitch) * vf * 0.92) : 0,
+          );
       v.airtime = 0;
     } else {
       v.y = restY + v.heave;
@@ -2536,6 +2885,8 @@ export function stepVehicle(
     }
   }
   v.prevGroundY = groundAvg;
+  v.groundVel =
+    v.grounded && Math.abs(groundVel) < 30 ? groundVel : 0;
   if (!v.grounded) {
     v.airtime += dt;
     v.vy -= VEHICLE_GRAVITY * dt;
@@ -2585,6 +2936,32 @@ export interface Impact {
   normal: [number, number];
 }
 
+/** Shared wall response: push out along the contact normal,
+ * kill/reflect the into-surface velocity (restitution 0.22 so
+ * a head-on hit stops), scrub the tangent in proportion to
+ * impact so a glancing scrape slides along the facade instead
+ * of sticking. Returns the into-surface speed (0 = no hit). */
+function resolveWallContact(
+  v: Vehicle,
+  nx: number,
+  nz: number,
+  penetration: number,
+): number {
+  v.x += nx * penetration;
+  v.z += nz * penetration;
+  const into = -(v.vx * nx + v.vz * nz);
+  if (into <= 0) return 0;
+  const tx = -nz;
+  const tz = nx;
+  const tangent = v.vx * tx + v.vz * tz;
+  const normalAfter = into * 0.22;
+  const tangentAfter = tangent * (1 - 0.45 * clampN(into / 14, 0, 1));
+  v.vx = nx * normalAfter + tx * tangentAfter;
+  v.vz = nz * normalAfter + tz * tangentAfter;
+  if (into > 6) v.heaveVel -= Math.min(0.5, into * 0.012);
+  return into;
+}
+
 /** Two-circle footprint vs AABBs [minX, minZ, maxX, maxZ]. */
 export function collideVehicleAabbs(
   v: Vehicle,
@@ -2623,53 +3000,191 @@ export function collideVehicleAabbs(
         else if (m === top) [nx, nz, penetration] = [0, -1, top + radius];
         else [nx, nz, penetration] = [0, 1, bottom + radius];
       }
-      v.x += nx * penetration;
-      v.z += nz * penetration;
-      const into = -(v.vx * nx + v.vz * nz);
-      if (into > 0) {
-        const tx = -nz;
-        const tz = nx;
-        const tangent = v.vx * tx + v.vz * tz;
-        const normalAfter = into * 0.22;
-        const tangentAfter = tangent * (1 - 0.45 * clampN(into / 14, 0, 1));
-        v.vx = nx * normalAfter + tx * tangentAfter;
-        v.vz = nz * normalAfter + tz * tangentAfter;
-        if (into > strongest.strength) strongest = { strength: into, normal: [nx, nz] };
-        if (into > 6) v.heaveVel -= Math.min(0.5, into * 0.012);
-      }
+      const into = resolveWallContact(v, nx, nz, penetration);
+      if (into > strongest.strength) strongest = { strength: into, normal: [nx, nz] };
     }
   }
   return strongest;
 }
 
+/** A solid footprint outline in world XZ (either winding).
+ * Real building footprints and rotated props/cars collide as
+ * polygons: an axis-aligned box around a rotated footprint
+ * both swallows the street beside it (invisible wall) and,
+ * once inset to compensate, lets the car drive metres into
+ * the facade (drive-through). The polygon is the wall the
+ * player sees. */
+export type CollisionPolygon = readonly (readonly [number, number])[];
+
+/** True when (x, z) is inside the polygon (ray cast). */
+export function pointInPolygon(
+  x: number,
+  z: number,
+  poly: CollisionPolygon,
+): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, zi] = poly[i];
+    const [xj, zj] = poly[j];
+    if (
+      zi > z !== zj > z &&
+      x < ((xj - xi) * (z - zi)) / (zj - zi) + xi
+    ) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/** Signed distance to the polygon: negative inside, else the
+ * distance to the nearest edge. Exported for placement tests
+ * (parked cars / props must sit clear of footprints). */
+export function polygonDistance(
+  x: number,
+  z: number,
+  poly: CollisionPolygon,
+): number {
+  let best = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const [ax, az] = poly[i];
+    const [bx, bz] = poly[(i + 1) % poly.length];
+    const ex = bx - ax;
+    const ez = bz - az;
+    const lenSq = ex * ex + ez * ez;
+    const t =
+      lenSq > 1e-12
+        ? clampN(((x - ax) * ex + (z - az) * ez) / lenSq, 0, 1)
+        : 0;
+    const dx = x - (ax + ex * t);
+    const dz = z - (az + ez * t);
+    best = Math.min(best, dx * dx + dz * dz);
+  }
+  const dist = Math.sqrt(best);
+  return pointInPolygon(x, z, poly) ? -dist : dist;
+}
+
+/** Two-circle footprint vs footprint polygons. Each circle is
+ * pushed out of the nearest edge; a centre already inside is
+ * ejected through that edge (never left embedded, never
+ * tunnelled to the far side). Same slide/stop response as
+ * collideVehicleAabbs. */
+export function collideVehiclePolygons(
+  v: Vehicle,
+  spec: VehicleSpec,
+  polys: readonly CollisionPolygon[],
+): Impact {
+  let strongest: Impact = { strength: 0, normal: [0, 0] };
+  const [fx, fz] = vehicleForward(v);
+  const radius = spec.footprintRadius;
+  for (const poly of polys) {
+    if (poly.length < 3) continue;
+    for (const side of [-1, 1]) {
+      const cx = v.x + fx * spec.footprintOffset * side;
+      const cz = v.z + fz * spec.footprintOffset * side;
+      // Nearest point on the outline.
+      let nearX = 0;
+      let nearZ = 0;
+      let bestSq = Infinity;
+      for (let i = 0; i < poly.length; i++) {
+        const [ax, az] = poly[i];
+        const [bx, bz] = poly[(i + 1) % poly.length];
+        const ex = bx - ax;
+        const ez = bz - az;
+        const lenSq = ex * ex + ez * ez;
+        const t =
+          lenSq > 1e-12
+            ? clampN(((cx - ax) * ex + (cz - az) * ez) / lenSq, 0, 1)
+            : 0;
+        const px = ax + ex * t;
+        const pz = az + ez * t;
+        const dx = cx - px;
+        const dz = cz - pz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq < bestSq) {
+          bestSq = distSq;
+          nearX = px;
+          nearZ = pz;
+        }
+      }
+      const inside = pointInPolygon(cx, cz, poly);
+      const dist = Math.sqrt(bestSq);
+      if (!inside && dist >= radius) continue;
+      let nx: number;
+      let nz: number;
+      let penetration: number;
+      if (inside) {
+        // Eject through the nearest edge: normal points from
+        // the centre toward that edge's nearest point.
+        if (dist > 1e-6) {
+          nx = (nearX - cx) / dist;
+          nz = (nearZ - cz) / dist;
+        } else {
+          nx = -fx;
+          nz = -fz;
+        }
+        penetration = dist + radius;
+      } else if (dist > 1e-6) {
+        nx = (cx - nearX) / dist;
+        nz = (cz - nearZ) / dist;
+        penetration = radius - dist;
+      } else {
+        continue;
+      }
+      const into = resolveWallContact(v, nx, nz, penetration);
+      if (into > strongest.strength) strongest = { strength: into, normal: [nx, nz] };
+    }
+  }
+  return strongest;
+}
+
+/** Car-vs-car on the real two-circle footprints (four circle
+ * pairs). The old single centre circle (reach = radii + 0.9)
+ * fired ~0.6 m before side-by-side bodies touched yet let
+ * nose-to-tail bodies overlap ~1.9 m before contact — both
+ * read as broken collision. Mass-weighted push-out and an
+ * inelastic velocity exchange along the contact normal. */
 export function collideVehicles(
   a: Vehicle,
   specA: VehicleSpec,
   b: Vehicle,
   specB: VehicleSpec,
 ): Impact {
-  const dx = b.x - a.x;
-  const dz = b.z - a.z;
-  const reach = specA.footprintRadius + specB.footprintRadius + 0.9;
-  const distSq = dx * dx + dz * dz;
-  if (distSq >= reach * reach || distSq < 1e-8) return { strength: 0, normal: [0, 0] };
-  const dist = Math.sqrt(distSq);
-  const nx = dx / dist;
-  const nz = dz / dist;
-  const penetration = reach - dist;
-  const totalMass = specA.mass + specB.mass;
-  a.x -= nx * penetration * (specB.mass / totalMass);
-  a.z -= nz * penetration * (specB.mass / totalMass);
-  b.x += nx * penetration * (specA.mass / totalMass);
-  b.z += nz * penetration * (specA.mass / totalMass);
-  const rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz;
-  if (rel >= 0) return { strength: 0, normal: [0, 0] };
-  const impulse = -rel * 0.72;
-  a.vx -= nx * impulse * (specB.mass / totalMass);
-  a.vz -= nz * impulse * (specB.mass / totalMass);
-  b.vx += nx * impulse * (specA.mass / totalMass);
-  b.vz += nz * impulse * (specA.mass / totalMass);
-  return { strength: -rel, normal: [-nx, -nz] };
+  const [afx, afz] = vehicleForward(a);
+  const [bfx, bfz] = vehicleForward(b);
+  const reach = specA.footprintRadius + specB.footprintRadius;
+  let strongest: Impact = { strength: 0, normal: [0, 0] };
+  for (const sideA of [-1, 1]) {
+    for (const sideB of [-1, 1]) {
+      const ax = a.x + afx * specA.footprintOffset * sideA;
+      const az = a.z + afz * specA.footprintOffset * sideA;
+      const bx = b.x + bfx * specB.footprintOffset * sideB;
+      const bz = b.z + bfz * specB.footprintOffset * sideB;
+      const dx = bx - ax;
+      const dz = bz - az;
+      const distSq = dx * dx + dz * dz;
+      if (distSq >= reach * reach || distSq < 1e-8) continue;
+      const dist = Math.sqrt(distSq);
+      const nx = dx / dist;
+      const nz = dz / dist;
+      const penetration = reach - dist;
+      const totalMass = specA.mass + specB.mass;
+      a.x -= nx * penetration * (specB.mass / totalMass);
+      a.z -= nz * penetration * (specB.mass / totalMass);
+      b.x += nx * penetration * (specA.mass / totalMass);
+      b.z += nz * penetration * (specA.mass / totalMass);
+      const rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz;
+      if (rel >= 0) continue;
+      const impulse = -rel * 0.72;
+      a.vx -= nx * impulse * (specB.mass / totalMass);
+      a.vz -= nz * impulse * (specB.mass / totalMass);
+      b.vx += nx * impulse * (specA.mass / totalMass);
+      b.vz += nz * impulse * (specA.mass / totalMass);
+      if (-rel > strongest.strength) {
+        strongest = { strength: -rel, normal: [-nx, -nz] };
+      }
+    }
+  }
+  return strongest;
 }
 
 export function isNearMiss(
@@ -2864,11 +3379,16 @@ export function generateCity(seed: number = CITY_SEED): City {
 export function cityCollisionBoxes(
   city: City,
 ): [number, number, number, number][] {
+  // Authored building models are 24x24 m at the wall plane
+  // but ground-floor pilasters/trim reach x +-12.57, z +-13.2
+  // (measured from the GLBs): the collider covers the trim
+  // the player sees, scaled with the instance, so the nose
+  // stops at the facade instead of sinking ~1.3 m into it.
   const boxes: [number, number, number, number][] = city.buildings.map((b) => [
-    b.x - b.w / 2,
-    b.z - b.d / 2,
-    b.x + b.w / 2,
-    b.z + b.d / 2,
+    b.x - b.w / 2 - 0.57 * (b.w / 24),
+    b.z - b.d / 2 - 1.2 * (b.d / 24),
+    b.x + b.w / 2 + 0.57 * (b.w / 24),
+    b.z + b.d / 2 + 1.2 * (b.d / 24),
   ]);
   const h = CITY_HALF;
   const t = 6;

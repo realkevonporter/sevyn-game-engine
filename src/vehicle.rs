@@ -147,6 +147,8 @@ pub struct Vehicle {
     pub airtime: f32,
     /// Previous step ground average (ramp-lip launch detect).
     pub prev_ground_y: f32,
+    /// Previous step ground vertical velocity (crest launch).
+    pub ground_vel: f32,
 }
 
 impl Vehicle {
@@ -179,6 +181,7 @@ impl Vehicle {
             landed: false,
             airtime: 0.0,
             prev_ground_y: 0.0,
+            ground_vel: 0.0,
         }
     }
 
@@ -361,6 +364,9 @@ pub fn step_vehicle(
     accel -= vf * vf.abs() * 0.0006;
     if v.grounded {
         accel -= vf * 0.03;
+        // Slope gravity: hills cost speed, descents gain it
+        // (pitch tracks ground pitch; mirror of engine.ts).
+        accel -= 9.81 * v.pitch.sin();
     }
     // Integrate velocity in WORLD space: forces apply along the
     // car's axes, but the velocity vector itself is never rotated
@@ -443,8 +449,15 @@ pub fn step_vehicle(
     // gravity integrates y until a corner touches again.
     let half_wb = spec.wheelbase / 2.0;
     let half_track = 0.82;
+    // Corners clamped to centre ±1.2 m (deck-edge wheel must
+    // not false-launch; mirror of engine.ts).
+    let g_centre = ground_height(v.x, v.z);
     let corner = |along: f32, side: f32| {
-        ground_height(v.x + fx * along + rx * side, v.z + fz * along + rz * side)
+        clamp(
+            ground_height(v.x + fx * along + rx * side, v.z + fz * along + rz * side),
+            g_centre - 1.2,
+            g_centre + 1.2,
+        )
     };
     let g_fl = corner(half_wb, -half_track);
     let g_fr = corner(half_wb, half_track);
@@ -454,14 +467,34 @@ pub fn step_vehicle(
     let ground_pitch = ((g_fl + g_fr) / 2.0 - (g_rl + g_rr) / 2.0).atan2(spec.wheelbase);
     let ground_roll = ((g_fr + g_rr) / 2.0 - (g_fl + g_rl) / 2.0).atan2(half_track * 2.0);
     let rest_y = ground_avg + REST_HEIGHT;
+    let ground_vel = if dt > 0.0 {
+        (ground_avg - v.prev_ground_y) / dt
+    } else {
+        0.0
+    };
     if v.grounded {
-        // Launch: the ground fell away under us (ramp lip) while
-        // carrying speed — leave with the slope's vertical
-        // velocity instead of being dragged down the back face.
+        // Launch: crest (ground rising, then falling away
+        // faster than gravity), deck/ramp edge (ground drops
+        // out, flat lip included), or ramp lip at speed —
+        // leave with the slope's vertical velocity instead of
+        // being dragged down the back face / snapped down.
         let ground_drop = v.prev_ground_y - ground_avg;
-        if ground_drop > 0.22 && vf > 7.0 && v.pitch > 0.03 {
+        let crest = vf > 7.0
+            && v.ground_vel > 1.2
+            && ground_vel < v.ground_vel - 9.81 * dt;
+        let edge = ground_drop > 0.35 && vf > 3.0;
+        let lip = ground_drop > 0.22 && vf > 7.0 && v.pitch > 0.03;
+        if crest || edge || lip {
             v.grounded = false;
-            v.vy = (v.pitch.sin() * vf * 0.92).max(2.2);
+            v.vy = if crest {
+                v.ground_vel
+            } else {
+                v.ground_vel.max(if v.pitch > 0.03 {
+                    (v.pitch.sin() * vf * 0.92).max(2.2)
+                } else {
+                    0.0
+                })
+            };
             v.airtime = 0.0;
         } else {
             v.y = rest_y + v.heave;
@@ -469,6 +502,11 @@ pub fn step_vehicle(
         }
     }
     v.prev_ground_y = ground_avg;
+    v.ground_vel = if v.grounded && ground_vel.abs() < 30.0 {
+        ground_vel
+    } else {
+        0.0
+    };
     if !v.grounded {
         v.airtime += dt;
         v.vy -= VEHICLE_GRAVITY * dt;
@@ -541,6 +579,146 @@ pub struct Impact {
     pub normal: (f32, f32),
 }
 
+/// Shared wall response: push out along the contact normal,
+/// kill/reflect the into-surface velocity (restitution 0.22 so
+/// a head-on hit stops), scrub the tangent in proportion to
+/// impact so a glancing scrape slides along the facade instead
+/// of sticking. Returns the into-surface speed (0 = no hit).
+fn resolve_wall_contact(v: &mut Vehicle, nx: f32, nz: f32, penetration: f32) -> f32 {
+    v.x += nx * penetration;
+    v.z += nz * penetration;
+    let into = -(v.vx * nx + v.vz * nz);
+    if into <= 0.0 {
+        return 0.0;
+    }
+    let (tx, tz) = (-nz, nx);
+    let tangent = v.vx * tx + v.vz * tz;
+    let normal_after = into * 0.22;
+    // Tangential scrub scales with impact: a wall scrape keeps
+    // pace, a head-on hit does not.
+    let tangent_after = tangent * (1.0 - 0.45 * clamp(into / 14.0, 0.0, 1.0));
+    v.vx = nx * normal_after + tx * tangent_after;
+    v.vz = nz * normal_after + tz * tangent_after;
+    // Suspension thump on hard hits.
+    if into > 6.0 {
+        v.heave_vel -= (into * 0.012).min(0.5);
+    }
+    into
+}
+
+/// True when (x, z) is inside the polygon (ray cast, either
+/// winding).
+pub fn point_in_polygon(x: f32, z: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().saturating_sub(1);
+    for i in 0..poly.len() {
+        let (xi, zi) = poly[i];
+        let (xj, zj) = poly[j];
+        if (zi > z) != (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Signed distance to the polygon: negative inside, else the
+/// distance to the nearest edge. For placement tests (parked
+/// cars / props must sit clear of footprints).
+pub fn polygon_distance(x: f32, z: f32, poly: &[(f32, f32)]) -> f32 {
+    let mut best = f32::INFINITY;
+    for i in 0..poly.len() {
+        let (ax, az) = poly[i];
+        let (bx, bz) = poly[(i + 1) % poly.len()];
+        let (ex, ez) = (bx - ax, bz - az);
+        let len_sq = ex * ex + ez * ez;
+        let t = if len_sq > 1e-12 {
+            clamp(((x - ax) * ex + (z - az) * ez) / len_sq, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = x - (ax + ex * t);
+        let dz = z - (az + ez * t);
+        best = best.min(dx * dx + dz * dz);
+    }
+    let dist = best.sqrt();
+    if point_in_polygon(x, z, poly) {
+        -dist
+    } else {
+        dist
+    }
+}
+
+/// Two-circle footprint vs footprint polygons (real building
+/// outlines, rotated props/cars). An axis-aligned box around a
+/// rotated footprint both swallows the street beside it
+/// (invisible wall) and, once inset to compensate, lets the
+/// car drive metres into the facade. The polygon is the wall
+/// the player sees. A centre already inside is ejected through
+/// the nearest edge; same slide/stop response as
+/// `collide_aabbs`.
+pub fn collide_polygons(
+    v: &mut Vehicle,
+    spec: &VehicleSpec,
+    polys: &[&[(f32, f32)]],
+) -> Impact {
+    let mut strongest = Impact::default();
+    let (fx, fz) = v.forward();
+    let radius = spec.footprint_radius;
+    for poly in polys {
+        if poly.len() < 3 {
+            continue;
+        }
+        for side in [-1.0f32, 1.0] {
+            let cx = v.x + fx * spec.footprint_offset * side;
+            let cz = v.z + fz * spec.footprint_offset * side;
+            let (mut near_x, mut near_z, mut best_sq) = (0.0, 0.0, f32::INFINITY);
+            for i in 0..poly.len() {
+                let (ax, az) = poly[i];
+                let (bx, bz) = poly[(i + 1) % poly.len()];
+                let (ex, ez) = (bx - ax, bz - az);
+                let len_sq = ex * ex + ez * ez;
+                let t = if len_sq > 1e-12 {
+                    clamp(((cx - ax) * ex + (cz - az) * ez) / len_sq, 0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (px, pz) = (ax + ex * t, az + ez * t);
+                let dist_sq = (cx - px) * (cx - px) + (cz - pz) * (cz - pz);
+                if dist_sq < best_sq {
+                    best_sq = dist_sq;
+                    near_x = px;
+                    near_z = pz;
+                }
+            }
+            let inside = point_in_polygon(cx, cz, poly);
+            let dist = best_sq.sqrt();
+            if !inside && dist >= radius {
+                continue;
+            }
+            let (nx, nz, penetration) = if inside {
+                if dist > 1e-6 {
+                    ((near_x - cx) / dist, (near_z - cz) / dist, dist + radius)
+                } else {
+                    (-fx, -fz, dist + radius)
+                }
+            } else if dist > 1e-6 {
+                ((cx - near_x) / dist, (cz - near_z) / dist, radius - dist)
+            } else {
+                continue;
+            };
+            let into = resolve_wall_contact(v, nx, nz, penetration);
+            if into > strongest.strength {
+                strongest = Impact {
+                    strength: into,
+                    normal: (nx, nz),
+                };
+            }
+        }
+    }
+    strongest
+}
+
 /// Collide the two-circle footprint against axis-aligned boxes
 /// (buildings, barriers) given as (min_x, min_z, max_x, max_z).
 /// Push-out along the smallest penetration, kill/reflect the
@@ -586,38 +764,23 @@ pub fn collide_aabbs(
                     (0.0, 1.0, bottom + radius)
                 }
             };
-            v.x += nx * penetration;
-            v.z += nz * penetration;
-            let into = -(v.vx * nx + v.vz * nz);
-            if into > 0.0 {
-                // Reflect with restitution, scrub the tangent.
-                let tx = -nz;
-                let tz = nx;
-                let tangent = v.vx * tx + v.vz * tz;
-                let normal_after = into * 0.22;
-                // Tangential scrub scales with impact: a wall
-                // scrape keeps pace, a head-on hit does not.
-                let tangent_after = tangent * (1.0 - 0.45 * clamp(into / 14.0, 0.0, 1.0));
-                v.vx = nx * normal_after + tx * tangent_after;
-                v.vz = nz * normal_after + tz * tangent_after;
-                if into > strongest.strength {
-                    strongest = Impact {
-                        strength: into,
-                        normal: (nx, nz),
-                    };
-                }
-                // Suspension thump on hard hits.
-                if into > 6.0 {
-                    v.heave_vel -= (into * 0.012).min(0.5);
-                }
+            let into = resolve_wall_contact(v, nx, nz, penetration);
+            if into > strongest.strength {
+                strongest = Impact {
+                    strength: into,
+                    normal: (nx, nz),
+                };
             }
         }
     }
     strongest
 }
 
-/// Car-vs-car: circle footprint centres (single circle each,
-/// radius = footprint reach) with mass-weighted push-out and an
+/// Car-vs-car on the real two-circle footprints (four circle
+/// pairs). The old single centre circle (reach = radii + 0.9)
+/// fired ~0.6 m before side-by-side bodies touched yet let
+/// nose-to-tail bodies overlap ~1.9 m before contact — both
+/// read as broken collision. Mass-weighted push-out and an
 /// inelastic velocity exchange along the contact normal. Both
 /// cars keep driving afterwards — arcade contact, no spin-out
 /// death spiral. Returns impact strength for the first car.
@@ -627,36 +790,47 @@ pub fn collide_vehicle(
     b: &mut Vehicle,
     spec_b: &VehicleSpec,
 ) -> Impact {
-    let dx = b.x - a.x;
-    let dz = b.z - a.z;
-    let reach = spec_a.footprint_radius + spec_b.footprint_radius + 0.9;
-    let dist_sq = dx * dx + dz * dz;
-    if dist_sq >= reach * reach || dist_sq < 1e-8 {
-        return Impact::default();
+    let (afx, afz) = a.forward();
+    let (bfx, bfz) = b.forward();
+    let reach = spec_a.footprint_radius + spec_b.footprint_radius;
+    let mut strongest = Impact::default();
+    for side_a in [-1.0f32, 1.0] {
+        for side_b in [-1.0f32, 1.0] {
+            let ax = a.x + afx * spec_a.footprint_offset * side_a;
+            let az = a.z + afz * spec_a.footprint_offset * side_a;
+            let bx = b.x + bfx * spec_b.footprint_offset * side_b;
+            let bz = b.z + bfz * spec_b.footprint_offset * side_b;
+            let (dx, dz) = (bx - ax, bz - az);
+            let dist_sq = dx * dx + dz * dz;
+            if dist_sq >= reach * reach || dist_sq < 1e-8 {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let (nx, nz) = (dx / dist, dz / dist);
+            let penetration = reach - dist;
+            let total_mass = spec_a.mass + spec_b.mass;
+            a.x -= nx * penetration * (spec_b.mass / total_mass);
+            a.z -= nz * penetration * (spec_b.mass / total_mass);
+            b.x += nx * penetration * (spec_a.mass / total_mass);
+            b.z += nz * penetration * (spec_a.mass / total_mass);
+            let rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz;
+            if rel >= 0.0 {
+                continue;
+            }
+            let impulse = -rel * 0.72;
+            a.vx -= nx * impulse * (spec_b.mass / total_mass);
+            a.vz -= nz * impulse * (spec_b.mass / total_mass);
+            b.vx += nx * impulse * (spec_a.mass / total_mass);
+            b.vz += nz * impulse * (spec_a.mass / total_mass);
+            if -rel > strongest.strength {
+                strongest = Impact {
+                    strength: -rel,
+                    normal: (-nx, -nz),
+                };
+            }
+        }
     }
-    let dist = dist_sq.sqrt();
-    let (nx, nz) = (dx / dist, dz / dist);
-    let penetration = reach - dist;
-    let total_mass = spec_a.mass + spec_b.mass;
-    let push_a = penetration * (spec_b.mass / total_mass);
-    let push_b = penetration * (spec_a.mass / total_mass);
-    a.x -= nx * push_a;
-    a.z -= nz * push_a;
-    b.x += nx * push_b;
-    b.z += nz * push_b;
-    let rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz;
-    if rel >= 0.0 {
-        return Impact::default();
-    }
-    let impulse = -rel * 0.72;
-    a.vx -= nx * impulse * (spec_b.mass / total_mass) * 2.0 * 0.5;
-    a.vz -= nz * impulse * (spec_b.mass / total_mass) * 2.0 * 0.5;
-    b.vx += nx * impulse * (spec_a.mass / total_mass) * 2.0 * 0.5;
-    b.vz += nz * impulse * (spec_a.mass / total_mass) * 2.0 * 0.5;
-    Impact {
-        strength: -rel,
-        normal: (-nx, -nz),
-    }
+    strongest
 }
 
 /// Near-miss test: passing a traffic car fast and close without
@@ -925,6 +1099,66 @@ mod tests {
     }
 
     #[test]
+    fn slope_gravity_crest_and_deck_edge() {
+        let spec = VehicleSpec::stock();
+        // Coast: uphill bleeds speed, downhill gains (mirror
+        // of the TS underground-test).
+        let coast = |grade: f32| {
+            let mut v = Vehicle::new(0.0, 0.0, 0.0, &spec);
+            v.vz = 20.0;
+            for _ in 0..180 {
+                step_vehicle(
+                    &mut v,
+                    &spec,
+                    &VehicleInput::default(),
+                    &|_x: f32, z: f32| z * grade,
+                    VEHICLE_FIXED_DT,
+                );
+            }
+            v.speed()
+        };
+        assert!(coast(0.10) < coast(0.0) - 2.0, "uphill costs");
+        assert!(coast(-0.10) > coast(0.0) + 1.0, "downhill gains");
+        // Crest at speed launches.
+        let mut v = Vehicle::new(0.0, -60.0, 0.0, &spec);
+        v.vz = 26.0;
+        let gas = VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        };
+        let mut airborne = false;
+        for _ in 0..360 {
+            step_vehicle(
+                &mut v,
+                &spec,
+                &gas,
+                &|_x: f32, z: f32| (12.0 - 0.012 * z * z).max(0.0),
+                VEHICLE_FIXED_DT,
+            );
+            airborne |= !v.grounded;
+        }
+        assert!(airborne, "crest launched the car");
+        // Flat deck edge: falls airborne, lands on the street.
+        let mut d = Vehicle::new(0.0, -20.0, 0.0, &spec);
+        d.vz = 16.0;
+        d.y = 7.42;
+        d.prev_ground_y = 7.0;
+        let mut fell = false;
+        for _ in 0..240 {
+            step_vehicle(
+                &mut d,
+                &spec,
+                &gas,
+                &|_x: f32, z: f32| if z < 0.0 { 7.0 } else { 0.0 },
+                VEHICLE_FIXED_DT,
+            );
+            fell |= !d.grounded && d.y > 2.0;
+        }
+        assert!(fell, "deck edge: airborne fall, not a snap");
+        assert!((d.y - REST_HEIGHT).abs() < 0.3, "landed y {}", d.y);
+    }
+
+    #[test]
     fn building_collision_pushes_out_and_kills_speed() {
         let spec = VehicleSpec::stock();
         let mut v = Vehicle::new(0.0, 0.0, 0.0, &spec);
@@ -1008,6 +1242,75 @@ mod tests {
         assert!(hit.strength > 5.0, "contact happened {}", hit.strength);
         assert!(b.vz > 10.0, "struck car pushed forward {}", b.vz);
         assert!(a.speed() < 34.0);
+    }
+
+    #[test]
+    fn polygon_collision_matches_the_visible_wall() {
+        let spec = VehicleSpec::stock();
+        // L-shaped footprint: the notch (x>10, z>30) is open
+        // street inside the AABB. Driving into the notch must
+        // not hit; driving at a face must stop at the face.
+        let ell: [(f32, f32); 6] = [
+            (0.0, 20.0),
+            (20.0, 20.0),
+            (20.0, 30.0),
+            (10.0, 30.0),
+            (10.0, 40.0),
+            (0.0, 40.0),
+        ];
+        assert!(polygon_distance(15.0, 35.0, &ell) > 0.0, "notch is street");
+        assert!(polygon_distance(5.0, 30.0, &ell) < 0.0, "centre is inside");
+        // Notch pass: southbound at x=15 from z=52, contact
+        // only at the notch floor (z=30), never in the notch.
+        let mut v = Vehicle::new(15.0, 52.0, std::f32::consts::PI, &spec);
+        v.vz = -25.0;
+        let mut hit_in_notch = 0.0f32;
+        for _ in 0..45 {
+            step_vehicle(&mut v, &spec, &VehicleInput { throttle: 0.6, ..Default::default() }, &flat, VEHICLE_FIXED_DT);
+            if v.z > 34.0 {
+                hit_in_notch = hit_in_notch.max(collide_polygons(&mut v, &spec, &[&ell]).strength);
+            } else {
+                collide_polygons(&mut v, &spec, &[&ell]);
+            }
+        }
+        assert_eq!(hit_in_notch, 0.0, "no invisible AABB-corner wall");
+        assert!(v.z < 40.0, "drove into the notch, z {}", v.z);
+        // Face hit: stops outside the footprint, speed killed.
+        let mut w = Vehicle::new(5.0, 0.0, 0.0, &spec);
+        w.vz = 28.0;
+        let mut strongest = 0.0f32;
+        for _ in 0..90 {
+            step_vehicle(&mut w, &spec, &VehicleInput { throttle: 1.0, ..Default::default() }, &flat, VEHICLE_FIXED_DT);
+            strongest = strongest.max(collide_polygons(&mut w, &spec, &[&ell]).strength);
+            assert!(
+                polygon_distance(w.x, w.z, &ell) > -0.01,
+                "never embedded, ({}, {})",
+                w.x, w.z
+            );
+        }
+        assert!(strongest > 10.0, "real impact {strongest}");
+        assert!(w.z < 20.0, "stopped at the face, z {}", w.z);
+    }
+
+    #[test]
+    fn car_vs_car_contacts_at_the_body_not_before() {
+        let spec = VehicleSpec::stock();
+        // Side-by-side with a 0.4 m body gap: no contact.
+        let mut a = Vehicle::new(0.0, 0.0, 0.0, &spec);
+        let mut b = Vehicle::new(2.65, 0.0, 0.0, &spec);
+        a.vz = 20.0;
+        b.vz = 20.0;
+        assert_eq!(collide_vehicle(&mut a, &spec, &mut b, &spec).strength, 0.0);
+        // Nose-to-tail: contact before bodies overlap (centre
+        // gap 4.4 m < body length 4.74 m would already overlap
+        // visually; footprint circles touch at ~4.46 m).
+        let mut c = Vehicle::new(0.0, 0.0, 0.0, &spec);
+        let mut d = Vehicle::new(0.0, 4.4, 0.0, &spec);
+        c.vz = 25.0;
+        d.vz = 5.0;
+        let hit = collide_vehicle(&mut c, &spec, &mut d, &spec);
+        assert!(hit.strength > 5.0, "rear-end contact {}", hit.strength);
+        assert!(d.vz > 5.0, "struck car pushed {}", d.vz);
     }
 
     #[test]

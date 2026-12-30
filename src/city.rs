@@ -65,11 +65,17 @@ pub struct Building {
 
 impl Building {
     pub fn aabb(&self) -> (f32, f32, f32, f32) {
+        // Authored building models are 24x24 m at the wall
+        // plane but ground-floor pilasters/trim reach
+        // x +-12.57, z +-13.2 (measured from the GLBs): the
+        // collider covers the trim the player sees, scaled
+        // with the instance, so the nose stops at the facade
+        // instead of sinking ~1.3 m into it.
         (
-            self.x - self.w / 2.0,
-            self.z - self.d / 2.0,
-            self.x + self.w / 2.0,
-            self.z + self.d / 2.0,
+            self.x - self.w / 2.0 - 0.57 * (self.w / 24.0),
+            self.z - self.d / 2.0 - 1.2 * (self.d / 24.0),
+            self.x + self.w / 2.0 + 0.57 * (self.w / 24.0),
+            self.z + self.d / 2.0 + 1.2 * (self.d / 24.0),
         )
     }
 }
