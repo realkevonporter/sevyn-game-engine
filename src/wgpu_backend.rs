@@ -275,15 +275,15 @@ fn fs_main_color(in: VsOut) -> vec4<f32> {
     let halo = (pow(clamp(1.0 - moon_d, 0.0, 1.0), 6.0) * 0.35
       + pow(clamp(1.0 - moon_d * 0.55, 0.0, 1.0), 3.0) * 0.10) * clear;
     rgb += vec3<f32>(0.80, 0.86, 1.0) * halo;
-    if (moon_d < 0.045) {
-      let limb = sqrt(max(1.0 - pow(moon_d / 0.045, 2.0), 0.0));
+    if (moon_d < 0.018) {
+      let limb = sqrt(max(1.0 - pow(moon_d / 0.018, 2.0), 0.0));
       let maria = grain(mp * 90.0);
       let disc = (0.72 + 0.28 * limb) * (0.88 + 0.12 * maria);
       rgb = mix(rgb, vec3<f32>(0.93, 0.95, 1.0) * disc, clear);
     }
     // Cloud shading: dark bodies, warm city-lit bellies.
     if (cloud > 0.001) {
-      var cloud_rgb = mix(vec3<f32>(0.016, 0.022, 0.045),
+      var cloud_rgb = mix(vec3<f32>(0.016, 0.022, 0.018),
         vec3<f32>(0.30, 0.19, 0.11), clamp(glow * 1.4, 0.0, 1.0));
       cloud_rgb += vec3<f32>(0.05, 0.06, 0.08) * max(cloud_n - 0.5, 0.0);
       rgb = mix(rgb, cloud_rgb, cloud * 0.85);
@@ -322,7 +322,7 @@ fn fs_main_color(in: VsOut) -> vec4<f32> {
     } else {
       rgb = mix(rgb, dark, stripe * 0.82);
     }
-    let frame = step(in.uv.x, 0.045) + step(0.955, in.uv.x)
+    let frame = step(in.uv.x, 0.018) + step(0.955, in.uv.x)
       + step(in.uv.y, 0.07) + step(0.93, in.uv.y);
     rgb *= 1.0 - clamp(frame, 0.0, 1.0) * 0.30;
   } else if (mat == 9) {
@@ -1351,7 +1351,7 @@ fn env_color(dir: vec3<f32>) -> vec3<f32> {
   neon += vec3<f32>(0.85, 0.62, 0.34)
     * step(0.93, win) * win_band * 0.55;
   let zenith = vec3<f32>(0.022, 0.036, 0.085);
-  let ground = vec3<f32>(0.030, 0.032, 0.045);
+  let ground = vec3<f32>(0.030, 0.032, 0.018);
   var col = mix(ground, zenith, smoothstep(-0.25, 0.6, dir.y));
   col += neon * horizon * 0.85;
   return col;
@@ -6430,7 +6430,7 @@ mod tests {
             .render_frame(&[], &draws, Some(camera), &base, 480, 300)
             .expect("dry render");
         let mut wet = base.clone();
-        wet.fog_color = [0.030, 0.045, 0.095];
+        wet.fog_color = [0.030, 0.018, 0.095];
         wet.fog_density = 0.006;
         wet.wetness = 0.92;
         wet.bloom = 0.6;
@@ -7611,7 +7611,7 @@ mod tests {
                 range: 45.0,
                 cast_shadow: false,
             }],
-            fog_color: [0.030, 0.045, 0.095],
+            fog_color: [0.030, 0.018, 0.095],
             fog_density: 0.012,
             fog_height_falloff: 0.08,
             wetness: 0.0, // planar isolated off
