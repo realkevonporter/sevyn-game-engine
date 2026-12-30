@@ -1251,3 +1251,19 @@ paint PBR. Generic roundel badge — no Honda logo/trademark.
 Tris: hero 11,208 / lod1 2,496 / lod2 1,098; wheel
 4,348 / 1,492 / 504. GF65 proof owed after pin bump (look,
 perf, wheel fitment at the real track).
+
+## v0.26.1 — wheel annulus fix (no more black discs)
+
+Every wheel (wheel-0..4, all LODs) read as an opaque black
+disc: tire/rim/brake were capped cylinders, and the sidewall
+cap fan sat in front of the spokes (rim-barrel cap in front
+of the brake). New `annulus_x` builder primitive — outer +
+inner barrel and annular side faces, centre open — now
+builds tire, rim barrel/lip, brake disc, tread grooves,
+sidewall shoulder rings, turbine ring and the dish ring
+(dish windows are real gaps between broad spokes). Spokes,
+machined face plates and brake discs are visible again.
+Regression test `wheels_are_annuli_not_black_discs` asserts
+no sidewall/barrel/brake vertex near the axis and spoke-face
+geometry present on every wheel LOD. GLBs regenerated.
+GF65 proof owed after pin bump + Underground publish.
