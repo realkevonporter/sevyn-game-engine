@@ -2930,6 +2930,1372 @@ fn car_glb(style: u8, lod: u8) -> Vec<u8> {
     b.finish(&name, car_materials())
 }
 
+/// 2013 Honda Accord EX-L sedan hero car (Kevon 2026-12-30:
+/// "Underground cars don't look real, design the main car as a
+/// 2013 Honda Accord EX-L"). Authored to the real car's
+/// published dimensions, nose +Z, origin at ground centre
+/// between the axles (front axle z = +wheelbase/2). The shape
+/// cues are the 9th-generation sedan's: chrome grille bar over
+/// a mesh grille, swept projector headlights with an LED DRL
+/// strip, fog lamps, sculpted hood character lines, fastback-
+/// ish greenhouse with chrome window surround, body-colour
+/// mirrors with turn signals, chrome door handles, a character
+/// crease through the handles, wrap-around taillights joined
+/// by a chrome trunk bar, dual exhaust, shark-fin antenna,
+/// panel gaps, and a leather interior visible through tinted
+/// glass. The badge is a generic roundel — no Honda logo or
+/// other trademark is reproduced. Wheels are the separate
+/// `wheel-4` model (EX-L 17-inch split-spoke alloy) so they
+/// spin/steer and swap in the garage like the other wheels.
+pub const ACCORD_LENGTH_M: f32 = 4.862;
+pub const ACCORD_WIDTH_M: f32 = 1.849; // body, mirrors excluded
+pub const ACCORD_HEIGHT_M: f32 = 1.466;
+pub const ACCORD_WHEELBASE_M: f32 = 2.776;
+pub const ACCORD_TIRE_OD_M: f32 = 0.668; // P215/55R17
+pub const ACCORD_RIM_DIAMETER_M: f32 = 0.4318; // 17 inch
+pub const ACCORD_FRONT_AXLE_Z: f32 = ACCORD_WHEELBASE_M / 2.0;
+pub const ACCORD_REAR_AXLE_Z: f32 = -ACCORD_WHEELBASE_M / 2.0;
+
+const M_LEATHER: usize = 10;
+const M_AMBER: usize = 11;
+const M_WOOD: usize = 12;
+
+fn accord_materials() -> Vec<GlbMaterial> {
+    let mut mats = car_materials();
+    // Clearcoat-look paint: the paint slot already gets the
+    // renderer's clearcoat lobe; raise the metallic factor and
+    // drop roughness so the flake MR map (rough ~0.24-0.38,
+    // metal ~0.16) lands at a glossy metallic-paint response
+    // instead of the flatter generic-car finish.
+    mats[M_PAINT].metallic = 0.55;
+    mats[M_PAINT].roughness = 0.82;
+    // Deeper glass tint than the generic cars: the EX-L cabin
+    // reads through it, but the glass itself stays dark.
+    mats[M_GLASS].base_color = [0.28, 0.38, 0.54, 0.70];
+    mats[M_GLASS].roughness = 0.06;
+    // Chrome trim (grille bar, window surround, handles) at a
+    // lower metallic factor so it reads silver in the night
+    // env instead of going black between reflections.
+    mats[M_CHROME].base_color = [0.86, 0.88, 0.92, 1.0];
+    mats[M_CHROME].metallic = 0.60;
+    mats[M_CHROME].roughness = 0.22;
+    // EX-L ivory leather (visible through the tint), amber
+    // indicators, and the EX-L woodgrain dash/console trim.
+    mats.push(mat("leather", [0.62, 0.50, 0.36, 1.0], 0.0, 0.72));
+    mats.push(emissive_mat(
+        "amber",
+        [0.45, 0.16, 0.02, 1.0],
+        [1.9, 0.62, 0.08],
+    ));
+    mats.push(mat("wood-trim", [0.23, 0.12, 0.06, 1.0], 0.1, 0.32));
+    mats
+}
+
+/// Lower-body loft stations: (z, half width, bottom y, crease
+/// y, beltline y, deck/hood crown y, crown half width). Max
+/// half width 0.9245 = 1.849 m body width; nose bumper z = +2.338 and
+/// tail bumper z = -2.524 give the 4.862 m length on the 2.776 m
+/// wheelbase (0.950 m front overhang, 1.136 m rear). Bottom y
+/// rises on a 0.30 m circle around each axle so the arch lip
+/// clears the 0.334 m tire radius with a stock gap.
+const ACCORD_STATIONS: [[f32; 7]; 28] = [
+    [-2.490, 0.795, 0.320, 0.760, 0.880, 1.015, 0.600],
+    [-2.470, 0.865, 0.260, 0.790, 0.915, 1.055, 0.660],
+    [-2.340, 0.900, 0.205, 0.815, 0.945, 1.080, 0.695],
+    [-2.120, 0.916, 0.175, 0.835, 0.962, 1.098, 0.710],
+    [-1.920, 0.923, 0.165, 0.845, 0.970, 1.105, 0.715],
+    [-1.780, 0.9245, 0.200, 0.850, 0.972, 1.100, 0.715],
+    [-1.688, 0.9245, 0.334, 0.855, 0.975, 1.095, 0.710],
+    [-1.588, 0.9245, 0.558, 0.860, 0.978, 1.090, 0.710],
+    [-1.388, 0.9245, 0.634, 0.865, 0.980, 1.085, 0.705],
+    [-1.188, 0.9245, 0.558, 0.865, 0.980, 1.080, 0.705],
+    [-1.088, 0.922, 0.334, 0.860, 0.978, 1.075, 0.705],
+    [-0.988, 0.920, 0.200, 0.855, 0.975, 1.070, 0.700],
+    [-0.700, 0.918, 0.165, 0.850, 0.972, 0.998, 0.700],
+    [-0.300, 0.916, 0.160, 0.845, 0.968, 0.995, 0.700],
+    [0.100, 0.916, 0.160, 0.840, 0.965, 0.995, 0.705],
+    [0.550, 0.918, 0.160, 0.840, 0.962, 1.005, 0.700],
+    [0.850, 0.920, 0.170, 0.835, 0.955, 1.000, 0.695],
+    [0.988, 0.922, 0.200, 0.830, 0.950, 0.985, 0.690],
+    [1.088, 0.923, 0.334, 0.830, 0.948, 0.975, 0.685],
+    [1.188, 0.924, 0.558, 0.828, 0.945, 0.965, 0.680],
+    [1.388, 0.924, 0.634, 0.825, 0.940, 0.950, 0.670],
+    [1.588, 0.922, 0.558, 0.820, 0.932, 0.925, 0.660],
+    [1.688, 0.920, 0.334, 0.815, 0.925, 0.905, 0.650],
+    [1.788, 0.916, 0.200, 0.805, 0.912, 0.880, 0.635],
+    [1.950, 0.905, 0.170, 0.790, 0.890, 0.845, 0.610],
+    [2.100, 0.888, 0.165, 0.765, 0.860, 0.810, 0.580],
+    [2.240, 0.862, 0.170, 0.730, 0.820, 0.775, 0.540],
+    [2.300, 0.815, 0.240, 0.680, 0.760, 0.735, 0.500],
+];
+
+/// Piecewise-linear station column (1 = half width, 3 = crease
+/// y, 5 = crown y) at an arbitrary z — panel-gap, crease and
+/// handle geometry hugs the loft instead of floating off it.
+fn accord_station_at(z: f32, col: usize) -> f32 {
+    let s = &ACCORD_STATIONS;
+    if z <= s[0][0] {
+        return s[0][col];
+    }
+    for pair in s.windows(2) {
+        if z <= pair[1][0] {
+            let t = (z - pair[0][0]) / (pair[1][0] - pair[0][0]);
+            return pair[0][col] + (pair[1][col] - pair[0][col]) * t;
+        }
+    }
+    s[s.len() - 1][col]
+}
+
+/// Body surface |x| at (z, y), approximated from the profile
+/// shape: tucked rocker, max width at the crease, tumblehome
+/// above the beltline.
+fn accord_flank_x(z: f32, y: f32) -> f32 {
+    let w = accord_station_at(z, 1);
+    let crease = accord_station_at(z, 3);
+    let belt = accord_station_at(z, 4);
+    let f = if y < 0.42 {
+        0.925
+    } else if y < crease - 0.16 {
+        0.925 + 0.065 * ((y - 0.42) / (crease - 0.58).max(0.05)).clamp(0.0, 1.0)
+    } else if y <= crease + 0.03 {
+        1.0
+    } else if y <= belt {
+        0.992 - 0.027 * ((y - crease) / (belt - crease).max(0.05)).clamp(0.0, 1.0)
+    } else {
+        0.94
+    };
+    w * f + 0.003
+}
+
+/// 12-point Accord half-profile: tucked rocker, lower-flank
+/// sculpt, max width just under the character crease, crease
+/// pinch, beltline shoulder, tumblehome to a crowned
+/// hood/deck. `top` is the crown height (no overshoot, so the
+/// authored heights are the real heights).
+fn accord_profile(st: [f32; 7]) -> Vec<(f32, f32)> {
+    let (_, w, bot, crease, belt, top, th) = (st[0], st[1], st[2], st[3], st[4], st[5], st[6]);
+    vec![
+        (0.0, bot),
+        (w * 0.52, bot),
+        (w * 0.83, bot + 0.02),
+        (w * 0.955, bot + (crease - bot) * 0.42),
+        (w * 0.992, crease - 0.085),
+        (w, crease - 0.012),
+        (w * 0.990, crease + 0.028),
+        (w * 0.965, belt),
+        (th + 0.095, belt + (top - belt) * 0.45),
+        (th + 0.015, belt + (top - belt) * 0.82),
+        (th * 0.60, top - 0.004),
+        (0.0, top),
+    ]
+}
+
+/// LOD section handling for the Accord lofts: hero densifies
+/// (midpoint sections, full profile); lod1 keeps every station
+/// (arch shape survives) with a decimated profile; lod2 keeps
+/// a station subset (arch centres, nose and tail included)
+/// with a further decimated profile.
+fn accord_sections(
+    sections: Vec<(f32, Vec<(f32, f32)>)>,
+    lod: u8,
+    lod1_profile: &[usize],
+    lod2_profile: &[usize],
+    lod1_stations: &[usize],
+    lod2_stations: &[usize],
+) -> Vec<(f32, Vec<(f32, f32)>)> {
+    let decimate = |sections: Vec<(f32, Vec<(f32, f32)>)>, keep: &[usize]| {
+        sections
+            .into_iter()
+            .map(|(z, profile)| {
+                (
+                    z,
+                    keep.iter()
+                        .filter(|i| **i < profile.len())
+                        .map(|i| profile[*i])
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    match lod {
+        0 => lod_sections(sections, 0),
+        1 => {
+            let kept: Vec<_> = if lod1_stations.is_empty() {
+                sections
+            } else {
+                sections
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| lod1_stations.contains(i))
+                    .map(|(_, s)| s)
+                    .collect()
+            };
+            decimate(kept, lod1_profile)
+        }
+        _ => {
+            let kept: Vec<_> = sections
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| lod2_stations.contains(i))
+                .map(|(_, s)| s)
+                .collect();
+            decimate(kept, lod2_profile)
+        }
+    }
+}
+
+/// EX-L leather interior: bolstered front buckets, rear bench,
+/// dual-screen centre stack (the 9th-gen Accord's signature
+/// dash), wood trim, 3-spoke steering wheel, console + shifter,
+/// door cards. Hero gets stitching/vents/buttons; lod1 keeps
+/// the shapes that read through tint; lod2 silhouettes only.
+fn accord_interior(b: &mut Builder, lod: u8) {
+    let hero = lod == 0;
+    let far = lod == 2;
+    b.box_part(M_INTERIOR, [0.0, 0.50, -0.15], [1.46, 0.10, 2.45]); // floor tub
+                                                                    // Dash: broad tapered slab + cowl top, dual screens.
+    b.box_taper(
+        M_INTERIOR,
+        [0.0, 0.88, 0.58],
+        [1.44, 0.30, 0.44],
+        [0.94, 0.72],
+    );
+    if !far {
+        b.box_part(M_DARK, [0.0, 1.005, 0.50], [0.34, 0.16, 0.04]); // upper display
+        b.box_part(M_DARK, [0.0, 0.86, 0.42], [0.30, 0.17, 0.04]); // lower touchscreen
+        if hero {
+            b.box_part(M_WOOD, [0.0, 0.765, 0.42], [0.34, 0.045, 0.04]); // wood strip
+        }
+        b.box_part(M_INTERIOR, [0.0, 0.62, 0.02], [0.30, 0.26, 1.05]); // console
+        if hero {
+            b.box_part(M_WOOD, [0.0, 0.76, 0.02], [0.26, 0.03, 0.95]); // console wood
+        }
+    }
+    // Front leather buckets + rear bench.
+    for sx in [-0.38f32, 0.38] {
+        b.box_taper(
+            M_LEATHER,
+            [sx, 0.63, -0.10],
+            [0.56, 0.17, 0.56],
+            [0.86, 0.86],
+        );
+        b.box_rot(
+            M_LEATHER,
+            [sx, 0.94, -0.44],
+            [0.56, 0.72, 0.16],
+            [-0.28, 0.0, 0.0],
+        );
+        b.box_part(M_LEATHER, [sx, 1.27, -0.57], [0.29, 0.17, 0.12]); // headrest
+        if hero {
+            for side in [-1.0f32, 1.0] {
+                b.box_rot(
+                    M_LEATHER,
+                    [sx + side * 0.27, 0.71, -0.10],
+                    [0.09, 0.17, 0.52],
+                    [0.0, 0.0, side * 0.35],
+                ); // cushion bolster
+                b.box_rot(
+                    M_LEATHER,
+                    [sx + side * 0.27, 0.97, -0.47],
+                    [0.09, 0.60, 0.14],
+                    [-0.28, 0.0, side * 0.30],
+                ); // back bolster
+                b.cylinder_y(
+                    M_CHROME,
+                    [sx + side * 0.09, 1.19, -0.55],
+                    0.013,
+                    0.013,
+                    0.10,
+                    8,
+                ); // headrest post
+            }
+            // Cushion/back stitching seams.
+            for i in 0..3 {
+                b.box_part(
+                    M_WOOD,
+                    [sx, 0.725, -0.28 + i as f32 * 0.18],
+                    [0.44, 0.010, 0.016],
+                );
+                b.box_rot(
+                    M_WOOD,
+                    [sx, 0.82 + i as f32 * 0.19, -0.375 - i as f32 * 0.055],
+                    [0.44, 0.016, 0.010],
+                    [-0.28, 0.0, 0.0],
+                );
+            }
+        }
+    }
+    b.box_part(M_LEATHER, [0.0, 0.66, -0.98], [1.36, 0.20, 0.46]); // rear cushion
+    b.box_rot(
+        M_LEATHER,
+        [0.0, 0.94, -1.22],
+        [1.36, 0.52, 0.15],
+        [-0.24, 0.0, 0.0],
+    );
+    if !far {
+        for x in [-0.44f32, 0.0, 0.44] {
+            b.box_part(M_LEATHER, [x, 1.20, -1.30], [0.29, 0.15, 0.11]);
+        }
+        if hero {
+            b.box_taper(
+                M_LEATHER,
+                [0.0, 0.79, -0.98],
+                [0.34, 0.09, 0.42],
+                [0.9, 0.9],
+            );
+        }
+    }
+    if far {
+        return;
+    }
+    // Steering wheel: rim ring + 3 spokes + hub, left-hand drive.
+    let rim_segs = if hero { 16 } else { 8 };
+    for i in 0..rim_segs {
+        let a = i as f32 / rim_segs as f32 * std::f32::consts::TAU;
+        b.box_rot(
+            M_DARK,
+            [-0.38 + a.cos() * 0.185, 0.97 + a.sin() * 0.185, 0.34],
+            [0.042, 0.095, 0.042],
+            [0.0, 0.0, a],
+        );
+    }
+    b.box_part(M_DARK, [-0.38, 0.97, 0.355], [0.34, 0.045, 0.035]); // spoke bar
+    b.box_rot(
+        M_DARK,
+        [-0.38, 0.875, 0.355],
+        [0.05, 0.16, 0.035],
+        [0.0, 0.0, 0.0],
+    );
+    b.cylinder_z(M_DARK, [-0.38, 0.97, 0.36], 0.062, 0.055, 14); // hub
+    if hero {
+        b.cylinder_z(M_DARK, [-0.38, 0.97, 0.45], 0.032, 0.20, 8); // column
+    }
+    if hero {
+        for sx in [-1.0f32, 1.0] {
+            b.box_part(
+                M_CHROME,
+                [-0.38 + sx * 0.125, 0.97, 0.345],
+                [0.07, 0.035, 0.018],
+            ); // wheel buttons
+        }
+        // Dash vents, cluster hood, glovebox seam, pedals.
+        for vx in [-0.58f32, -0.21, 0.21, 0.58] {
+            b.box_part(M_DARK, [vx, 0.965, 0.42], [0.19, 0.085, 0.035]);
+            for i in 0..3 {
+                b.box_part(
+                    M_CHROME,
+                    [vx, 0.945 + i as f32 * 0.02, 0.44],
+                    [0.17, 0.007, 0.010],
+                );
+            }
+        }
+        b.box_taper(M_DARK, [-0.38, 1.03, 0.46], [0.42, 0.07, 0.22], [0.85, 0.8]);
+        b.box_part(M_DARK, [0.40, 0.80, 0.40], [0.52, 0.018, 0.03]);
+        for px in [-0.50f32, -0.38, -0.25] {
+            b.box_rot(
+                M_CHROME,
+                [px, 0.58, 0.40],
+                [0.085, 0.15, 0.022],
+                [0.5, 0.0, 0.0],
+            );
+        }
+        // Console buttons + shifter + cupholders.
+        for i in 0..8 {
+            let x = -0.075 + (i % 4) as f32 * 0.05;
+            let z = 0.24 - (i / 4) as f32 * 0.08;
+            b.box_part(M_CHROME, [x, 0.782, z], [0.034, 0.012, 0.042]);
+        }
+        b.cylinder_y(M_DARK, [0.0, 0.83, -0.02], 0.020, 0.020, 0.15, 10);
+        b.box_part(M_LEATHER, [0.0, 0.925, -0.02], [0.065, 0.065, 0.105]);
+        for cz in [-0.28f32, -0.44] {
+            b.cylinder_y(M_DARK, [0.0, 0.778, cz], 0.042, 0.042, 0.012, 14);
+        }
+        // Door cards: leather panel, wood strip, armrest,
+        // speaker, pull handle (front + rear doors).
+        for sx in [-1.0f32, 1.0] {
+            for (dz, len) in [(0.12f32, 0.92f32), (-0.78, 0.78)] {
+                b.box_part(M_LEATHER, [sx * 0.71, 0.72, dz], [0.05, 0.42, len]);
+                b.box_part(M_WOOD, [sx * 0.675, 0.90, dz], [0.03, 0.045, len * 0.9]);
+                b.box_part(
+                    M_LEATHER,
+                    [sx * 0.665, 0.78, dz - 0.05],
+                    [0.07, 0.06, len * 0.55],
+                );
+                b.box_part(
+                    M_CHROME,
+                    [sx * 0.67, 0.855, dz - len * 0.28],
+                    [0.028, 0.028, 0.20],
+                );
+            }
+            b.cylinder_x(M_DARK, [sx * 0.68, 0.56, 0.42], 0.105, 0.035, 16);
+        }
+        // Rear-view mirror + visors.
+        b.box_part(M_DARK, [0.0, 1.30, 0.30], [0.30, 0.095, 0.028]);
+        b.box_part(M_CHROME, [0.0, 1.30, 0.282], [0.28, 0.08, 0.010]);
+        for sx in [-1.0f32, 1.0] {
+            b.box_rot(
+                M_LEATHER,
+                [sx * 0.36, 1.320, 0.34],
+                [0.42, 0.018, 0.17],
+                [0.32, 0.0, 0.0],
+            );
+        }
+    }
+}
+
+/// The Accord hero car at `lod` 0 (hero), 1 (traffic) or
+/// 2 (far). Same budgets as the generic cars: hero 8-13k tris,
+/// lod1 ~2.2k, lod2 ~1k, paint/neon slots on every LOD.
+fn accord_glb(lod: u8) -> Vec<u8> {
+    let hero = lod == 0;
+    let far = lod == 2;
+    // Round-detail segment count by LOD (lamp bowls, badges,
+    // exhaust tips): hero smooth, traffic/far cheap.
+    let cyl = if hero {
+        18
+    } else if far {
+        8
+    } else {
+        10
+    };
+    let mut b = Builder::default();
+
+    // Interior first (drawn before the glass prim).
+    accord_interior(&mut b, lod);
+
+    // --- Lofted lower body on the real stations ---
+    let body_sections: Vec<(f32, Vec<(f32, f32)>)> = ACCORD_STATIONS
+        .iter()
+        .map(|st| (st[0], accord_profile(*st)))
+        .collect();
+    b.loft(
+        M_PAINT,
+        &accord_sections(
+            body_sections,
+            lod,
+            &[0, 3, 5, 7, 9, 11],
+            &[0, 3, 6, 9, 11],
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                25, 26, 27,
+            ],
+            &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 27],
+        ),
+    );
+    // Underbody + arch tubs (dark, behind the wheels).
+    b.box_part(M_DARK, [0.0, 0.185, -0.05], [1.52, 0.20, 4.15]);
+    for (x, z) in [
+        (-0.71, ACCORD_FRONT_AXLE_Z),
+        (0.71, ACCORD_FRONT_AXLE_Z),
+        (-0.71, ACCORD_REAR_AXLE_Z),
+        (0.71, ACCORD_REAR_AXLE_Z),
+    ] {
+        b.box_part(M_DARK, [x, 0.36, z], [0.20, 0.62, 0.80]);
+    }
+    // Body-colour arch lips following the arch circle; hero
+    // adds a dark liner arc inside each lip.
+    for sx in [-1.0f32, 1.0] {
+        for az in [ACCORD_FRONT_AXLE_Z, ACCORD_REAR_AXLE_Z] {
+            let steps = if hero {
+                13
+            } else if far {
+                4
+            } else {
+                5
+            };
+            for i in 0..steps {
+                let a = (i as f32 / (steps - 1) as f32) * std::f32::consts::PI;
+                let (y, z) = (0.334 + a.sin() * 0.395, az + a.cos() * 0.395);
+                if hero {
+                    b.box_rot(
+                        M_PAINT,
+                        [sx * 0.905, y, z],
+                        [0.045, 0.075, 0.20],
+                        [a - std::f32::consts::FRAC_PI_2, 0.0, 0.0],
+                    );
+                    b.box_rot(
+                        M_DARK,
+                        [sx * 0.845, y - 0.015, z],
+                        [0.05, 0.06, 0.18],
+                        [a - std::f32::consts::FRAC_PI_2, 0.0, 0.0],
+                    );
+                } else {
+                    b.flank_quad(M_PAINT, sx, 0.926, y - 0.035, y + 0.035, z - 0.09, z + 0.09);
+                }
+            }
+        }
+    }
+
+    // --- Greenhouse: fastback-ish cabin loft + paint roof ---
+    // (z, half width, base y, crown y); crown max 1.466 = the
+    // real height (cabin_profile crowns +0.016 over `top`).
+    let cabin_raw: [(f32, f32, f32, f32); 9] = [
+        (-1.80, 0.655, 0.985, 1.045),
+        (-1.56, 0.760, 0.968, 1.205),
+        (-1.26, 0.795, 0.962, 1.340),
+        (-0.90, 0.810, 0.958, 1.412),
+        (-0.45, 0.815, 0.955, ACCORD_HEIGHT_M - 0.016),
+        (0.00, 0.810, 0.955, 1.438),
+        (0.38, 0.790, 0.958, 1.352),
+        (0.68, 0.750, 0.965, 1.150),
+        (0.88, 0.700, 0.975, 0.995),
+    ];
+    let cabin_sections: Vec<(f32, Vec<(f32, f32)>)> = cabin_raw
+        .iter()
+        .map(|(z, w, base, top)| (*z, cabin_profile(*w, *base, *top)))
+        .collect();
+    // Paint roof slab over the glass crown (sunroof inset on
+    // hero/lod1), before glass so glass draws last.
+    let roof_raw: [(f32, f32); 6] = [
+        (-1.30, 1.352),
+        (-0.90, 1.424),
+        (-0.45, ACCORD_HEIGHT_M - 0.004),
+        (0.00, 1.450),
+        (0.34, 1.372),
+        (0.52, 1.265),
+    ];
+    let roof_sections: Vec<(f32, Vec<(f32, f32)>)> = roof_raw
+        .iter()
+        .map(|(z, y)| {
+            (
+                *z,
+                vec![
+                    (0.0, *y - 0.065),
+                    (0.46, *y - 0.065),
+                    (0.58, *y - 0.040),
+                    (0.63, *y - 0.004),
+                    (0.58, *y + 0.002),
+                    (0.36, *y + 0.004),
+                    (0.0, *y + 0.004),
+                ],
+            )
+        })
+        .collect();
+    b.loft(
+        M_PAINT,
+        &accord_sections(roof_sections, lod, &[0, 3, 6], &[0, 3, 6], &[], &[0, 2, 4, 5]),
+    );
+    if !far {
+        // EX-L sunroof: dark glass panel lofted along the roof
+        // crown (a flat slab would poke through the curved
+        // roof), over a slightly wider dark frame.
+        let sun_layers: &[(usize, f32, f32)] = if hero {
+            &[(M_DARK, 0.43, -0.008), (M_GLASS, 0.39, -0.002)]
+        } else {
+            &[(M_GLASS, 0.40, -0.004)]
+        };
+        for (mat, half_w, lift) in sun_layers.iter().copied() {
+            let sun_sections: Vec<(f32, Vec<(f32, f32)>)> =
+                [(-0.34, 1.458), (-0.05, 1.452), (0.22, 1.408), (0.38, 1.360)]
+                    .iter()
+                    .map(|(z, y)| {
+                        (
+                            *z,
+                            vec![
+                                (0.0, *y - 0.012 + lift),
+                                (half_w * 0.92, *y - 0.012 + lift),
+                                (half_w, *y - 0.002 + lift),
+                                (half_w * 0.88, *y + 0.004 + lift),
+                                (0.0, *y + 0.006 + lift),
+                            ],
+                        )
+                    })
+                    .collect();
+            b.loft(mat, &sun_sections);
+        }
+    }
+    // Shark-fin antenna on the rear roof (top stays under the
+    // 1.466 m roof crown).
+    b.box_taper(
+        M_PAINT,
+        [0.0, 1.415, -1.18],
+        [0.045, 0.095, 0.26],
+        [0.35, 0.30],
+    );
+
+    // Pillars + chrome window surround.
+    for sx in [-1.0f32, 1.0] {
+        // A-pillar (paint) along the windshield edge.
+        b.box_rot(
+            M_PAINT,
+            [sx * 0.735, 1.18, 0.55],
+            [0.052, 0.58, 0.070],
+            [-0.72, 0.0, sx * 0.10],
+        );
+        // C-pillar (paint, broad fastback sweep).
+        b.box_rot(
+            M_PAINT,
+            [sx * 0.745, 1.16, -1.44],
+            [0.062, 0.50, 0.17],
+            [0.70, 0.0, sx * 0.07],
+        );
+        if !far {
+            // B-pillar (black) + rear quarter divider.
+            b.box_part(M_DARK, [sx * 0.812, 1.19, -0.30], [0.028, 0.44, 0.065]);
+            if hero {
+                b.box_rot(
+                    M_DARK,
+                    [sx * 0.798, 1.17, -1.08],
+                    [0.026, 0.42, 0.05],
+                    [0.25, 0.0, 0.0],
+                );
+            }
+        }
+        // Chrome surround: beltline strip + upper arc segments
+        // following the glasshouse crown down the C-pillar.
+        if far {
+            b.flank_quad(M_CHROME, sx, 0.820, 0.956, 0.988, -1.51, 0.67);
+        } else {
+            b.box_part(M_CHROME, [sx * 0.818, 0.972, -0.42], [0.024, 0.032, 2.18]);
+        }
+        let arc_steps = if hero {
+            14
+        } else if far {
+            4
+        } else {
+            6
+        };
+        // Crown edge points (z, y) traced over the glasshouse:
+        // A-pillar top, roof rail, fastback C-pillar sweep
+        // down to the beltline.
+        let arc: [(f32, f32); 8] = [
+            (0.52, 1.290),
+            (0.30, 1.360),
+            (0.00, 1.415),
+            (-0.45, 1.440),
+            (-0.90, 1.400),
+            (-1.26, 1.325),
+            (-1.50, 1.200),
+            (-1.62, 1.050),
+        ];
+        for i in 0..arc_steps {
+            let t = i as f32 / (arc_steps - 1) as f32;
+            let z = 0.52 - t * 2.14;
+            let mut y = arc[arc.len() - 1].1;
+            for pair in arc.windows(2) {
+                if z <= pair[0].0 && z >= pair[1].0 {
+                    let k = (pair[0].0 - z) / (pair[0].0 - pair[1].0);
+                    y = pair[0].1 + (pair[1].1 - pair[0].1) * k;
+                    break;
+                }
+            }
+            let x = 0.700
+                + 0.080 * ((t - 0.78) / 0.22).clamp(0.0, 1.0).powi(2)
+                + 0.040 * ((0.18 - t) / 0.18).clamp(0.0, 1.0).powi(2);
+            b.flank_quad(M_CHROME, sx, x, y - 0.016, y + 0.016, z - 0.085, z + 0.085);
+        }
+    }
+    // Cowl panel + wipers resting at the windshield base.
+    if !far {
+        b.box_part(M_DARK, [0.0, 0.995, 0.86], [1.34, 0.035, 0.20]);
+    }
+    if hero {
+        for sx in [-0.34f32, 0.34] {
+            b.box_rot(
+                M_DARK,
+                [sx, 1.025, 0.80],
+                [0.032, 0.018, 0.50],
+                [0.62, sx * 0.38, 0.0],
+            );
+        }
+    }
+
+    // --- Front fascia: chrome grille bar + mesh, projector
+    // headlights with LED DRL, fog lamps, lower intake ---
+    // Grille recess + mesh (flat strips read as mesh at any LOD).
+    b.box_taper(
+        M_PAINT,
+        [0.0, 0.400, 2.285],
+        [1.66, 0.34, 0.10],
+        [0.96, 0.7],
+    ); // bumper face
+    if !far {
+        b.box_taper(
+            M_DARK,
+            [0.0, 0.190, 2.270],
+            [1.52, 0.13, 0.10],
+            [0.94, 0.65],
+        ); // lower valance
+    }
+    b.box_taper(M_DARK, [0.0, 0.655, 2.285], [1.08, 0.27, 0.07], [0.92, 0.6]);
+    let mesh_v = if hero {
+        27
+    } else if far {
+        7
+    } else {
+        11
+    };
+    for i in 0..mesh_v {
+        let x = -0.50 + i as f32 * (1.0 / (mesh_v - 1) as f32);
+        b.plane_z(M_CHROME, [x, 0.645, 2.322], 0.014, 0.22);
+    }
+    let mesh_h = if hero {
+        6
+    } else if far {
+        2
+    } else {
+        3
+    };
+    for i in 0..mesh_h {
+        let y = 0.555 + i as f32 * (0.19 / (mesh_h - 1).max(1) as f32);
+        b.plane_z(M_DARK, [0.0, y, 2.324], 1.02, 0.014);
+    }
+    // The signature chrome grille bar: two angled wings
+    // meeting at the generic roundel badge (no trademark).
+    for sx in [-1.0f32, 1.0] {
+        b.box_rot(
+            M_CHROME,
+            [sx * 0.30, 0.772, 2.288],
+            [0.62, 0.055, 0.035],
+            [0.0, sx * -0.10, sx * -0.045],
+        );
+    }
+    b.cylinder_z(M_CHROME, [0.0, 0.745, 2.320], 0.058, 0.030, cyl);
+    if hero {
+        b.cylinder_z(M_DARK, [0.0, 0.745, 2.334], 0.044, 0.008, cyl);
+    }
+    b.box_part(M_CHROME, [0.0, 0.745, 2.335], [0.055, 0.016, 0.006]); // generic bar
+                                                                      // Lower intake + fog lamps in chrome-bezelled pockets.
+    b.box_taper(M_DARK, [0.0, 0.335, 2.285], [1.30, 0.17, 0.08], [0.94, 0.6]);
+    if !far {
+        let intake_v = if hero { 21 } else { 7 };
+        for i in 0..intake_v {
+            let x = -0.60 + i as f32 * (1.2 / (intake_v - 1) as f32);
+            b.plane_z(M_TRIM, [x, 0.335, 2.328], 0.016, 0.13);
+        }
+    }
+    for sx in [-1.0f32, 1.0] {
+        b.box_taper(
+            M_DARK,
+            [sx * 0.715, 0.375, 2.285],
+            [0.30, 0.16, 0.09],
+            [0.9, 0.6],
+        ); // fog pocket
+        if hero {
+            b.cylinder_z(M_CHROME, [sx * 0.715, 0.375, 2.318], 0.062, 0.032, cyl);
+        }
+        b.cylinder_z(M_HEAD, [sx * 0.715, 0.375, 2.322], 0.047, 0.030, cyl);
+        // Headlight: swept housing wrapping onto the fender,
+        // projector + reflector bowls, LED DRL strip along the
+        // lower edge, amber corner marker.
+        if !far {
+            b.box_rot(
+                M_DARK,
+                [sx * 0.635, 0.725, 2.200],
+                [0.50, 0.165, 0.14],
+                [0.0, sx * -0.22, 0.0],
+            );
+        }
+        b.box_rot(
+            M_HEAD,
+            [sx * 0.635, 0.730, 2.265],
+            [0.47, 0.135, 0.040],
+            [0.0, sx * -0.22, 0.0],
+        );
+        b.flank_quad(M_HEAD, sx, 0.870, 0.665, 0.785, 1.98, 2.20); // wrap lens
+        if !far {
+            b.flank_quad(M_AMBER, sx, 0.874, 0.685, 0.745, 1.99, 2.10); // side marker
+        }
+        if !far {
+            // Projector (inboard) + high-beam reflector.
+            if hero {
+                b.cylinder_z(M_CHROME, [sx * 0.52, 0.735, 2.300], 0.056, 0.032, cyl);
+            }
+            b.cylinder_z(M_HEAD, [sx * 0.52, 0.735, 2.315], 0.042, 0.028, cyl);
+            if hero {
+                b.cylinder_z(M_CHROME, [sx * 0.70, 0.740, 2.272], 0.048, 0.030, cyl);
+            }
+            b.cylinder_z(M_HEAD, [sx * 0.70, 0.740, 2.288], 0.035, 0.026, cyl);
+            // Segmented LED DRL strip under the projectors.
+            let drl = if hero { 9 } else { 5 };
+            for i in 0..drl {
+                let x = sx * (0.42 + i as f32 * (0.42 / (drl - 1) as f32));
+                if hero {
+                    b.box_part(
+                        M_HEAD,
+                        [x, 0.652, 2.322 - (x.abs() - 0.42) * 0.18],
+                        [0.040, 0.020, 0.016],
+                    );
+                } else {
+                    b.plane_z(
+                        M_HEAD,
+                        [x, 0.652, 2.330 - (x.abs() - 0.42) * 0.18],
+                        0.055,
+                        0.020,
+                    );
+                }
+            }
+        }
+    }
+    // Front plate + bumper seam + parking sensors (hero).
+    b.box_part(M_PLATE, [0.0, 0.475, 2.326], [0.44, 0.12, 0.020]);
+    if hero {
+        for sx in [-1.0f32, 1.0] {
+            for dx in [0.34f32, 0.66] {
+                b.cylinder_z(M_DARK, [sx * dx, 0.50, 2.328], 0.019, 0.016, 10);
+                b.cylinder_z(M_DARK, [sx * dx, 0.52, -2.512], 0.019, 0.016, 10);
+            }
+        }
+    }
+
+    // --- Hood character lines: twin sculpted creases running
+    // from the grille corners back to the A-pillars, plus the
+    // fender-top crease over each front wheel. ---
+    for sx in [-1.0f32, 1.0] {
+        let steps = if hero {
+            12
+        } else if far {
+            3
+        } else {
+            5
+        };
+        for i in 0..steps {
+            let t0 = i as f32 / steps as f32;
+            let t1 = (i + 1) as f32 / steps as f32;
+            let (z0, z1) = (2.18 - t0 * 1.42, 2.18 - t1 * 1.42);
+            let (x0, x1) = (sx * (0.30 + t0 * 0.30), sx * (0.30 + t1 * 0.30));
+            let (y0, y1) = (
+                accord_station_at(z0, 5) - 0.010,
+                accord_station_at(z1, 5) - 0.010,
+            );
+            b.quad_auto(
+                M_PAINT,
+                [
+                    [x0 - sx * 0.020, y0, z0],
+                    [x0 + sx * 0.020, y0 + 0.012, z0],
+                    [x1 + sx * 0.020, y1 + 0.012, z1],
+                    [x1 - sx * 0.020, y1, z1],
+                ],
+            );
+            // Fender-top crease (outer line over the wheel).
+            let (fz0, fz1) = (2.05 - t0 * 1.55, 2.05 - t1 * 1.55);
+            let fx = sx * (accord_station_at((fz0 + fz1) / 2.0, 1) - 0.055);
+            b.quad_auto(
+                M_PAINT,
+                [
+                    [fx - sx * 0.016, accord_station_at(fz0, 4) - 0.014, fz0],
+                    [fx + sx * 0.016, accord_station_at(fz0, 4) - 0.004, fz0],
+                    [fx + sx * 0.016, accord_station_at(fz1, 4) - 0.004, fz1],
+                    [fx - sx * 0.016, accord_station_at(fz1, 4) - 0.014, fz1],
+                ],
+            );
+        }
+        // Hood side seams.
+        if !far {
+            let seam_steps = if hero { 12 } else { 4 };
+            for i in 0..seam_steps {
+                let z = 0.88 + i as f32 * (1.22 / seam_steps as f32);
+                b.box_part(
+                    M_DARK,
+                    [sx * 0.655, accord_station_at(z, 5) - 0.012, z],
+                    [0.020, 0.016, 0.105],
+                );
+            }
+        }
+    }
+
+    // --- Rear: wrap taillights + chrome trunk bar, decklid
+    // lip, plate recess, dual exhaust, reflectors ---
+    b.box_taper(
+        M_PAINT,
+        [0.0, 0.430, -2.470],
+        [1.68, 0.36, 0.10],
+        [0.96, 0.7],
+    ); // rear bumper
+    if !far {
+        b.box_taper(
+            M_DARK,
+            [0.0, 0.200, -2.455],
+            [1.50, 0.12, 0.10],
+            [0.94, 0.65],
+        ); // lower valance
+    }
+    for sx in [-1.0f32, 1.0] {
+        if !far {
+            b.box_rot(
+                M_DARK,
+                [sx * 0.635, 0.905, -2.430],
+                [0.52, 0.17, 0.10],
+                [0.0, sx * 0.16, 0.0],
+            ); // lamp housing
+        }
+        b.box_rot(
+            M_TAIL,
+            [sx * 0.635, 0.905, -2.462],
+            [0.50, 0.145, 0.040],
+            [0.0, sx * 0.16, 0.0],
+        ); // red lens
+        b.flank_quad(M_TAIL, sx, 0.905, 0.845, 0.960, -2.38, -2.08); // wrap lens
+        if !far {
+            // Segmented LED elements + reverse lamp inset.
+            let segs = if hero { 6 } else { 3 };
+            for i in 0..segs {
+                let x = sx * (0.44 + i as f32 * (0.38 / (segs - 1) as f32));
+                if hero {
+                    b.box_part(
+                        M_TAIL,
+                        [x, 0.925, -2.512 + (x.abs() - 0.44) * 0.14],
+                        [0.055, 0.045, 0.016],
+                    );
+                } else {
+                    b.rear_quad(
+                        M_TAIL,
+                        x - 0.045,
+                        x + 0.045,
+                        0.902,
+                        0.948,
+                        -2.520 + (x.abs() - 0.44) * 0.14,
+                    );
+                }
+            }
+            b.box_part(M_PLATE, [sx * 0.50, 0.855, -2.505], [0.13, 0.045, 0.016]);
+        }
+        // Rear reflector + dual exhaust tip.
+        if !far {
+            b.box_part(M_TAIL, [sx * 0.68, 0.435, -2.500], [0.26, 0.045, 0.025]);
+        }
+        b.cylinder_z(M_CHROME, [sx * 0.615, 0.265, -2.462], 0.052, 0.11, cyl);
+        if hero {
+            b.cylinder_z(M_DARK, [sx * 0.615, 0.265, -2.518], 0.041, 0.012, cyl);
+        }
+    }
+    // Chrome trunk bar joining the lamps + generic badge.
+    b.box_part(M_CHROME, [0.0, 0.955, -2.505], [0.92, 0.042, 0.030]);
+    b.cylinder_z(M_CHROME, [0.0, 0.895, -2.500], 0.050, 0.030, cyl);
+    if hero {
+        b.cylinder_z(M_DARK, [0.0, 0.895, -2.517], 0.038, 0.010, cyl);
+    }
+    b.box_part(M_CHROME, [0.0, 0.895, -2.521], [0.048, 0.014, 0.006]);
+    // Decklid lip + plate + bumper crease.
+    b.box_rot(
+        M_PAINT,
+        [0.0, 1.045, -2.420],
+        [1.34, 0.045, 0.20],
+        [-0.14, 0.0, 0.0],
+    );
+    if !far {
+        b.box_part(M_DARK, [0.0, 0.650, -2.500], [0.56, 0.24, 0.030]); // plate recess
+    }
+    b.box_part(M_PLATE, [0.0, 0.650, -2.515], [0.44, 0.125, 0.016]);
+    if hero {
+        for i in 0..12 {
+            let x = -0.66 + i as f32 * 0.12;
+            b.box_part(M_DARK, [x, 0.475, -2.514], [0.125, 0.018, 0.020]); // bumper seam
+            b.box_part(M_DARK, [x, 1.000, -2.495], [0.125, 0.016, 0.020]); // trunk seam
+        }
+        // Trunk side seams + plate lamps.
+        for sx in [-1.0f32, 1.0] {
+            for i in 0..7 {
+                let z = -1.86 - i as f32 * 0.085;
+                b.box_part(
+                    M_DARK,
+                    [sx * 0.685, accord_station_at(z, 5) - 0.014, z],
+                    [0.020, 0.016, 0.09],
+                );
+            }
+            b.box_part(M_HEAD, [sx * 0.16, 0.785, -2.510], [0.09, 0.022, 0.014]);
+        }
+    }
+
+    // --- Sides: character crease, lower sculpt, panel gaps,
+    // chrome handles, mirrors with signals, rocker, fuel door ---
+    for sx in [-1.0f32, 1.0] {
+        // Character crease through the handles, headlight to
+        // taillight (segmented to follow width + crease height).
+        let crease_steps = if hero {
+            30
+        } else if far {
+            8
+        } else {
+            12
+        };
+        for i in 0..crease_steps {
+            let z = 2.02 - (i as f32 + 0.5) * (4.14 / crease_steps as f32);
+            let y = accord_station_at(z, 3) + 0.012;
+            let x = accord_flank_x(z, y);
+            b.flank_quad(
+                M_PAINT,
+                sx,
+                x,
+                y - 0.013,
+                y + 0.013,
+                z - 2.07 / crease_steps as f32,
+                z + 2.07 / crease_steps as f32,
+            );
+            if hero {
+                // Shadow line under the crease.
+                b.flank_quad(
+                    M_DARK,
+                    sx,
+                    x - 0.004,
+                    y - 0.045,
+                    y - 0.030,
+                    z - 2.07 / crease_steps as f32,
+                    z + 2.07 / crease_steps as f32,
+                );
+            }
+        }
+        // Lower door sculpt crease rising toward the rear haunch.
+        if !far {
+            let sculpt_steps = if hero { 16 } else { 6 };
+            for i in 0..sculpt_steps {
+                let t = i as f32 / sculpt_steps as f32;
+                let z = 0.78 - t * 1.95;
+                let y = 0.44 + t * 0.13;
+                b.flank_quad(
+                    M_PAINT,
+                    sx,
+                    accord_flank_x(z, y),
+                    y - 0.015,
+                    y + 0.015,
+                    z - 0.065,
+                    z + 0.065,
+                );
+            }
+        }
+        // Door panel gaps (front door z 0.64..-0.28, rear door
+        // -0.32..-1.16) + sill seam, segmented down the flank.
+        if !far {
+            let gap_segs = if hero { 9 } else { 2 };
+            for z in [0.64f32, -0.30, -1.16] {
+                for i in 0..gap_segs {
+                    let y = 0.36 + (i as f32 + 0.5) * (0.58 / gap_segs as f32);
+                    b.flank_quad(
+                        M_DARK,
+                        sx,
+                        accord_flank_x(z, y),
+                        y - 0.29 / gap_segs as f32,
+                        y + 0.29 / gap_segs as f32,
+                        z - 0.009,
+                        z + 0.009,
+                    );
+                }
+            }
+            let sill_steps = if hero { 14 } else { 4 };
+            for i in 0..sill_steps {
+                let z = 0.60 - (i as f32 + 0.5) * (1.72 / sill_steps as f32);
+                b.flank_quad(
+                    M_DARK,
+                    sx,
+                    accord_flank_x(z, 0.315),
+                    0.305,
+                    0.325,
+                    z - 0.86 / sill_steps as f32,
+                    z + 0.86 / sill_steps as f32,
+                );
+            }
+        }
+        // Chrome door handles with dark recesses.
+        for hz in [-0.12f32, -0.98] {
+            let hx = accord_flank_x(hz, 0.885);
+            if hero {
+                b.box_part(M_DARK, [sx * (hx - 0.006), 0.862, hz], [0.022, 0.055, 0.27]);
+            }
+            if far {
+                b.flank_quad(
+                    M_CHROME,
+                    sx,
+                    hx + 0.006,
+                    0.876,
+                    0.908,
+                    hz - 0.115,
+                    hz + 0.115,
+                );
+            } else {
+                b.box_part(M_CHROME, [sx * hx, 0.892, hz], [0.030, 0.032, 0.23]);
+            }
+        }
+        // Rocker panel (body colour over a dark sill).
+        if !far {
+            b.box_taper(
+                M_PAINT,
+                [sx * 0.875, 0.235, 0.0],
+                [0.09, 0.17, 1.86],
+                [0.85, 0.94],
+            );
+        }
+        if hero {
+            b.box_part(M_DARK, [sx * 0.855, 0.145, 0.0], [0.07, 0.05, 1.80]);
+        }
+        // Mirror: stalk, body-colour housing, glass, turn
+        // signal strip on the outer face, dark lower cap.
+        if !far {
+            b.box_rot(
+                M_DARK,
+                [sx * 0.855, 0.995, 0.62],
+                [0.15, 0.038, 0.05],
+                [0.0, 0.0, sx * 0.22],
+            );
+        }
+        b.box_taper(
+            M_PAINT,
+            [sx * 0.975, 1.045, 0.60],
+            [0.165, 0.125, 0.23],
+            [0.86, 0.86],
+        );
+        if !far {
+            b.box_part(M_GLASS, [sx * 0.975, 1.045, 0.478], [0.145, 0.10, 0.014]);
+        }
+        if hero {
+            b.box_part(M_DARK, [sx * 0.975, 0.975, 0.60], [0.15, 0.022, 0.21]);
+        }
+        b.flank_quad(M_AMBER, sx, 1.060, 1.015, 1.045, 0.515, 0.685);
+        if hero {
+            b.box_part(M_DARK, [sx * 0.975, 1.112, 0.60], [0.155, 0.014, 0.22]);
+            // cap seam
+        }
+    }
+    // Fuel door on the left rear fender (driver side, US car).
+    if hero {
+        b.cylinder_x(M_PAINT, [-0.918, 0.80, -1.86], 0.075, 0.018, 18);
+        if hero {
+            for i in 0..14 {
+                let a = i as f32 / 14.0 * std::f32::consts::TAU;
+                b.box_rot(
+                    M_DARK,
+                    [-0.922, 0.80 + a.sin() * 0.078, -1.86 + a.cos() * 0.078],
+                    [0.014, 0.040, 0.018],
+                    [-a, 0.0, 0.0],
+                );
+            }
+        }
+    }
+    // Underglow neon sheet (slot colour, inside the footprint
+    // so the authored bounds stay the real car's).
+    b.box_part(M_NEON, [0.0, 0.018, -0.05], [1.70, 0.03, 4.30]);
+
+    if hero {
+        accord_hero_underbody(&mut b);
+    }
+
+    // Glass last (blend prim draws after interior/paint).
+    b.loft(
+        M_GLASS,
+        &accord_sections(
+            cabin_sections,
+            lod,
+            &[0, 3, 5, 7, 9],
+            &[0, 3, 6, 9],
+            &[],
+            &[0, 2, 4, 6, 8],
+        ),
+    );
+
+    let name = match lod {
+        0 => "car-accord".to_string(),
+        1 => "car-accord-lod1".to_string(),
+        _ => "car-accord-lod2".to_string(),
+    };
+    b.finish(&name, accord_materials())
+}
+
+/// Hero underbody: floor panels, subframes, suspension arms +
+/// dampers per corner, exhaust routing to twin mufflers, heat
+/// shields — the stock car from below, no diffuser theatre.
+fn accord_hero_underbody(b: &mut Builder) {
+    for i in 0..7 {
+        b.box_part(
+            M_DARK,
+            [0.0, 0.105, -1.80 + i as f32 * 0.60],
+            [1.40, 0.032, 0.56],
+        );
+    }
+    for sx in [-1.0f32, 1.0] {
+        b.box_part(
+            M_DARK,
+            [sx * 0.50, 0.19, ACCORD_FRONT_AXLE_Z],
+            [0.12, 0.13, 0.80],
+        );
+        b.box_part(
+            M_DARK,
+            [sx * 0.50, 0.19, ACCORD_REAR_AXLE_Z],
+            [0.12, 0.13, 0.80],
+        );
+        for az in [ACCORD_FRONT_AXLE_Z, ACCORD_REAR_AXLE_Z] {
+            b.box_rot(
+                M_DARK,
+                [sx * 0.60, 0.25, az],
+                [0.52, 0.055, 0.11],
+                [0.0, sx * 0.16, sx * 0.09],
+            ); // lower arm
+            b.cylinder_y(M_CHROME, [sx * 0.70, 0.47, az], 0.033, 0.043, 0.40, 12); // damper
+            b.box_rot(
+                M_DARK,
+                [sx * 0.78, 0.33, az + 0.20],
+                [0.032, 0.28, 0.032],
+                [0.24, 0.0, sx * 0.18],
+            ); // anti-roll link
+        }
+        // Twin mufflers feeding the dual tips.
+        b.box_taper(
+            M_CHROME,
+            [sx * 0.42, 0.23, -2.08],
+            [0.52, 0.20, 0.55],
+            [0.9, 0.9],
+        );
+        b.cylinder_z(M_CHROME, [sx * 0.615, 0.26, -2.36], 0.040, 0.30, 12);
+    }
+    b.cylinder_z(M_CHROME, [0.0, 0.21, -0.55], 0.037, 1.70, 12); // mid pipe
+    b.box_taper(M_DARK, [0.0, 0.23, 1.05], [0.42, 0.22, 0.55], [0.85, 0.85]); // resonator
+    b.box_part(M_CHROME, [0.0, 0.145, -0.85], [0.52, 0.018, 1.05]); // heat shield
+    b.box_part(M_DARK, [0.0, 0.16, 1.85], [1.30, 0.06, 0.70]); // front undertray
+}
+
+/// EX-L 17-inch split-spoke alloy wheel (wheel-4): P215/55R17
+/// tire (0.668 m OD, 0.215 m wide), machined split-five-spoke
+/// face (10 spokes in 5 pairs) over dark pockets, drilled
+/// brake disc + stock caliper, lug nuts, generic centre cap.
+/// Axis X like the other wheels; LODs match their budgets.
+fn accord_wheel_glb(lod: u8) -> Vec<u8> {
+    let hero = lod == 0;
+    let far = lod == 2;
+    let mut b = Builder::default();
+    // 0 tread, 1 sidewall, 2 alloy, 3 chrome, 4 brake,
+    // 5 caliper, 6 barrel (dark pockets)
+    let tire_r = ACCORD_TIRE_OD_M / 2.0; // 0.334
+    let rim_r = ACCORD_RIM_DIAMETER_M / 2.0; // 0.2159
+    let tire_seg = if hero {
+        64
+    } else if far {
+        24
+    } else {
+        36
+    };
+    let rim_seg = if hero {
+        48
+    } else if far {
+        18
+    } else {
+        28
+    };
+    b.cylinder_x2(0, 1, [0.0, 0.0, 0.0], tire_r, 0.215, tire_seg, 12.0);
+    b.cylinder_x2(6, 6, [0.0, 0.0, 0.0], rim_r, 0.185, rim_seg, 1.0); // barrel
+    if !far {
+        // 11.5-inch front brake disc + unpainted caliper.
+        b.cylinder_x2(6, 4, [0.0, 0.0, 0.0], 0.146, 0.032, rim_seg, 1.0);
+        b.box_rot(
+            5,
+            [0.0, 0.085, -0.105],
+            [0.075, 0.15, 0.085],
+            [0.62, 0.0, 0.0],
+        );
+    }
+    if hero {
+        // Tread blocks + circumferential grooves + sidewall
+        // shoulder rings, sized to the 215-section tire.
+        for i in 0..40 {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            for side in [-0.062f32, 0.062] {
+                b.box_rot(
+                    0,
+                    [side, a.sin() * 0.317, a.cos() * 0.317],
+                    [0.062, 0.036, 0.018],
+                    [-a + side * 1.6, 0.0, 0.0],
+                );
+            }
+        }
+        for gx in [-0.035f32, 0.035] {
+            b.cylinder_x2(6, 6, [gx, 0.0, 0.0], 0.332, 0.014, 64, 1.0);
+        }
+        for sx in [-0.100f32, 0.100] {
+            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.308, 0.018, 48, 1.0);
+            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.248, 0.018, 48, 1.0);
+        }
+        // Disc ventilation vanes + valve stem.
+        for i in 0..20 {
+            let a = i as f32 / 20.0 * std::f32::consts::TAU;
+            b.box_rot(
+                4,
+                [0.0, a.sin() * 0.128, a.cos() * 0.128],
+                [0.040, 0.042, 0.014],
+                [-a, 0.0, 0.0],
+            );
+        }
+        b.cylinder_x(3, [0.085, 0.19, 0.075], 0.010, 0.06, 8);
+    }
+    if !hero && !far {
+        for sx in [-0.100f32, 0.100] {
+            b.cylinder_x2(1, 1, [sx, 0.0, 0.0], 0.305, 0.018, 24, 1.0);
+        }
+    }
+    // Split-five-spoke face: 5 pairs of slim spokes with a
+    // machined face plate on each spoke (hero/lod1), plain
+    // paired spokes at far LOD.
+    for i in 0..5 {
+        let a = i as f32 / 5.0 * std::f32::consts::TAU;
+        for off in [-0.165f32, 0.165] {
+            let ang = a + off;
+            b.box_rot(
+                2,
+                [0.0, ang.sin() * 0.112, ang.cos() * 0.112],
+                [0.200, 0.215, 0.030],
+                [-ang, 0.0, 0.0],
+            );
+            if !far {
+                for sx in [-0.103f32, 0.103] {
+                    b.box_rot(
+                        3,
+                        [sx, ang.sin() * 0.122, ang.cos() * 0.122],
+                        [0.014, 0.165, 0.022],
+                        [-ang, 0.0, 0.0],
+                    );
+                }
+            }
+        }
+    }
+    if !far {
+        // Machined rim lip rings both faces.
+        for sx in [-0.094f32, 0.094] {
+            b.cylinder_x2(
+                3,
+                3,
+                [sx, 0.0, 0.0],
+                rim_r + 0.004,
+                0.016,
+                if hero { rim_seg } else { 20 },
+                1.0,
+            );
+        }
+    }
+    // Hub, 5 lug nuts, generic centre cap both faces.
+    b.cylinder_x(2, [0.0, 0.0, 0.0], 0.055, 0.19, if hero { 24 } else { 14 });
+    for i in 0..5 {
+        let a = i as f32 / 5.0 * std::f32::consts::TAU + 0.3;
+        b.cylinder_x(3, [0.0, a.sin() * 0.036, a.cos() * 0.036], 0.012, 0.20, 8);
+    }
+    if !far {
+        for sx in [-0.092f32, 0.092] {
+            b.cylinder_x(2, [sx, 0.0, 0.0], 0.040, 0.018, 20);
+            b.box_part(
+                3,
+                [sx + sx.signum() * 0.011, 0.0, 0.0],
+                [0.010, 0.016, 0.056],
+            );
+        }
+    }
+    let mut tread = mat("tire", [1.0, 1.0, 1.0, 1.0], 0.0, 1.0);
+    apply_maps(&mut tread, tire_maps());
+    tread.normal_scale = 1.4;
+    let mut sidewall = mat("sidewall", [1.0, 1.0, 1.0, 1.0], 0.0, 0.9);
+    sidewall.png_texture = Some(sidewall_texture());
+    let mut brake = mat("brake", [1.0, 1.0, 1.0, 1.0], 0.9, 0.38);
+    brake.png_texture = Some(brake_texture());
+    let materials = vec![
+        tread,
+        sidewall,
+        mat("alloy", [0.84, 0.86, 0.90, 1.0], 0.08, 0.36),
+        mat("chrome", [0.88, 0.90, 0.94, 1.0], 0.55, 0.22),
+        brake,
+        mat("caliper", [0.50, 0.51, 0.53, 1.0], 0.45, 0.50),
+        mat("barrel", [0.10, 0.10, 0.12, 1.0], 0.7, 0.5),
+    ];
+    let name = match lod {
+        0 => "wheel-4".to_string(),
+        1 => "wheel-4-lod1".to_string(),
+        _ => "wheel-4-lod2".to_string(),
+    };
+    b.finish(&name, materials)
+}
 /// Traffic-LOD detail (leap B): the cues that read at 15-40 m
 /// in night traffic — door shut lines, hood seams, B-pillar,
 /// DRL/taillight segmentation, interior headrests + dash —
@@ -4807,26 +6173,32 @@ fn underground_models_uncached() -> Vec<(&'static str, Vec<u8>)> {
         ("car-coupe.glb", car_glb(1, 0)),
         ("car-sedan.glb", car_glb(2, 0)),
         ("car-suv.glb", car_glb(3, 0)),
+        ("car-accord.glb", accord_glb(0)),
         ("car-hatch-lod1.glb", car_glb(0, 1)),
         ("car-coupe-lod1.glb", car_glb(1, 1)),
         ("car-sedan-lod1.glb", car_glb(2, 1)),
         ("car-suv-lod1.glb", car_glb(3, 1)),
+        ("car-accord-lod1.glb", accord_glb(1)),
         ("car-hatch-lod2.glb", car_glb(0, 2)),
         ("car-coupe-lod2.glb", car_glb(1, 2)),
         ("car-sedan-lod2.glb", car_glb(2, 2)),
         ("car-suv-lod2.glb", car_glb(3, 2)),
+        ("car-accord-lod2.glb", accord_glb(2)),
         ("wheel-0.glb", wheel_glb(0, 0)),
         ("wheel-1.glb", wheel_glb(1, 0)),
         ("wheel-2.glb", wheel_glb(2, 0)),
         ("wheel-3.glb", wheel_glb(3, 0)),
+        ("wheel-4.glb", accord_wheel_glb(0)),
         ("wheel-0-lod1.glb", wheel_glb(0, 1)),
         ("wheel-1-lod1.glb", wheel_glb(1, 1)),
         ("wheel-2-lod1.glb", wheel_glb(2, 1)),
         ("wheel-3-lod1.glb", wheel_glb(3, 1)),
+        ("wheel-4-lod1.glb", accord_wheel_glb(1)),
         ("wheel-0-lod2.glb", wheel_glb(0, 2)),
         ("wheel-1-lod2.glb", wheel_glb(1, 2)),
         ("wheel-2-lod2.glb", wheel_glb(2, 2)),
         ("wheel-3-lod2.glb", wheel_glb(3, 2)),
+        ("wheel-4-lod2.glb", accord_wheel_glb(2)),
         ("spoiler-0.glb", spoiler_glb(0)),
         ("spoiler-1.glb", spoiler_glb(1)),
         ("building-0-0.glb", building_glb(0, 0)),
@@ -4891,8 +6263,8 @@ mod tests {
         let models = underground_models();
         assert_eq!(
             models.len(),
-            76,
-            "70 slice-D models + SUV x3 LODs + turbine wheel x3 (leap B)"
+            82,
+            "76 leap-B models + Accord x3 LODs + EX-L wheel x3"
         );
         for (name, bytes) in models {
             let model = crate::gltf::load_model_embedded(name, &bytes)
@@ -4908,7 +6280,7 @@ mod tests {
 
     #[test]
     fn cars_have_paint_and_neon_slots_and_real_size() {
-        for name in ["car-hatch.glb", "car-coupe.glb", "car-sedan.glb"] {
+        for name in ["car-hatch.glb", "car-coupe.glb", "car-sedan.glb", "car-accord.glb"] {
             let bytes = underground_models()
                 .into_iter()
                 .find(|(n, _)| *n == name)
@@ -5150,7 +6522,7 @@ mod tests {
                 .unwrap()
                 .triangle_count()
         };
-        for style in ["hatch", "coupe", "sedan", "suv"] {
+        for style in ["hatch", "coupe", "sedan", "suv", "accord"] {
             let hero = tris(&format!("car-{style}.glb"));
             let mid = tris(&format!("car-{style}-lod1.glb"));
             let far = tris(&format!("car-{style}-lod2.glb"));
@@ -5180,7 +6552,7 @@ mod tests {
                 assert!(size[2] > 4.2 && size[2] < 4.9, "{name} length {}", size[2]);
             }
         }
-        for style in 0..4 {
+        for style in 0..5 {
             let hero = tris(&format!("wheel-{style}.glb"));
             let mid = tris(&format!("wheel-{style}-lod1.glb"));
             let far = tris(&format!("wheel-{style}-lod2.glb"));
@@ -5221,6 +6593,93 @@ mod tests {
         let wing = crate::gltf::load_model_embedded("spoiler-0.glb", bytes).unwrap();
         assert!(wing.triangle_count() > 250, "wing tris {}", wing.triangle_count());
         assert!(wing.bounds.size()[0] > 1.8, "wing span {}", wing.bounds.size()[0]);
+    }
+
+    #[test]
+    fn accord_matches_2013_exl_dimensions_and_cues() {
+        // Kevon 2026-12-30: main car = 2013 Accord EX-L sedan.
+        // Bounds carry the real length/height; width includes
+        // mirrors (the 1.849 m spec width is body-only, authored
+        // as the 0.9245 m max station half width).
+        let models = underground_models();
+        let load = |name: &str| {
+            let bytes = &models.iter().find(|(n, _)| *n == name).unwrap().1;
+            crate::gltf::load_model_embedded(name, bytes).unwrap()
+        };
+        for name in ["car-accord.glb", "car-accord-lod1.glb", "car-accord-lod2.glb"] {
+            let model = load(name);
+            let size = model.bounds.size();
+            assert!(
+                (size[2] - ACCORD_LENGTH_M).abs() < 0.02,
+                "{name} length {} vs {ACCORD_LENGTH_M}",
+                size[2]
+            );
+            assert!(
+                (model.bounds.max[1] - ACCORD_HEIGHT_M).abs() < 0.01,
+                "{name} height {} vs {ACCORD_HEIGHT_M}",
+                model.bounds.max[1]
+            );
+            assert!(
+                size[0] > ACCORD_WIDTH_M && size[0] < 2.16,
+                "{name} width incl mirrors {}",
+                size[0]
+            );
+            assert!(model.bounds.min[1] > -0.01, "{name} sits on ground");
+            // Nose +Z on the real overhang split: front bumper
+            // 0.950 m ahead of the front axle, tail 1.136 m
+            // behind the rear axle (2.776 m wheelbase).
+            assert!(
+                (model.bounds.max[2] - (ACCORD_FRONT_AXLE_Z + 0.950)).abs() < 0.02,
+                "{name} nose {}",
+                model.bounds.max[2]
+            );
+            assert!(
+                (model.bounds.min[2] - (ACCORD_REAR_AXLE_Z - 1.136)).abs() < 0.02,
+                "{name} tail {}",
+                model.bounds.min[2]
+            );
+            for mat_name in ["paint", "neon", "glass", "chrome", "leather", "amber"] {
+                assert!(
+                    model.meshes.iter().any(|m| m.material_name == mat_name),
+                    "{name} has {mat_name}"
+                );
+            }
+        }
+        assert_eq!(ACCORD_WHEELBASE_M, 2.776);
+        assert!(
+            (ACCORD_STATIONS
+                .iter()
+                .map(|s| s[1])
+                .fold(0.0f32, f32::max)
+                * 2.0
+                - ACCORD_WIDTH_M)
+                .abs()
+                < 0.001
+        );
+        // EX-L wheel: P215/55R17 tire, 17-inch rim, brake disc.
+        for name in ["wheel-4.glb", "wheel-4-lod1.glb", "wheel-4-lod2.glb"] {
+            let model = load(name);
+            let size = model.bounds.size();
+            assert!(
+                (size[1] - ACCORD_TIRE_OD_M).abs() < 0.02,
+                "{name} tire OD {} vs {ACCORD_TIRE_OD_M}",
+                size[1]
+            );
+            assert!(
+                (size[0] - 0.215).abs() < 0.03,
+                "{name} tire width {}",
+                size[0]
+            );
+            assert!(
+                model.meshes.iter().any(|m| m.material_name == "alloy"),
+                "{name} alloy spokes"
+            );
+        }
+        let wheel = load("wheel-4.glb");
+        assert!(
+            wheel.meshes.iter().any(|m| m.material_name == "brake"),
+            "wheel-4 brake disc"
+        );
     }
 
     #[test]
