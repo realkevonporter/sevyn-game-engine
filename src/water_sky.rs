@@ -758,7 +758,7 @@ impl Default for NightSkyParams {
             star_brightness: 1.0,
             cloud_coverage: 0.45,
             moon_pos: (1.22, 0.14),
-            moon_radius: 0.045,
+            moon_radius: 0.018,
             phase: 0.0,
         }
     }
