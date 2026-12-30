@@ -323,8 +323,8 @@ struct VolUniforms {
   params: vec4<f32>,       // x steps, y frame_index, z near, w far
   resolution: vec4<f32>,   // xy vol res, zw full res
   counts: vec4<f32>,       // x points, y spots, zw unused
-  points: array<PointLight, 8>,
-  spots: array<SpotLight, 8>,
+  points: array<PointLight, 12>,
+  spots: array<SpotLight, 12>,
   // Spot shadow view-projections, indexed by cone.y atlas
   // slot (-1 = no map; increment 2 shadow atlas).
   spot_vps: array<mat4x4<f32>, 8>,
@@ -442,7 +442,7 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
       s += u.dir_color.rgb * u.dir_light.w * dir_shadow(pos)
         * hg_phase(dot(ray_dir, l), g);
     }
-    for (var j = 0; j < 8; j++) {
+    for (var j = 0; j < 12; j++) {
       if (j >= point_count) { break; }
       let light = u.points[j];
       let to_light = light.pos_range.xyz - pos;
@@ -452,7 +452,7 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
         * attenuation(distance, light.pos_range.w)
         * hg_phase(dot(ray_dir, l), g);
     }
-    for (var j = 0; j < 8; j++) {
+    for (var j = 0; j < 12; j++) {
       if (j >= spot_count) { break; }
       let light = u.spots[j];
       let to_light = light.pos_range.xyz - pos;

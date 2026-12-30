@@ -25,9 +25,14 @@
 
 use crate::mesh::{cross, mat_look_at, mat_mul, mat_perspective, normalize, sub, Mat4};
 
-/// Legacy uniform-array light cap, kept for the non-clustered
-/// fallback path (quality.clustered_enabled = false).
-pub const MAX_POINT_SPOT: usize = 8;
+/// Uniform-array light cap (v0.27.0: 8 -> 12): the legacy
+/// non-clustered fallback, the planar-reflection pass (same
+/// fs_mesh uniform) and the volumetric raymarch all shade the
+/// first this-many points/spots, so senders order hero-first.
+/// Clustered forward (default tiers) is unaffected; spot
+/// shadow maps stay capped at MAX_SPOT_SHADOWS. Loop cost is
+/// count-bounded, so tiers sending <= 8 pay nothing extra.
+pub const MAX_POINT_SPOT: usize = 12;
 /// Clustered-forward light cap (increment 2): point+spot
 /// lights in the storage buffer; per-cluster lists cap at
 /// quality.max_cluster_lights with counted overflow.
@@ -374,8 +379,9 @@ pub struct SceneLights {
     pub fog_height_falloff: f32,
     /// Clearcoat amount 0..1 for paint-slot materials (proper
     /// dielectric GGX lobe over the base layer, all light
-    /// terms incl. env). Default 1 with roughness 0.07 — the
-    /// exact lobe the paint slot always had, now controllable.
+    /// terms incl. env). Default 1 with roughness 0.04
+    /// (v0.27.0, was 0.07 — tighter neon/streetlight streak
+    /// on paint), now controllable.
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
     /// Monotonic frame counter (temporal jitter phase for
@@ -441,7 +447,7 @@ impl Default for SceneLights {
             ground_y: 0.0,
             fog_height_falloff: 0.0,
             clearcoat: 1.0,
-            clearcoat_roughness: 0.07,
+            clearcoat_roughness: 0.04,
             frame_index: 0,
             motion_blur_shutter: 0.5,
             planar_enabled: true,
@@ -839,7 +845,7 @@ mod tests {
         assert_eq!(day.wetness, 0.0);
         assert_eq!(day.bloom, 0.0);
         assert_eq!(day.clearcoat, 1.0);
-        assert_eq!(day.clearcoat_roughness, 0.07);
+        assert_eq!(day.clearcoat_roughness, 0.04);
         assert_eq!(day.ground_y, 0.0);
         // Slice B/C defaults: shutter 180-degree, planar on
         // (gated by wetness, so Runner daytime is unaffected),

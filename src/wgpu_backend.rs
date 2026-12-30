@@ -846,8 +846,8 @@ struct Lights {
   // z spot shadow texel (1/size), w planar strength
   // (0 = planar pass off / planar pass itself, slice C)
   misc: vec4<f32>,
-  points: array<PointLight, 8>,
-  spots: array<SpotLight, 8>,
+  points: array<PointLight, 12>,
+  spots: array<SpotLight, 12>,
   // Spot shadow view-projections, indexed by cone.y atlas slot.
   spot_vps: array<mat4x4<f32>, 8>,
   // Planar reflection projective matrix + params
@@ -1311,14 +1311,14 @@ fn env_color(dir: vec3<f32>) -> vec3<f32> {
   let horizon = 1.0 - smoothstep(0.0, 0.55, abs(dir.y));
   let az = atan2(dir.z, dir.x);
   let stripe = hash2(vec2<f32>(floor((az + 3.14159) * 9.0), 3.0));
-  var neon = vec3<f32>(0.10, 0.16, 0.30);
-  if (stripe > 0.72) { neon = vec3<f32>(0.55, 0.14, 0.34); }
-  else if (stripe > 0.45) { neon = vec3<f32>(0.08, 0.42, 0.52); }
-  else if (stripe > 0.25) { neon = vec3<f32>(0.50, 0.32, 0.10); }
-  let zenith = vec3<f32>(0.015, 0.025, 0.06);
-  let ground = vec3<f32>(0.02, 0.02, 0.03);
+  var neon = vec3<f32>(0.16, 0.25, 0.47);
+  if (stripe > 0.72) { neon = vec3<f32>(0.86, 0.22, 0.53); }
+  else if (stripe > 0.45) { neon = vec3<f32>(0.12, 0.66, 0.81); }
+  else if (stripe > 0.25) { neon = vec3<f32>(0.78, 0.50, 0.16); }
+  let zenith = vec3<f32>(0.025, 0.040, 0.095);
+  let ground = vec3<f32>(0.035, 0.035, 0.050);
   var col = mix(ground, zenith, smoothstep(-0.25, 0.6, dir.y));
-  col += neon * horizon * 0.85;
+  col += neon * horizon * 1.25;
   return col;
 }
 
@@ -1345,9 +1345,9 @@ fn wet_streak(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>,
   let r = reflect(-l, nn);
   // Anisotropic-feeling streak: puddle areas keep the
   // tight core, merely-damp asphalt spreads wider.
-  let spec = pow(max(dot(r, v), 0.0), mix(24.0, 96.0, puddle));
-  let sheen = pow(max(dot(r, v), 0.0), 7.0) * 0.16;
-  return radiance * (spec * 1.9 + sheen) * wet * up * (0.25 + 0.75 * puddle);
+  let spec = pow(max(dot(r, v), 0.0), mix(16.0, 72.0, puddle));
+  let sheen = pow(max(dot(r, v), 0.0), 5.0) * 0.28;
+  return radiance * (spec * 2.8 + sheen) * wet * up * (0.35 + 0.65 * puddle);
 }
 
 // Height fog: density falls exp(-falloff * height above
@@ -1601,7 +1601,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   } else {
   // Point lights (no cube shadows yet — honest limit).
   let point_count = i32(lights.counts.x + 0.5);
-  for (var i = 0; i < 8; i++) {
+  for (var i = 0; i < 12; i++) {
     if (i >= point_count) { break; }
     let light = lights.points[i];
     let to_light = light.pos_range.xyz - in.world;
@@ -1615,7 +1615,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   }
   // Spot lights (+ real shadow maps where assigned).
   let spot_count = i32(lights.counts.y + 0.5);
-  for (var i = 0; i < 8; i++) {
+  for (var i = 0; i < 12; i++) {
     if (i >= spot_count) { break; }
     let light = lights.spots[i];
     let to_light = light.pos_range.xyz - in.world;
@@ -1664,7 +1664,12 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
   let emissive_texel = textureSampleBias(emissive_tex, samp, in.uv, u.flags.z).rgb;
   if (u.paint.w > 1.5) {
     // Neon slot: instance colour glows (texture modulates).
-    color += srgb_to_linear(emissive_texel) * u.neon.rgb * 2.2;
+    // v0.27.0: the material emissive factor multiplies too —
+    // it was silently ignored, so authored neon intensity
+    // (arch/shard/wall 1.35, glow cone ~1.0 warm) never
+    // reached the frame. Instance colour x 2.2 is unchanged.
+    color += srgb_to_linear(emissive_texel) * u.neon.rgb
+      * u.emissive.xyz * 2.2;
   } else {
     color += srgb_to_linear(emissive_texel) * u.emissive.xyz;
   }
@@ -1940,7 +1945,7 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
       -0.004 * shadow_w + 0.006 * high_w,
        0.018 * shadow_w - 0.012 * high_w);
     let s_curve = mapped * mapped * (vec3<f32>(3.0) - 2.0 * mapped);
-    mapped = clamp(mapped + (s_curve - mapped) * 0.35 + split,
+    mapped = clamp(mapped + (s_curve - mapped) * 0.15 + split,
                    vec3<f32>(0.0), vec3<f32>(1.0));
   }
   // Aspect-correct vignette (v0.24.0): circular in display
@@ -5626,7 +5631,7 @@ impl WgpuRenderer {
             // only on atmosphere rigs (fog/bloom), preserving
             // the Runner daytime frame.
             let vignette = if lights.fog_density > 0.0 || lights.bloom > 0.01 {
-                0.34
+                0.22
             } else {
                 0.0
             };
@@ -7149,7 +7154,7 @@ mod tests {
             .filter(|(a, b)| {
                 (b[0] as i32 + b[1] as i32 + b[2] as i32)
                     - (a[0] as i32 + a[1] as i32 + a[2] as i32)
-                    > 30
+                    > 10
             })
             .count();
         eprintln!(
@@ -7157,6 +7162,10 @@ mod tests {
             mean_lum(&on),
             mean_lum(&off)
         );
+        // v0.27.0: SSAO strength 0.9 -> 0.55 (black-crush fix)
+        // roughly halves per-pixel delta, so the strongly-
+        // darkened bar is >10 summed-channel delta, >300 px
+        // (measured llvmpipe mean 184.01 vs 184.89).
         // Thresholds recalibrated for the integrated HDR
         // pipeline (slice B multiplied post-tonemap values):
         // measured on llvmpipe mean 197.28 vs 197.91 and
@@ -7168,7 +7177,7 @@ mod tests {
             mean_lum(&on),
             mean_lum(&off)
         );
-        assert!(darkened > 1000, "contact region darkened: {darkened} px");
+        assert!(darkened > 300, "contact region darkened: {darkened} px");
     }
 
     /// Motion blur (slice B): a bright quad with a previous
@@ -7639,7 +7648,7 @@ mod tests {
             .expect("clustered render");
         let stats = renderer.frame_stats();
         assert_eq!(stats.cluster_lights, 128, "all lights in cluster buffer");
-        // Legacy path shades only the first 8: much darker.
+        // Legacy path shades only the first 12: much darker.
         lights.quality.clustered_enabled = false;
         let legacy_img = renderer
             .render_frame(&[], &draws, Some(inc2_camera()), &lights, 320, 240)

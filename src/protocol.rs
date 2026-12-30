@@ -566,7 +566,7 @@ mod frame_tests {
 //     "shadowMapSize":2048,"spotShadowCount":2,"spotShadowSize":1024}
 //     (tier picks the preset, explicit fields override it)
 //   lights.groundY, lights.fog.heightFalloff,
-//   lights.clearcoat{"amount":1,"roughness":0.07},
+//   lights.clearcoat{"amount":1,"roughness":0.04},
 //   lights.frameIndex, spots[].shadow / points[].shadow bool.
 //   lights.adaptive{"enabled":true,"targetMs":33.3} +
 //   lights.quality.renderScale 0.5..1 (adaptive quality:
