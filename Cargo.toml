@@ -100,3 +100,7 @@ required-features = ["wgpu"]
 [[example]]
 name = "benchmark_g0"
 required-features = ["wgpu"]
+
+[[example]]
+name = "render_night_sky_grade"
+required-features = ["wgpu"]
