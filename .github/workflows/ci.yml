@@ -32,11 +32,17 @@ jobs:
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libegl1 libgles2 mesa-vulkan-drivers libvulkan1
           ls /usr/share/vulkan/icd.d/ || true
+      # --locked from the FIRST cargo command: an unlocked
+      # `cargo test` silently rewrites a stale Cargo.lock in
+      # the runner, masking exactly the toml/lock drift that
+      # broke SevynOS nightlies on 2026-12-30 (v0.28.1 bumped
+      # Cargo.toml, lock stayed 0.28.0, image build's
+      # --locked sevyn-gamed build failed; engine CI was green).
       - name: Test the engine core
-        run: cargo test
+        run: cargo test --locked
       - name: Test the wgpu backend + build sevyn-gamed
         run: |
-          cargo test --features wgpu
+          cargo test --locked --features wgpu
           cargo build --release --locked --features wgpu --bin sevyn-gamed
           ls -l target/release/sevyn-gamed
       - name: Daemon socket STATUS (serve-before-probe regression)
